@@ -129,6 +129,7 @@ def run_script(today, active, change=None, max_rounds=40):
             if len(rounds) >= max_rounds:
                 raise AssertionError(f"more than {max_rounds} rounds")
             rounds.append(out["requests"])
+            assert not out["loads"], "the synthetic pages shorten no value"
             compact = {f"T{n}": {"tool": r["tool"], "result": fake.answer(r)}
                        for n, r in enumerate(out["requests"], 1)}
             out = wr.step(state, compact, queries=queries(w2))
@@ -405,6 +406,7 @@ def run_checkin(cw, max_rounds=20):
         while out["status"] == "fetch":
             rounds += 1
             assert rounds <= max_rounds
+            assert not out["loads"], "the synthetic pages shorten no value"
             compact = {f"T{n}": {"tool": r["tool"], "result": fake.answer(r)} for n, r in enumerate(out["requests"], 1)}
             out = wr.step(state, compact)
         return out, rounds
@@ -491,7 +493,7 @@ class ShortenedValueTest(unittest.TestCase):
         self.engine.answers.get = lambda key: self.given.get(key)
 
     def test_both_notes_name_their_read(self):
-        self.assertEqual([(3, ("result_head", {"result_id": "[buffer:query#3]", "count": 1000000, "as_chars": True}))],
+        self.assertEqual([(3, ("load", {"result_id": "[buffer:query#3]"}))],
                          wr.shortened_value_calls(page_with(STORED)))
         self.assertEqual([(3, ("get_jira_issue", {"issue_key": "TEST-7", "fields": "customfield_10020"}))],
                          wr.shortened_value_calls(page_with(POINTER)))
@@ -500,8 +502,9 @@ class ShortenedValueTest(unittest.TestCase):
         with self.assertRaises(wr.NeedRound) as need:
             self.engine.with_whole_values([page_with(STORED)])
         (tool, args, attempt), = need.exception.requests
-        self.assertEqual(("result_head", 1), (tool, attempt))
-        self.given[wr.request_key(tool, args, 1)] = json.dumps({"text": SPRINTS_WHOLE, "truncated": False})
+        self.assertEqual(("load", {"result_id": "[buffer:query#3]"}, 1), (tool, args, attempt))
+        self.given[wr.request_key(tool, args, 1)] = wr._loaded_answer({"[buffer:query#3]": SPRINTS_WHOLE},
+                                                                      "[buffer:query#3]")
         page = self.engine.with_whole_values([page_with(STORED)])[0]
         self.assertIn(f"    customfield_10020: {SPRINTS_WHOLE}\n".rstrip("\n"), page)
         self.assertEqual("ok", ad.parse_page(page)["status"])
@@ -516,14 +519,64 @@ class ShortenedValueTest(unittest.TestCase):
         self.assertIn(SPRINTS_WHOLE, page)
 
     def test_a_failed_read_is_sent_again_once_then_the_value_stays_shortened(self):
-        call = ("result_head", {"result_id": "[buffer:query#3]", "count": 1000000, "as_chars": True})
-        self.given[wr.request_key(*call, 1)] = json.dumps({"error": "not found"})
+        call = ("load", {"result_id": "[buffer:query#3]"})
+        self.given[wr.request_key(*call, 1)] = wr._loaded_answer({}, "[buffer:query#3]")
         with self.assertRaises(wr.NeedRound) as need:
             self.engine.with_whole_values([page_with(STORED)])
         self.assertEqual([(call[0], call[1], 2)], need.exception.requests)
-        self.given[wr.request_key(*call, 2)] = json.dumps({"error": "not found"})
+        self.given[wr.request_key(*call, 2)] = wr._loaded_answer({"[buffer:query#3]": {"error": "ResultNotLoaded"}},
+                                                                 "[buffer:query#3]")
         page = self.engine.with_whole_values([page_with(STORED)])[0]
         self.assertIn("(continues:", page)  # the adapter then makes the fetch incomplete
+
+
+class LoadRoundTest(unittest.TestCase):
+    """Stored values are loaded by the sandbox by handle, with no tool call."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.dir))
+        self.handle = "[buffer:query#3]"
+
+    def test_a_load_is_not_a_tool_call_of_the_round(self):
+        out = wr.new_round(self.dir, [("query_jira", {"jql": "x"}, 1), ("load", {"result_id": self.handle}, 1)])
+        self.assertEqual([{"id": "r1.1", "tool": "query_jira", "args": {"jql": "x"}}], out["requests"])
+        self.assertEqual([self.handle], out["loads"])
+        self.assertNotIn("load", out["compact_match"])
+        self.assertNotIn("result_head", out["compact_match"])
+
+    def test_a_loads_only_round_needs_no_compact_object(self):
+        wr.new_round(self.dir, [("load", {"result_id": self.handle}, 1)])
+        wr.load_round(self.dir, None, {self.handle: SPRINTS_WHOLE})
+        answers = wr.Answers(self.dir)
+        got = answers.get(wr.request_key("load", {"result_id": self.handle}, 1))
+        self.assertEqual(SPRINTS_WHOLE, wr.whole_value(("load", {"result_id": self.handle}), got))
+
+    def test_a_value_the_sandbox_could_not_load_is_filed_as_its_error(self):
+        wr.new_round(self.dir, [("load", {"result_id": self.handle}, 1)])
+        wr.load_round(self.dir, None, {})
+        got = wr.Answers(self.dir).get(wr.request_key("load", {"result_id": self.handle}, 1))
+        self.assertEqual({"error": "not loaded"}, json.loads(got))
+        self.assertIsNone(wr.whole_value(("load", {"result_id": self.handle}), got))
+
+    def test_calls_still_need_their_compact_object(self):
+        wr.new_round(self.dir, [("query_jira", {"jql": "x"}, 1), ("load", {"result_id": self.handle}, 1)])
+        with self.assertRaises(wr.StateError) as err:
+            wr.load_round(self.dir, None, {self.handle: "v"})
+        self.assertIn("no compact object", str(err.exception))
+        wr.load_round(self.dir, {"T1": {"tool": "query_jira", "result": "page"}}, {self.handle: "v"})
+        self.assertTrue(wr.load_state(self.dir)["rounds"][0]["loaded"])
+
+    def test_a_redo_sends_the_loads_again(self):
+        wr.new_round(self.dir, [("query_jira", {"jql": "x"}, 1), ("load", {"result_id": self.handle}, 1)])
+        out = wr.redo_round(self.dir, "a call was left out")
+        self.assertEqual(([self.handle], 1, "a call was left out"), (out["loads"], len(out["requests"]), out["redo"]))
+
+    def test_starting_a_run_removes_the_last_runs_rounds(self):
+        first = wr.step(self.dir, inputs={"today": "2030-01-08"}, queries=wr.Queries(roster=("x/y", "r.md")))
+        again = wr.step(self.dir, inputs={"today": "2030-01-08"}, queries=wr.Queries(roster=("x/y", "r.md")))
+        self.assertEqual((1, 1), (first["round"], again["round"]))
+        self.assertEqual(1, len(wr.load_state(self.dir)["rounds"]))
 
 
 class ScheduleAnswerTest(unittest.TestCase):

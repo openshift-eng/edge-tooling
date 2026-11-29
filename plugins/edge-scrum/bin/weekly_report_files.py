@@ -4,14 +4,18 @@
 chai-bot (the coordinator) fetches; this script decides what to fetch and builds the
 report. They take turns, one *round* at a time:
 
-1. ``step(state_dir)`` (no compact object yet) returns the first round's requests:
-   ``{"status": "fetch", "round": 1, "requests": [{"id", "tool", "args"}, ...]}``.
+1. ``step(state_dir, inputs=...)`` (no results yet) starts a run and returns the first
+   round: ``{"status": "fetch", "round": 1, "requests": [{"id", "tool", "args"}, ...],
+   "loads": [...]}``.
 2. The coordinator makes exactly those tool calls, **one at a time, in the listed order**,
    then calls ``compact(notes=..., match=<every tool of the round>, min_size=1)``. That
    stores the raw results as one object ``{"T1": {"tool", "result"}, "T2": ...}`` in call
-   order, so nothing is retyped.
-3. ``step(state_dir, compact_obj)`` (the object loaded with ``load_result_ids``) files each
-   result under its request, then returns the next round, or
+   order, so nothing is retyped. ``loads`` are stored values (the ``[buffer:...]`` handle
+   of a field value ``query_jira`` shortened): the sandbox loads them itself with
+   ``load_result_ids``, with no tool call.
+3. ``step(state_dir, compact_obj, loaded={handle: value})`` (the object and the values
+   loaded with ``load_result_ids``) files each result under its request, then returns the
+   next round, or
    ``{"status": "report", "text": ...}`` (the report with the scheduler's thread markers),
    or ``{"status": "incomplete", "text": "Weekly health report not posted: ..."}``.
 
@@ -31,6 +35,7 @@ import json
 import os
 import re
 import runpy
+import shutil
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -42,8 +47,11 @@ STATE_FILE = "state.json"
 # Tools the coordinator calls for this script; the compact ``match`` names them all.
 TOOLS = ("query_jira", "get_jira_issue", "list_jira_board_sprints", "list_product_pages_entities",
          "browse_product_pages_schedule", "github_file_content", "resolve_identity",
-         "get_jira_create_meta", "github_pr_checks", "result_head")
+         "get_jira_create_meta", "github_pr_checks")
 COMPACT_MATCH = ",".join(f"{t}*" for t in TOOLS)
+# Not a tool call: a stored value (a ``[buffer:...]`` handle) the sandbox loads with
+# ``load_result_ids`` and passes to :func:`step` as ``loaded``.
+LOAD = "load"
 
 
 class NeedRound(Exception):
@@ -88,18 +96,51 @@ def _labels(compact_obj):
     return sorted(labels, key=lambda k: int(k[1:]))
 
 
-def load_round(state_dir, compact_obj):
-    """File each result of a compact object under the request it answers.
+def _loaded_answer(loaded, handle):
+    """A loaded value as an answer file holds it: ``{"value": text}`` or ``{"error": why}``."""
+    if not isinstance(loaded, dict) or handle not in loaded:
+        return json.dumps({"error": "not loaded"})
+    value = loaded[handle]
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        return json.dumps({"value": value})
+    if isinstance(value, dict) and set(value) == {"error"}:
+        return json.dumps({"error": str(value["error"])})
+    return json.dumps({"error": f"loaded a {type(value).__name__}, not text"})
 
-    The last round sent must not be loaded yet. Its requests were made one at a time, in
-    order, so label ``Tn`` answers request ``n``. A different number of results, or a
+
+def load_round(state_dir, compact_obj, loaded=None):
+    """File each result of a compact object under the request it answers, and each
+    loaded value (``loaded``: handle to value) under its load.
+
+    The last round sent must not be loaded yet. Its tool calls were made one at a time, in
+    order, so label ``Tn`` answers call ``n``. A different number of results, or a
     result of another tool than its request, means the round cannot be matched (a
     result was compacted earlier, a call was left out or added): :class:`StateError`,
-    never a guess."""
+    never a guess. A load the sandbox could not make is filed as its error."""
     state = load_state(state_dir)
     if not state["rounds"] or state["rounds"][-1].get("loaded"):
         raise StateError("no round is waiting for its results")
     rnd = state["rounds"][-1]
+    calls = [r for r in rnd["requests"] if r["tool"] != LOAD]
+    pages = os.path.join(state_dir, "answers")
+    os.makedirs(pages, exist_ok=True)
+    if calls or compact_obj is not None:
+        _file_compact(state, rnd, calls, compact_obj, pages)
+    for req in rnd["requests"]:
+        if req["tool"] == LOAD:
+            name = f"{req['id']}.txt"
+            with open(os.path.join(pages, name), "w", encoding="utf-8") as fh:
+                fh.write(_loaded_answer(loaded, req["args"]["result_id"]))
+            state["answers"][req["key"]] = name
+    rnd["loaded"] = True
+    save_state(state_dir, state)
+
+
+def _file_compact(state, rnd, calls, compact_obj, pages):
+    if compact_obj is None:
+        raise StateError(f"round {rnd['round']}: no compact object was passed for its {len(calls)} call(s)")
     if isinstance(compact_obj, str):
         try:
             compact_obj = json.loads(compact_obj)
@@ -108,12 +149,10 @@ def load_round(state_dir, compact_obj):
     if not isinstance(compact_obj, dict):
         raise StateError(f"round {rnd['round']}: the compact object is not a JSON object")
     labels = _labels(compact_obj)
-    if len(labels) != len(rnd["requests"]):
+    if len(labels) != len(calls):
         raise StateError(f"round {rnd['round']}: the compact object holds {len(labels)} result(s), "
-                         f"{len(rnd['requests'])} were requested")
-    pages = os.path.join(state_dir, "answers")
-    os.makedirs(pages, exist_ok=True)
-    for label, req in zip(labels, rnd["requests"], strict=True):
+                         f"{len(calls)} were requested")
+    for label, req in zip(labels, calls, strict=True):
         entry = compact_obj[label]
         tool = entry.get("tool") if isinstance(entry, dict) else None
         if tool != req["tool"]:
@@ -126,8 +165,18 @@ def load_round(state_dir, compact_obj):
         with open(os.path.join(pages, name), "w", encoding="utf-8") as fh:
             fh.write(result)
         state["answers"][req["key"]] = name
-    rnd["loaded"] = True
-    save_state(state_dir, state)
+
+
+def round_out(number, requests, redo=None):
+    """A round as the coordinator makes it: its tool calls in order, and the stored values
+    the sandbox loads by handle."""
+    out = {"status": "fetch", "round": number,
+           "requests": [{k: r[k] for k in ("id", "tool", "args")} for r in requests if r["tool"] != LOAD],
+           "loads": [r["args"]["result_id"] for r in requests if r["tool"] == LOAD],
+           "compact_match": COMPACT_MATCH}
+    if redo:
+        out["redo"] = redo
+    return out
 
 
 def new_round(state_dir, needed):
@@ -140,7 +189,7 @@ def new_round(state_dir, needed):
                 for n, (tool, args, attempt) in enumerate(needed, 1)]
     state["rounds"].append({"round": number, "requests": requests, "loaded": False})
     save_state(state_dir, state)
-    return number, [{k: r[k] for k in ("id", "tool", "args")} for r in requests]
+    return round_out(number, requests)
 
 
 def _not_posted(inputs):
@@ -159,8 +208,7 @@ def redo_round(state_dir, reason):
         return None
     rnd["redone"] = reason
     save_state(state_dir, state)
-    return {"status": "fetch", "round": rnd["round"], "redo": reason, "compact_match": COMPACT_MATCH,
-            "requests": [{k: r[k] for k in ("id", "tool", "args")} for r in rnd["requests"]]}
+    return round_out(rnd["round"], rnd["requests"], redo=reason)
 
 
 class Answers:
@@ -300,7 +348,7 @@ _FIELD_LINE = re.compile(r"^(\s+)([\w.]+): (.*)$")
 
 def shortened_value_calls(text):
     """The reads that give the whole value of each shortened field on a query_jira page:
-    ``[(line, call)]``, ``call`` a ``result_head`` of the stored value or a
+    ``[(line, call)]``, ``call`` a load of the stored value by its handle or a
     ``get_jira_issue(fields=...)``."""
     out = []
     for n, line in enumerate((text or "").splitlines()):
@@ -309,7 +357,7 @@ def shortened_value_calls(text):
             continue
         stored, pointer = _STORED_NOTE.search(line), _POINTER_NOTE.search(line)
         if stored:
-            out.append((n, ("result_head", {"result_id": stored.group(1), "count": 1000000, "as_chars": True})))
+            out.append((n, (LOAD, {"result_id": stored.group(1)})))
         elif pointer:
             out.append((n, ("get_jira_issue", {"issue_key": pointer.group(1), "fields": pointer.group(2)})))
     return out
@@ -318,11 +366,9 @@ def shortened_value_calls(text):
 def whole_value(call, text):
     """The whole value from a read's answer, or None (failed, cut, or not found)."""
     tool, args = call
-    if tool == "result_head":
+    if tool == LOAD:
         value = parse_json_answer(text)
-        if isinstance(value, dict) and isinstance(value.get("text"), str) and not value.get("truncated"):
-            return value["text"]
-        return None
+        return value["value"] if isinstance(value, dict) and isinstance(value.get("value"), str) else None
     page = as_page(text)
     if isinstance(page, dict):
         return None
@@ -1102,10 +1148,22 @@ def thread_marked(top_post, replies):
 # ---------------------------------------------------------------- entry point
 
 
-def step(state_dir, compact_obj=None, inputs=None, queries=None, mode=None):
-    """One turn of the loop: file the last round's results (``compact_obj``), then return
-    the next round, the report, or the reason it cannot be posted."""
+RUN_FILES = (STATE_FILE, "inputs.json", "answers", "work")
+
+
+def step(state_dir, compact_obj=None, inputs=None, queries=None, mode=None, loaded=None):
+    """One turn of the loop: file the last round's results (``compact_obj``, and the values
+    ``loaded`` by handle), then return the next round, the report, or the reason it cannot
+    be posted. Called with ``inputs`` and no results, it starts a new run: an earlier run's
+    rounds and answers in ``state_dir`` are removed."""
     os.makedirs(state_dir, exist_ok=True)
+    if inputs is not None and compact_obj is None and loaded is None:
+        for name in RUN_FILES:
+            path = os.path.join(state_dir, name)
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            elif os.path.exists(path):
+                os.remove(path)
     inputs_file = os.path.join(state_dir, "inputs.json")
     if inputs is not None and mode:
         inputs = dict(inputs, mode=mode)
@@ -1114,9 +1172,9 @@ def step(state_dir, compact_obj=None, inputs=None, queries=None, mode=None):
             json.dump(inputs, fh)
     with open(inputs_file, encoding="utf-8") as fh:
         inputs = json.load(fh)
-    if compact_obj is not None:
+    if compact_obj is not None or loaded is not None:
         try:
-            load_round(state_dir, compact_obj)
+            load_round(state_dir, compact_obj, loaded)
         except StateError as exc:
             redo = redo_round(state_dir, str(exc))
             if redo is None:
@@ -1127,8 +1185,7 @@ def step(state_dir, compact_obj=None, inputs=None, queries=None, mode=None):
     try:
         return engine(state_dir, inputs, queries).run()
     except NeedRound as need:
-        number, requests = new_round(state_dir, need.requests)
-        return {"status": "fetch", "round": number, "requests": requests, "compact_match": COMPACT_MATCH}
+        return new_round(state_dir, need.requests)
 
 
 # ---------------------------------------------------------------- the sprint-end check-in
