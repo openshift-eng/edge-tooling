@@ -530,6 +530,22 @@ class ScheduleAnswerTest(unittest.TestCase):
     def test_an_empty_schedule_is_no_dates_not_a_failure(self):
         self.assertEqual([], wr.schedule_tasks(json.dumps({"data": []})))
         self.assertEqual([], wr.schedule_tasks("[]"))
+        # The tool's own answer for a release with no schedule (openshift-5.3, 2026-11-29).
+        self.assertEqual([], wr.schedule_tasks("No schedule found for entity. Verify entity_id refers to a release "
+                                               "with a schedule; use search_entities and list_entity_schedules first."))
+
+    def test_the_tools_list_of_tasks(self):
+        # The shape browse_product_pages_schedule answers (openshift-5.1, 2026-11-29): a list of tasks.
+        tasks = [{"date_finish": "2027-03-01", "date_start": "2026-05-01", "days_length": 300, "draft": False,
+                  "flags": [], "hierarchy": "1", "hierarchy_index": 0, "id": 1, "index": 0, "invalid": False,
+                  "level": 1, "link": None, "name": "OpenShift Container Platform GA Release Schedule", "note": "",
+                  "parent_task_id": None, "priority": 0, "schedule_revision_id": 9, "slug": "ga"},
+                 {"date_finish": "2026-08-17", "date_start": "2026-08-17", "level": 2, "id": 2,
+                  "name": "5.1 Development Branch opens", "parent_task_id": 1}]
+        self.assertEqual([{"name": "OpenShift Container Platform GA Release Schedule", "date_start": "2026-05-01",
+                           "date_finish": "2027-03-01"},
+                          {"name": "5.1 Development Branch opens", "date_start": "2026-08-17",
+                           "date_finish": "2026-08-17"}], wr.schedule_tasks(json.dumps(tasks)))
 
     def test_milestones_are_kept(self):
         tasks = [{"name": "Main Branch Open for 9.3", "date_start": "2030-03-01", "date_finish": "2030-03-01", "id": 7}]
@@ -631,6 +647,80 @@ class CheckinHardeningTest(unittest.TestCase):
         self.assertEqual([], kinds)  # neither a not-started nor a looks-done reply
         self.assertIn("|OCPEDGE-10>", next(r["text"] for r in out["replies"] if r["kind"] == "not_checked"))
         self.assertNotIn("|OCPEDGE-10>", next(r["text"] for r in out["replies"] if r["kind"] == "carrying_over"))
+
+
+
+# Task names and dates of the real schedules (browse_product_pages_schedule, 2026-11-29). Only
+# the fields the script keeps; the tool also sends id, level, parent_task_id, flags and more.
+REAL_SCHEDULE_51 = [(n, a, b) for n, a, b in (
+    ("OpenShift Container Platform GA Release Schedule", "2026-04-27", "2027-02-26"),
+    ("Program Team Release Readiness for 5.1", "2026-04-27", "2027-01-26"),
+    ("RHEL 10.2 AND RHEL 9.8", "2026-05-19", "2026-05-19"), ("Kubernetes 1.37 GA", "2026-08-26", "2026-08-26"),
+    ("OCP 5.0 GA", "2026-10-27", "2026-10-27"), ("5.1 GA Go/No-Go (1 week prior to GA)", "2027-01-26", "2027-01-26"),
+    ("Program Preparation and Communication", "2026-08-17", "2026-08-31"),
+    ("Development for 5.1", "2026-08-17", "2026-11-06"), ("5.1 Development Branch opens", "2026-08-17", "2026-08-17"),
+    ("Sprint 293", "2026-08-17", "2026-09-04"), ("Sprint 297", "2026-11-09", "2026-11-27"),
+    ("Stabilization for 5.1", "2026-11-09", "2026-11-27"),
+    ("Pencils Down / Stabilization Gate for OCP 5.1", "2026-11-13", "2026-11-13"),
+    ("Main Branch Open for 5.2", "2026-11-30", "2026-11-30"),
+    ("Post-Branching / Feature Freeze", "2026-11-30", "2027-01-29"),
+    ("5.1 Sprint Goal - GA ready RC by Dec 18", "2026-11-30", "2026-12-18"),
+    ("Target Delivery Window for OCP 5.1", "2027-02-01", "2027-02-26"))]
+REAL_SCHEDULE_50 = [(n, a, b) for n, a, b in (
+    ("OpenShift Container Platform GA Release Schedule", "2025-12-22", "2026-11-23"),
+    ("Program Team Release Readiness for 5.0", "2025-12-22", "2026-10-28"), ("OCP 4.22 GA", "2026-06-09", "2026-06-09"),
+    ("5.0 GA Go/No-Go (1 week prior to GA)", "2026-10-28", "2026-10-28"),
+    ("Feature Development for 5.0", "2026-04-13", "2026-08-14"),
+    ("5.0 Development Branch opens", "2026-04-13", "2026-04-13"),
+    ("Pencils Down / Stabilization for OCP 5.0", "2026-07-31", "2026-07-31"),
+    ("Master Branch Open for 5.1", "2026-08-14", "2026-08-14"), ("Stabilization for 5.0", "2026-08-17", "2026-10-30"),
+    ("Target GA for OCP 5.0", "2026-11-03", "2026-11-03"))]
+
+
+def schedule_answer(rows):
+    return json.dumps([{"name": n, "date_start": a, "date_finish": b, "level": 1, "id": i, "parent_task_id": None}
+                       for i, (n, a, b) in enumerate(rows)])
+
+
+class ReleaseScheduleTest(unittest.TestCase):
+    def test_the_real_schedules_are_their_own(self):
+        self.assertIsInstance(wr.release_schedule(schedule_answer(REAL_SCHEDULE_51), "5.1"), list)
+        self.assertIsInstance(wr.release_schedule(schedule_answer(REAL_SCHEDULE_50), "5.0"), list)
+
+    def test_a_swapped_answer_is_never_used(self):
+        # 5.1's schedule names 5.0 ("OCP 5.0 GA") and 5.2 ("Main Branch Open for 5.2") once each.
+        for release in ("5.0", "5.2"):
+            self.assertEqual({"error": f"the schedule answer is not the {release} schedule"},
+                             wr.release_schedule(schedule_answer(REAL_SCHEDULE_51), release))
+        self.assertIn("error", wr.release_schedule(schedule_answer(REAL_SCHEDULE_50), "5.1"))
+
+    def test_the_real_51_schedule_places_the_release(self):
+        sprints = [{"id": str(86353 + n - 293), "name": f"OpenShift Edge Sprint {n}", "originBoardId": 11479,
+                    "state": "closed" if n < 297 else "active" if n == 297 else "future",
+                    "start_date": f"{s}T13:00:00.000Z", "end_date": f"{e}T13:00:00.000Z"}
+                   for n, s, e in ((293, "2026-08-17", "2026-09-07"), (294, "2026-09-07", "2026-09-28"),
+                                   (295, "2026-09-28", "2026-10-19"), (296, "2026-10-19", "2026-11-09"),
+                                   (297, "2026-11-09", "2026-11-30"), (298, "2026-11-30", "2026-12-21"))]
+        schedules = {"5.1": wr.release_schedule(schedule_answer(REAL_SCHEDULE_51), "5.1"),
+                     "5.0": wr.release_schedule(schedule_answer(REAL_SCHEDULE_50), "5.0")}
+        w = ch.sc.build_context({"today": "2026-11-26", "board_id": 11479, "sprints": sprints,
+                                 "schedules": schedules, "release": "5.1"})["release"]
+        self.assertEqual(("pre-branch-cut", "OpenShift Edge Sprint 293", "OpenShift Edge Sprint 297"),
+                         (w["phase"], w["refinement_sprint"]["name"], w["branch_cut_sprint"]["name"]))
+
+    def test_a_swapped_answer_is_asked_for_again_once(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d))
+        engine = wr.Engine(d, {"today": "2026-11-26"})
+        given = {}
+        engine.answers.get = lambda key: given.get(key)
+        calls = [("browse_product_pages_schedule", {"entity_id": 50}), ("browse_product_pages_schedule", {"entity_id": 51})]
+        given[wr.request_key(*calls[0], 1)] = schedule_answer(REAL_SCHEDULE_51)  # swapped
+        given[wr.request_key(*calls[1], 1)] = schedule_answer(REAL_SCHEDULE_50)
+        asked = ["5.0", "5.1"]
+        with self.assertRaises(wr.NeedRound) as need:
+            engine.ask_retrying(calls, lambda t, i: not isinstance(wr.release_schedule(t, asked[i]), dict))
+        self.assertEqual([(c[0], c[1], 2) for c in calls], need.exception.requests)
 
 
 if __name__ == "__main__":

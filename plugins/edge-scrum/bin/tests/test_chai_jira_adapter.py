@@ -1570,10 +1570,8 @@ class SkillPagingTest(unittest.TestCase):
     """Paging is the weekly report script's (``weekly_report_files``: every page it needs is a
     request of a round); no chai skill tells the coordinator to page ``query_jira`` itself."""
 
-    DEPRECATED = ("weekly-health-report", "sprint-health", "release-health")  # removed after #1415 deploys
-
     def test_no_skill_pages_query_jira(self):
-        for name in sorted(n for n in os.listdir(CHAI) if n not in self.DEPRECATED):
+        for name in sorted(os.listdir(CHAI)):
             with self.subTest(skill=name), open(os.path.join(CHAI, name, "SKILL.md"), encoding="utf-8") as fh:
                 text = fh.read()
             self.assertNotIn("AND key <", text)

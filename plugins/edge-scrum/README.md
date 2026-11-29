@@ -113,7 +113,6 @@ Playbooks under [`chai/`](chai/) are for the chai-bot coordinator, not Claude Co
 |-------|--------------|
 | [`scrum-context`](chai/scrum-context/SKILL.md) | Current sprint and week, release phases, ceremonies, team availability per sprint |
 | [`weekly-report`](chai/weekly-report/SKILL.md) | The weekly report of edge-context decision 0018 (3-line post, details and owner-mentioned actions in the thread), and the sprint-end check-in's data |
-| `weekly-health-report`, `sprint-health`, `release-health` | Deprecated: replaced by `weekly-report`; removed once ship-help-bot#1415 is deployed |
 
 `weekly-report` runs [`bin/weekly_report_files.py`](bin/weekly_report_files.py) in the code sandbox. The script decides every Jira query, its paging and its retries; chai-bot fetches one round of requests at a time, stores the results by reference with `compact` (nothing retyped), and the script returns the next round or the finished report, which chai-bot posts exactly as returned. The steps are the weekly report's shared fetch plan (each Jira list fetched once for all sections, in waves), with [`bin/chai_jira_adapter.py`](bin/chai_jira_adapter.py) parsing `query_jira` pages and the other [`bin/`](bin/) scripts computing the report. [`bin/tests/test_weekly_report_files.py`](bin/tests/test_weekly_report_files.py) runs every scenario of the chain test through the script and requires the same output.
 

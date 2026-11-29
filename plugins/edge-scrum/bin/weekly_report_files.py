@@ -245,9 +245,16 @@ def as_page(text):
     return text
 
 
+NO_SCHEDULE = "No schedule found for entity"  # browse_product_pages_schedule's answer for a release with none
+
+
 def schedule_tasks(text):
     """``browse_product_pages_schedule``'s answer → its milestones (``[]``: listed, no dates), or
-    ``{"error": ...}`` when the call failed or the answer cannot be read."""
+    ``{"error": ...}`` when the call failed or the answer cannot be read. The tool answers a
+    JSON list of tasks (``name``, ``date_start``, ``date_finish``, ...), or the text
+    "No schedule found for entity. ..." for a release that has no schedule yet."""
+    if isinstance(text, str) and text.strip().startswith(NO_SCHEDULE):
+        return []
     value = parse_json_answer(text)
     if isinstance(value, dict) and value.get("error") is not None:
         return {"error": str(value["error"])}
@@ -261,6 +268,25 @@ def schedule_tasks(text):
         return {"error": "schedule answer not readable"}
     keep = ("name", "date", "date_start", "date_finish", "start", "end")
     return [{k: t.get(k) for k in keep if t.get(k) is not None} for t in value if isinstance(t, dict)]
+
+
+def release_schedule(text, release):
+    """:func:`schedule_tasks` for ``release``'s schedule. Answers are matched to calls by order,
+    and every schedule also names other releases ("OCP 5.0 GA", "Main Branch Open for 5.2"),
+    so an answer is not taken as ``release``'s when its task names give another X.Y more often,
+    at least twice (5.1's schedule names 5.1 about nine times, 5.0 and 5.2 once each). Such an
+    answer is an error, never used."""
+    tasks = schedule_tasks(text)
+    if isinstance(tasks, dict) or not tasks:
+        return tasks
+    counts = {}
+    for t in tasks:
+        for token in re.findall(r"(?<![\d.])(\d+\.\d+)(?![\d.])", t.get("name") or ""):
+            counts[token] = counts.get(token, 0) + 1
+    top = max(counts.values()) if counts else 0
+    if top >= 2 and counts.get(release, 0) < top:  # another release clearly owns these tasks
+        return {"error": f"the schedule answer is not the {release} schedule"}
+    return tasks
 
 
 # A field value query_jira shortened at its inline limit, with where the whole value is:
@@ -614,9 +640,15 @@ class Engine:
 
     def ask_retrying(self, calls, ok):
         """Answers for ``calls`` (``(tool, args)``): each call whose answer is not ``ok`` is sent
-        again once, and its second answer is used."""
+        again once, and its second answer is used. ``ok(text)``, or ``ok(text, index)`` when the
+        check depends on the call (an answer that must be for that call's release)."""
+        def is_ok(text, i):
+            try:
+                return ok(text, i)
+            except TypeError:
+                return ok(text)
         first = self.ask([(t, a, 1) for t, a in calls])
-        again = [i for i, text in enumerate(first) if not ok(text)]
+        again = [i for i, text in enumerate(first) if not is_ok(text, i)]
         if not again:
             return first
         second = self.ask([(calls[i][0], calls[i][1], 2) for i in again])
@@ -700,16 +732,19 @@ class Engine:
             if lower:
                 needed.add(max(lower, key=sc.parse_version))
         needed = sorted(needed, key=sc.parse_version)
-        calls = [("browse_product_pages_schedule", {"entity_id": listed[r]}) for r in needed if r in listed]
-        answers = (dict(zip([r for r in needed if r in listed],
-                            self.ask_retrying(calls, lambda t: not isinstance(schedule_tasks(t), dict)), strict=True))
+        asked = [r for r in needed if r in listed]
+        calls = [("browse_product_pages_schedule", {"entity_id": listed[r]}) for r in asked]
+        # Answers are matched to calls by order, and all are the same tool, so each answer must
+        # show it is that release's schedule; one that does not is asked for again once.
+        answers = (dict(zip(asked, self.ask_retrying(
+            calls, lambda t, i: not isinstance(release_schedule(t, asked[i]), dict)), strict=True))
                    if calls else {})
         out = {}
         for r in needed:
             if r not in listed:
                 out[r] = []
                 continue
-            out[r] = schedule_tasks(answers[r])
+            out[r] = release_schedule(answers[r], r)
         return out
 
     # -- computations (ported from the chain test's WeeklyRun)
