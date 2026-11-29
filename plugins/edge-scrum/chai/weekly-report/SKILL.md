@@ -30,6 +30,11 @@ through `compact`, so you never retype a Jira page.
 
 ## 2. Start (one `sandbox_exec`)
 
+The code sandbox can reach GitHub: this download was verified from chai-bot's sandbox
+(codeload.github.com, HTTP 200, about 0.5 s). Run the code below as written; never decide
+without running it that a step cannot work. Only an error the code itself raised is a
+failure.
+
 ```python
 import io, json, os, sys, tarfile, urllib.request
 STATE = os.path.join(os.getcwd(), "weekly-report")  # the session directory (/tmp is not writable)
@@ -53,8 +58,8 @@ print(json.dumps({"status": out["status"], "round": out.get("round"), "redo": bo
                   "requests": len(out.get("requests", [])), "result_id": rid}))
 ```
 
-If the download fails, the run cannot start: say so as in section 5 with
-`Weekly health report not posted: edge-tooling could not be downloaded: <error>`.
+If the download raises an error, the run cannot start: say so as in section 5 with
+`Weekly health report not posted: edge-tooling could not be downloaded: <the error it raised>`.
 
 ## 3. Each round
 
@@ -114,6 +119,7 @@ interactive run (DM): 1. no_action_required(reason=failure)
 
 ## Rules
 
+- Never skip a step because you expect it to fail: run it, and report only an error it raised.
 - Never pause to ask a question: a scheduled run has nobody to answer. Decide by these
   rules and the scrum-context skill's; what they cannot decide is left out (an input
   key) or reported by the script under Left out.
