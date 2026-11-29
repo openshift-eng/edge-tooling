@@ -5,6 +5,8 @@
    to "Main Branch Open for <X.Y>", and only the old name matched.
 2. The final-week split put Code Review and POST issues under "other status".
 
+Also: an OCPBUGS blocker in Release Pending (done for the team) was still a blocker.
+
 All keys, names, sprints and dates are synthetic (public repository).
 """
 
@@ -16,7 +18,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import chai_report as cr  # noqa: E402
 import scrum_context as sc  # noqa: E402
-from _jira_transforms import DONE_STATUSES_SPRINT  # noqa: E402
+from _jira_transforms import DONE_STATUSES_SPRINT, extract_blocked_by  # noqa: E402
 
 START = dt.date(2030, 1, 7)  # Test Sprint 10 starts; 3-week sprints
 
@@ -100,6 +102,15 @@ class StatusStageTest(unittest.TestCase):
 
     def test_release_pending_is_done(self):
         self.assertIn("Release Pending", DONE_STATUSES_SPRINT)
+
+    def test_an_ocpbugs_blocker_in_release_pending_is_done(self):
+        def link(key, status):
+            return {"type": {"inward": "is blocked by"},
+                    "inward_issue": {"key": key, "status": {"name": status}}}
+        issue = {"issuelinks": [link("OCPBUGS-1", "Release Pending"), link("TEST-2", "Release Pending"),
+                                link("OCPBUGS-3", "POST"), link("OCPBUGS-4", "Verified")]}
+        self.assertEqual(["TEST-2", "OCPBUGS-3"], extract_blocked_by(issue))
+        self.assertEqual(["OCPBUGS-1", "TEST-2", "OCPBUGS-3"], extract_blocked_by(issue, {"Verified"}))
 
 
 if __name__ == "__main__":

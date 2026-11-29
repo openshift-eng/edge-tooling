@@ -47,7 +47,7 @@ returned or the code raised is a failure.
 
 ```python
 import hashlib, json, os, re, sys, uuid
-BUNDLE_SHA256 = "b1f5f9ec4ad6612952d8ca59c5f32c4cf6381d4978aabf12de550b97ee5a10f2"
+BUNDLE_SHA256 = "f50fefab8f4b06391f18083dd458f6d94ad6082536587433f34d6ad61d34fe22"
 BUNDLE = "<the bundle's result_id>"
 INPUTS = {}  # the dict of section 1
 STATE = os.path.join(os.getcwd(), "weekly-report")  # the session directory (/tmp is not writable)
