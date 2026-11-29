@@ -723,5 +723,17 @@ class ReleaseScheduleTest(unittest.TestCase):
         self.assertEqual([(c[0], c[1], 2) for c in calls], need.exception.requests)
 
 
+
+class CheckinConflictTest(unittest.TestCase):
+    def test_a_conflict_seen_only_by_not_started_and_candidates_is_still_not_checked(self):
+        cw = checkin_world()
+        cw["not_started"]["OCPEDGE"]["OCPEDGE-10"] = B("OCPEDGE-10", status="To Do", summary="Moved")
+        del cw["in_progress"]["OCPEDGE"]["OCPEDGE-10"]  # In Progress in one query, To Do in another
+        out, _ = run_checkin(cw)
+        not_checked = next(r["text"] for r in out["replies"] if r["kind"] == "not_checked")
+        self.assertEqual(1, not_checked.count("|OCPEDGE-10>"))
+        self.assertEqual([], [r for r in out["replies"] if r.get("key") == "OCPEDGE-10"])
+
+
 if __name__ == "__main__":
     unittest.main()

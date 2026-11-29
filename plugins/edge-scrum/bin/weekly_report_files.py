@@ -1263,7 +1263,13 @@ class CheckinEngine(Engine):
 
         def issues(prefix):
             return [i for p in CHECKIN_PROJECTS for i in got[f"{prefix}_{p}"]["issues"] if i["key"] not in conflict]
-        conflicted = [i for p in CHECKIN_PROJECTS for i in got[f"in_progress_{p}"]["issues"] if i["key"] in conflict]
+        conflicted, seen = [], set()  # from every query that saw it, once per key
+        for prefix in ("in_progress", "not_started", "candidates"):
+            for p in CHECKIN_PROJECTS:
+                for i in got[f"{prefix}_{p}"]["issues"]:
+                    if i["key"] in conflict and i["key"] not in seen:
+                        seen.add(i["key"])
+                        conflicted.append(i)
         candidates = issues("candidates")
         cand_keys = [i["key"] for i in candidates]
         epic_keys = sorted({(i.get("parent") or {}).get("key") for i in got["issues_no_component"]["issues"]}
