@@ -30,25 +30,27 @@ through `compact`, so you never retype a Jira page.
 
 ## 2. Start
 
-The code sandbox has no network: the scripts reach it as a stored result, a bundle of
-`plugins/edge-scrum/bin/*.py` whose SHA-256 this skill names. Make these three calls as
+The code sandbox has no network: the scripts reach it as stored results. chai-bot fetches
+every `plugins/edge-scrum/bin/*.py` file the repository lists, and the sandbox checks each
+one against the listing's git blob SHA before it runs anything. Make these calls as
 written; never decide without making one that it cannot work. Only an error a call
 returned or the code raised is a failure.
 
-1. `fetch_web_content(url="https://raw.githubusercontent.com/openshift-eng/edge-tooling/main/plugins/edge-scrum/bundle/weekly-report.json", head=1)`.
-   Its `result_id` is the bundle. If it returns an error, the run cannot start: say so as
-   in section 5 with `Weekly health report not posted: the edge-scrum scripts could not be
-   fetched: <the error>` (`Sprint-end check-in not posted: ...` for `mode: "checkin"`).
+1. `fetch_web_content(url="https://api.github.com/repos/openshift-eng/edge-tooling/contents/plugins/edge-scrum/bin?ref=main", jq="length")`.
+   Its `result_id` is the listing. If this or a later fetch returns an error, the run
+   cannot start: say so as in section 5 with `Weekly health report not posted: the
+   edge-scrum scripts could not be fetched: <the error>` (`Sprint-end check-in not
+   posted: ...` for `mode: "checkin"`).
 2. `compact(notes="weekly report: earlier results", match="query_jira*,get_jira_issue*,list_jira_board_sprints*,list_product_pages_entities*,browse_product_pages_schedule*,github_file_content*,resolve_identity*,get_jira_create_meta*,github_pr_checks*", min_size=1)`.
    This packs away the results of these tools made earlier in this conversation (for
    example a roster read for the inputs), so round 1's `compact` holds only round 1's
    results. Its object is not used; an answer that there was nothing to compact is fine.
-3. One `sandbox_exec` with `load_result_ids=[<the bundle's result_id>]`, running:
+3. One `sandbox_exec` with `load_result_ids=[<the listing's result_id>]`. It prints the
+   files to fetch:
 
 ```python
 import hashlib, json, os, re, sys, uuid
-BUNDLE_SHA256 = "f50fefab8f4b06391f18083dd458f6d94ad6082536587433f34d6ad61d34fe22"
-BUNDLE = "<the bundle's result_id>"
+LISTING = "<the listing's result_id>"
 INPUTS = {}  # the dict of section 1
 STATE = os.path.join(os.getcwd(), "weekly-report")  # the session directory (/tmp is not writable)
 SRC = os.path.join(os.getcwd(), "edge-scrum-bin")
@@ -56,9 +58,9 @@ NOT_POSTED = "Sprint-end check-in not posted" if INPUTS.get("mode") == "checkin"
 RUN, STEP = uuid.uuid4().hex[:8], 0
 
 
-def bundle_sha256(files):
-    manifest = {name: hashlib.sha256(text.encode("utf-8")).hexdigest() for name, text in files.items()}
-    return hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+def blob_sha(text):  # git's blob SHA, as the listing gives it
+    data = text.encode("utf-8")
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
 def save(out):
@@ -70,23 +72,43 @@ def save(out):
                       "requests": len(out.get("requests", [])), "loads": out.get("loads", []), "stored": label}))
 
 
-try:
-    bundle = results.get(BUNDLE)
-    files = (json.loads(bundle) if isinstance(bundle, (str, bytes)) else bundle)["files"]
-    got = bundle_sha256(files)
-except Exception as exc:
-    files, got = None, f"unreadable ({type(exc).__name__})"
-if got != BUNDLE_SHA256:
-    shown = got[:16] if re.fullmatch(r"[0-9a-f]{64}", got) else got
-    out = {"status": "incomplete", "text": f"{NOT_POSTED}: the edge-scrum scripts do not match this skill "
-                                           f"(bundle SHA-256 {shown}, expected {BUNDLE_SHA256[:16]})"}
+listing = results.get(LISTING)
+listing = json.loads(listing) if isinstance(listing, (str, bytes)) else listing
+SCRIPTS = {e["name"]: e for e in (listing if isinstance(listing, list) else [])
+           if isinstance(e, dict) and e.get("type") == "file" and re.fullmatch(r"[\w.-]+\.py", str(e.get("name")))
+           and str(e.get("download_url", "")).startswith("https://raw.githubusercontent.com/")}
+print(json.dumps({"fetch": [e["download_url"] for e in SCRIPTS.values()]}))
+```
+
+**Step 4.** For each URL of the printed `fetch` list, in order, one at a time:
+`fetch_web_content(url=<the URL>, head=1)`. Note each `result_id`.
+
+**Step 5.** One `sandbox_exec` with `load_result_ids` = every `result_id` of step 4. It checks the
+files and starts the run:
+
+```python
+found = {}
+for entry in results.list():
+    rid = entry.get("id")
+    if not rid or rid == LISTING:
+        continue
+    try:
+        text = results.get(rid)
+    except Exception:
+        continue
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="replace")
+    if isinstance(text, str):
+        found[blob_sha(text)] = text
+missing = sorted(name for name, e in SCRIPTS.items() if e.get("sha") not in found)
+if missing or "weekly_report_files.py" not in SCRIPTS:
+    out = {"status": "incomplete", "text": f"{NOT_POSTED}: the edge-scrum scripts do not match the repository "
+                                           f"listing: {', '.join(missing) or 'weekly_report_files.py is not listed'}"}
 else:
     os.makedirs(SRC, exist_ok=True)
-    for name, text in files.items():
-        if not re.fullmatch(r"[\w.-]+\.py", name):
-            raise ValueError(f"unexpected file name in the bundle: {name!r}")
+    for name, e in SCRIPTS.items():
         with open(os.path.join(SRC, name), "w", encoding="utf-8") as fh:
-            fh.write(text)
+            fh.write(found[e["sha"]])
     sys.path.insert(0, SRC)
     import weekly_report_files as wr
     out = wr.step(STATE, inputs=INPUTS)
@@ -171,5 +193,5 @@ interactive run (DM): 1. no_action_required(reason=failure)
   key) or reported by the script under Left out.
 - Never retype or summarize a Jira page, a script output or the report.
 - Never change a request's arguments, and never fetch anything the script did not ask for
-  (besides the bundle of section 2).
+  (besides the scripts of section 2).
 - The script's line is the whole explanation of a failure; do not add figures or guesses.
