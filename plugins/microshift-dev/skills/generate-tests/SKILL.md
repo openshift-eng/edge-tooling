@@ -42,10 +42,21 @@ discovery rules, validation commands, harness constraints — live in
 
 ### Step 1: Analyze OCPSTRAT Ticket
 
+Walk the ticket's context **top-down**, not just its direct links:
+
 - Fetch the Jira ticket from `https://redhat.atlassian.net/browse/<JIRA-TICKET-ID>`
 - Extract feature description, acceptance criteria, and technical details
-- Identify all linked USHIFT tickets (look in "Issue Links" section)
-- Find GitHub PR links from USHIFT tickets or OCPSTRAT ticket
+- Identify the epic (parent) of the analyzed ticket and list **all its child
+  stories**, not only tickets directly linked from the analyzed one. For each
+  child story, capture: summary, status, assignee, and any implementing PR
+- Check the parent and one level of sibling features for interacting behavior
+  (e.g., a CA-consolidation feature that changes what a renewal test should
+  assert)
+- Identify all linked implementation tickets (look in "Issue Links" section)
+- Find GitHub PR links from linked tickets or the analyzed ticket
+- **Re-read the analyzed ticket's acceptance criteria after the walk**: ACs
+  added after the initial design (late customer feedback) are a common source
+  of missed requirements
 
 **VALIDATION - Check for sufficient information**:
 After analyzing the ticket, verify:
