@@ -59,6 +59,18 @@ directory). To place new tests:
    to the most similar suites and import only `test/resources/*.resource`
    files (resource files must not contain test cases)
 
+## Runtime Cost Model
+
+Cost units for estimating a scenario's runtime:
+
+- Service restart (e.g. MicroShift): ~40-60s
+- Mandated sleeps and observation windows (sum them explicitly)
+- Full setup/teardown per scenario when scenarios run on separate VMs
+
+CI runs scenarios in parallel, one VM each, with `TEST_EXECUTION_TIMEOUT`
+defaulting to 30m per scenario. Warn when a scenario's estimate approaches
+the window or a suite's total strains the parallel budget.
+
 ## Validation Commands
 
 Robot Framework and Robocop come from a venv built off `test/requirements.txt`

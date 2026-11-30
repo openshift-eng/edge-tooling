@@ -153,6 +153,18 @@ some scenarios untestable by design). A scenario that fights the constraints
 redesigned or rejected at generation time — not discovered untestable after
 an on-host iteration.
 
+**Consolidation rule**: group acceptance criteria that exercise the same
+physical operations into one test scenario with one keyword per AC — each
+keyword named for its criterion and failing with its own message. Emit a
+runtime cost estimate per scenario using the profile's cost units, and warn
+when a suite approaches the profile's CI scenario window. One scenario per
+AC by default produces too many tests and too much runtime.
+
+**Traceability table**: build an acceptance-criterion → test case(s) → owner
+map (owner = existing PR test, generated test, or none). **Every AC must
+appear.** Any AC with no test is flagged as a gap in the Step 6 summary
+regardless of how many tests were generated.
+
 ### Step 4: Create Robot Framework Test Files
 
 **BEFORE writing any tests:**
@@ -332,3 +344,7 @@ Provide:
 - Git branch created (branch name and repository path) - if created
 - Coverage gaps addressed
 - Remaining gaps (if any)
+- **Traceability table** (AC → test case(s) → owner), with every acceptance
+  criterion that has no test explicitly flagged as a gap
+- **Runtime cost estimate** per generated scenario, with a warning if the
+  suite approaches the CI scenario window
