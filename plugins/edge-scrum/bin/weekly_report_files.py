@@ -53,7 +53,6 @@ TOOLS = ("query_jira", "get_jira_issue", "list_jira_board_sprints", "list_produc
 # such a result in its own buffer, so pages are passed by result_id (``pages``), not packed.
 PAGE_TOOL = "query_jira"
 COMPACT_MATCH = ",".join(f"{t}*" for t in TOOLS if t != PAGE_TOOL)
-_HANDLE_SEQ = re.compile(r"#(\d+)\]$")
 # Not a tool call: a stored value (a ``[buffer:...]`` handle) the sandbox loads with
 # ``load_result_ids`` and passes to :func:`step` as ``loaded``.
 LOAD = "load"
@@ -131,7 +130,7 @@ def load_round(state_dir, compact_obj, loaded=None, pages=None):
     calls = [r for r in rnd["requests"] if r["tool"] not in (LOAD, PAGE_TOOL)]
     answers = os.path.join(state_dir, "answers")
     os.makedirs(answers, exist_ok=True)
-    _file_pages(state, rnd, pages, loaded, answers)
+    _file_pages(state_dir, state, rnd, pages, loaded, answers)
     if calls or compact_obj is not None:
         _file_compact(state, rnd, calls, compact_obj, answers)
     for req in rnd["requests"]:
@@ -144,35 +143,47 @@ def load_round(state_dir, compact_obj, loaded=None, pages=None):
     save_state(state_dir, state)
 
 
-def _file_pages(state, rnd, pages, loaded, answers):
-    """File each query_jira page, taken by the result_id its call returned (``pages``: one per
-    query_jira request, in request order; "" for a call that returned an error and no
-    result_id). The calls were made one at a time in order, so their handles' numbers rise
-    in that order and above every earlier round's: anything else is a swapped or stale
-    handle, :class:`StateError`, never a guess."""
+_PAGE_HANDLE = re.compile(r"^\[\w+:jira_query(?:_\w+)?#(\d+)\]$")
+
+
+def page_handles(ids):
+    """The query_jira page handles among result IDs (``[buffer:jira_query#12]``), by number.
+    The number is the session's result counter, so it rises in call order."""
+    found = {}
+    for rid in ids or []:
+        m = _PAGE_HANDLE.match(str(rid).strip())
+        if m:
+            found[int(m.group(1))] = str(rid).strip()
+    return [found[n] for n in sorted(found)]
+
+
+def _file_pages(state_dir, state, rnd, pages, loaded, answers):
+    """File each query_jira page under its request. ``pages`` are the query_jira handles the
+    sandbox has loaded, in any order: this round's are the ones numbered above every earlier
+    round's (and above a failed attempt of this round), and their numbers rise in call
+    order, so the n-th of them answers the n-th query_jira request. Another count is a call
+    left out or added, or one that failed without a result_id: :class:`StateError`, and the
+    round is asked again, never guessed."""
     reqs = [r for r in rnd["requests"] if r["tool"] == PAGE_TOOL]
-    pages = list(pages or [])
-    if len(pages) != len(reqs):
-        raise StateError(f"round {rnd['round']}: {len(pages)} query_jira result_id(s) were passed, "
+    floor = max(state.get("last_page_seq", -1), rnd.get("page_floor", -1))
+    seqs = {h: int(_PAGE_HANDLE.match(h).group(1)) for h in page_handles(pages)}
+    new = [h for h, n in seqs.items() if n > floor]
+    if len(new) != len(reqs):
+        if new:  # a redo takes only pages newer than this attempt's
+            rnd["page_floor"] = max(seqs[h] for h in new)
+            save_state(state_dir, state)
+        raise StateError(f"round {rnd['round']}: {len(new)} new query_jira page(s) were loaded, "
                          f"{len(reqs)} were requested")
-    last = state.get("last_page_seq", -1)
-    for req, handle in zip(reqs, pages, strict=True):
-        if handle:
-            m = _HANDLE_SEQ.search(str(handle))
-            if not m or int(m.group(1)) <= last:
-                raise StateError(f"round {rnd['round']}: the result_id {handle} for request {req['id']} is out of "
-                                 "call order")
-            last = int(m.group(1))
-            got = json.loads(_loaded_answer(loaded, handle))
-            text = got.get("value", json.dumps({"error": f"query_jira result {handle} could not be loaded: "
-                                                         f"{got.get('error')}"}))
-        else:
-            text = json.dumps({"error": "query_jira call failed (no result_id)"})
+    for req, handle in zip(reqs, new, strict=True):
+        got = json.loads(_loaded_answer(loaded, handle))
+        text = got.get("value", json.dumps({"error": f"query_jira result {handle} could not be loaded: "
+                                                     f"{got.get('error')}"}))
         name = f"{req['id']}.txt"
         with open(os.path.join(answers, name), "w", encoding="utf-8") as fh:
             fh.write(text)
         state["answers"][req["key"]] = name
-    state["last_page_seq"] = last
+    if new:
+        state["last_page_seq"] = seqs[new[-1]]
 
 
 def _file_compact(state, rnd, calls, compact_obj, pages):

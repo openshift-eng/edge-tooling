@@ -253,7 +253,7 @@ class RoundMechanicsTest(unittest.TestCase):
         self.assertIn("holds 1 result(s), 3 were requested", out["redo"])
         out = wr.step(self.dir, **dict(short, pages=[]))
         self.assertEqual("incomplete", out["status"])
-        self.assertEqual("Weekly health report not posted: round 1: 0 query_jira result_id(s) were passed, "
+        self.assertEqual("Weekly health report not posted: round 1: 0 new query_jira page(s) were loaded, "
                          "1 were requested", out["text"])
 
     def test_the_round_asked_again_is_filed_when_it_matches(self):
@@ -271,18 +271,23 @@ class RoundMechanicsTest(unittest.TestCase):
         self.assertEqual("fetch", out["status"])
         self.assertIn("T2 is a query_jira result, request r1.2 is github_file_content", out["redo"])
 
-    def test_page_result_ids_out_of_call_order_are_not_matched(self):
+    def test_pages_are_matched_by_their_numbers_not_the_order_given(self):
         wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1)])
-        with self.assertRaises(wr.StateError) as err:
-            wr.load_round(self.dir, None, {"[buffer:jira_query#9]": "A", "[buffer:jira_query#8]": "B"},
-                          ["[buffer:jira_query#9]", "[buffer:jira_query#8]"])
-        self.assertIn("[buffer:jira_query#8] for request r1.2 is out of call order", str(err.exception))
+        handles = ["[buffer:jira_query#9]", "[object:compact#3]", "[buffer:jira_field#8]", "[buffer:jira_query#7]"]
+        wr.load_round(self.dir, None, {"[buffer:jira_query#9]": "B", "[buffer:jira_query#7]": "A"}, handles)
+        answers = wr.Answers(self.dir)
+        self.assertEqual(["A", "B"], [answers.get(wr.request_key("query_jira", {"jql": j}, 1)) for j in "ab"])
 
-    def test_a_page_without_a_result_id_is_a_failed_call(self):
-        wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1)])
-        wr.load_round(self.dir, None, {}, [""])
-        got = wr.Answers(self.dir).get(wr.request_key("query_jira", {"jql": "a"}, 1))
-        self.assertEqual({"error": "query_jira call failed (no result_id)"}, wr.as_page(got))
+    def test_a_redo_takes_only_pages_newer_than_the_failed_attempt(self):
+        wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1)])
+        with self.assertRaises(wr.StateError) as err:  # one call failed without a result_id
+            wr.load_round(self.dir, None, {"[buffer:jira_query#5]": "old"}, ["[buffer:jira_query#5]"])
+        self.assertIn("1 new query_jira page(s) were loaded, 2 were requested", str(err.exception))
+        pages = ["[buffer:jira_query#5]", "[buffer:jira_query#11]", "[buffer:jira_query#12]"]
+        wr.load_round(self.dir, None, {"[buffer:jira_query#11]": "A", "[buffer:jira_query#12]": "B",
+                                       "[buffer:jira_query#5]": "old"}, pages)
+        answers = wr.Answers(self.dir)
+        self.assertEqual(["A", "B"], [answers.get(wr.request_key("query_jira", {"jql": j}, 1)) for j in "ab"])
 
     def test_labels_sort_numerically(self):
         self.assertEqual(["T1", "T2", "T10"], wr._labels({"T10": 0, "T2": 0, "T1": 0, "kept": 0}))
@@ -592,7 +597,7 @@ class LoadRoundTest(unittest.TestCase):
         wr.new_round(self.dir, [("query_jira", {"jql": "x"}, 1), ("load", {"result_id": self.handle}, 1)])
         with self.assertRaises(wr.StateError) as err:
             wr.load_round(self.dir, None, {self.handle: "v"})
-        self.assertIn("0 query_jira result_id(s) were passed", str(err.exception))
+        self.assertIn("0 new query_jira page(s) were loaded", str(err.exception))
         wr.load_round(self.dir, None, {self.handle: "v", "[buffer:jira_query#1]": "page"}, ["[buffer:jira_query#1]"])
         self.assertTrue(wr.load_state(self.dir)["rounds"][0]["loaded"])
 

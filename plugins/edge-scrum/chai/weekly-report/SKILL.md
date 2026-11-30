@@ -130,21 +130,22 @@ While `out["status"] == "fetch"`:
    `out["requests"]`, **in the listed order, one at a time**, call `<tool>(**args)` with
    exactly those arguments. Do not add, skip, reorder or repeat a call, and make no other
    call to these tools during the round. A call that fails is fine: its error is the result.
-   Each `query_jira` call answers with a `result_id` holding its whole page: note them in
-   call order (`""` for a call that returned an error and no `result_id`). Then, if the round
+   Each `query_jira` call answers with a `result_id` holding its whole page: note each one.
+   Then, if the round
    had calls of other tools, call `compact(notes="weekly report round <n>",
    match=out["compact_match"], min_size=1)`: it stores those results as one object in call
    order; note its object ID. A round with no requests has no calls and no `compact`.
 2. One `sandbox_exec` with `load_result_ids` = the compact object ID (if any), every
-   `query_jira` `result_id` of the round and every handle of the printed `loads`, exactly as
-   printed. A load is a field value `query_jira` shortened: the sandbox reads it whole from
+   `query_jira` `result_id` of the round (in any order: the script orders them by their
+   numbers) and every handle of the printed `loads`, exactly as printed. The code below is
+   run as written: you type no result ID into it except the compact object ID. A load is a field value `query_jira` shortened: the sandbox reads it whole from
    the stored result.
 
 ```python
 OBJ = "<the compact object ID, or empty if the round had no compact>"
-PAGES = []  # the round's query_jira result_ids, in call order ("" for a call without one)
+PAGES = [e["id"] for e in results.list() if e.get("id")]  # the script picks this round's query_jira pages
 loaded = {}
-for handle in out["loads"] + [p for p in PAGES if p]:
+for handle in out["loads"] + wr.page_handles(PAGES):
     try:
         loaded[handle] = results.get(handle)
     except Exception as exc:  # a value that cannot be loaded stays shortened
@@ -158,7 +159,7 @@ that handle in `load_result_ids`: the script then knows it was not loaded.
 
 If the printed line says `"redo": true`, the round's results did not match its requests (a
 call was left out, added or made for another tool, or a `query_jira` `result_id` is missing
-or out of call order). Make **all** of the round's calls again,
+or a call failed without one). Make **all** of the round's calls again,
 in order, then `compact` and the `sandbox_exec` above. The script asks for a round again only
 once.
 
