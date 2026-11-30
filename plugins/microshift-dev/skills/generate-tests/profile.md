@@ -23,6 +23,21 @@ Do not rely on hardcoded keyword directories (the historical
    patterns and importing conventions
 3. Follow the import style already used by neighboring suites
 
+## Suite Placement Rule
+
+Suites are not organized by a fixed feature-category map (the cert tests,
+for example, live under `test/suites/standard2/`, not a `certificates/`
+directory). To place new tests:
+
+1. Grep the keywords the new tests need; note which suites import them
+2. Add the tests to the existing suite that owns those keywords and their
+   setup/teardown machinery (e.g. clock-change keywords live in
+   `validate-certificate-rotation.robot`, custom-cert keywords in
+   `validate-custom-certificates.robot`)
+3. Only create a new suite when no existing suite fits — then place it next
+   to the most similar suites and import only `test/resources/*.resource`
+   files (resource files must not contain test cases)
+
 ## Validation Commands
 
 Robot Framework and Robocop come from a venv built off `test/requirements.txt`

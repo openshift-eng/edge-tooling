@@ -161,9 +161,14 @@ are authoritative for where keywords live and how suites import them.
 - Follow microshift repo naming convention: lowercase with hyphens (kebab-case)
   - Example files in microshift: `backup-restore-on-reboot.robot`, `multi-nic.robot`, `isolated-network.robot`
 - If Robot Framework tests exist in PRs, create files with matching names
-- If no existing Robot tests, create new file in appropriate `test/suites/<category>/` subdirectory:
-  - For DNS/network features: `test/suites/network/<feature-name>.robot` (e.g., `coredns-hosts-file.robot`)
-  - Use feature-based naming: `<feature-name>.robot` (kebab-case, lowercase)
+- **Place tests in the suite that owns the keywords they need**: grep for the
+  keywords the new tests use, find the existing suites that import them, and
+  add the tests to one of those suites. Create a new suite only when no
+  existing suite has the needed setup/teardown machinery
+- When creating a new suite is unavoidable: determine its directory by finding
+  where tests with similar setup/keywords live (per the profile's placement
+  rule), never from a fixed category map; and import only genuine
+  resource/keyword files — **never a file containing test cases**
 - Implement the top 3-5 most critical missing tests in Robot Framework
 - Follow existing patterns from similar test files in microshift codebase
 - Include proper setup, teardown, and error handling
@@ -253,11 +258,9 @@ git branch --show-current
 
 After branch is created, create Robot Framework test file directly in the microshift repository:
 
-1. Determine appropriate test suite directory based on feature type
-   - Network/DNS features: `test/suites/network/`
-   - Storage features: `test/suites/storage/`
-   - Backup features: `test/suites/backup/`
-   - etc.
+1. Determine the suite directory by finding where tests with similar
+   setup/keywords live (per the profile's placement rule), not from a fixed
+   category map
 
 2. Create the .robot file with kebab-case naming convention
    - Example: `test/suites/network/coredns-hosts-file.robot`
