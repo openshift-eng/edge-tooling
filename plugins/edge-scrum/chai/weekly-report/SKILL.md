@@ -43,7 +43,8 @@ line; a page's stored values must be consecutive `jira_field` results).
 
 The code sandbox has no network: the scripts reach it as stored results. chai-bot fetches
 every `plugins/edge-scrum/bin/*.py` file the repository lists, and the sandbox checks each
-one against the listing's git blob SHA before it runs anything. Make these calls as
+one against the listing's git blob SHA before it runs anything (git's object ID, an integrity check of
+the download, not a security control). Make these calls as
 written; never decide without making one that it cannot work. Only an error a call
 returned or the code raised is a failure.
 
@@ -69,9 +70,12 @@ NOT_POSTED = "Sprint-end check-in not posted" if INPUTS.get("mode") == "checkin"
 RUN, STEP = uuid.uuid4().hex[:8], 0
 
 
-def blob_sha(text):  # git's blob SHA, as the listing gives it
+def blob_sha(text):
+    # Git's blob object ID, as GitHub's listing gives it (git defines it as SHA-1). It checks
+    # that each download matches the listing; it is not a security control: authenticity
+    # comes from fetching both from GitHub over HTTPS.
     data = text.encode("utf-8")
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
 
 
 def save(out):

@@ -37,8 +37,10 @@ def scripts():
 
 
 def git_blob_sha(text):
+    """Git's blob object ID (SHA-1 by git's definition), as GitHub's listing gives it: an
+    identifier of the content, not a security control."""
     data = text.encode("utf-8")
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
 
 
 def listing(files):
