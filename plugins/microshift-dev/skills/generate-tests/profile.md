@@ -60,13 +60,17 @@ map. To place new tests:
    to the most similar suites and import only `test/resources/*.resource`
    files (resource files must not contain test cases)
 
-## On-Host Smoke (optional stretch)
+## On-Host Smoke
 
 Before opening the PR, the generated scenarios can be run once against a
 real host: make-built binaries with version ldflags + `CGO_ENABLED=0`,
-stage-and-move deploy, Robot on-host with hostname-based kubeconfig
-invocation (see the PR #7695 runbook). Optional — the mandatory validation
-above is the emit-time bar; this catches what only a real run can.
+stage-and-move deploy, Robot run from the workstation targeting the host
+via SSHLibrary (`USHIFT_HOST`/`USHIFT_USER`/`SSH_PRIV_KEY`; `Setup
+Kubeconfig` handles the hostname-based kubeconfig). The reconstructed
+runbook with verified commands and timings lives in the
+update-generate-tests-skill project (`on-host-smoke-runbook.md`) until it
+is promoted into this repo. This catches what only a real run can — the
+emit-time validation above remains the mandatory bar.
 
 ## Runtime Cost Model
 
