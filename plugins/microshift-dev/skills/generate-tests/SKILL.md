@@ -70,14 +70,14 @@ Walk the ticket's context **top-down**, not just its direct links:
 After analyzing the ticket, verify:
 
 1. **Description Quality**: Does the ticket have detailed description, acceptance criteria, or technical implementation details?
-2. **PR Links**: Are there any useful GitHub PR links in the OCPSTRAT ticket or linked USHIFT tickets?
+2. **PR Links**: Are there any useful GitHub PR links in the analyzed ticket or its linked/child tickets?
 
 **If BOTH conditions fail** (no detailed description AND no PR links):
 
 - Ask user for additional information:
-  "The OCPSTRAT ticket lacks detailed information for test generation. It's missing:
+  "The ticket lacks detailed information for test generation. It's missing:
   - Detailed feature description or acceptance criteria
-  - Linked USHIFT tickets with GitHub PRs
+  - Linked implementation tickets with GitHub PRs
 
   Please provide ONE of the following to continue:
   1. A link to documentation (PR description, GitHub .md files, design docs)
@@ -203,7 +203,8 @@ the `[Documentation]` is the pointer back to it.
 
 **Robot Framework Test File Creation Process:**
 
-- Generate test case documentation in current working directory as `test_cases_OCPSTRAT-XXXX.md`
+- Generate or update the test-case document per Step 3's merge rule (append
+  to an existing coverage document when one exists)
 - Robot Framework test files will be created in microshift repository AFTER git branch is created in Step 5
 - Follow microshift repo naming convention: lowercase with hyphens (kebab-case)
   - Example files in microshift: `backup-restore-on-reboot.robot`, `multi-nic.robot`, `isolated-network.robot`
@@ -360,9 +361,9 @@ before reporting completion.
 
 Provide:
 
-- List of USHIFT tickets and PRs analyzed
+- List of tickets and PRs analyzed (epic, child stories, linked tickets)
 - Existing test files found (with coverage summary)
-- Test case document (10 test cases) - filename and path
+- Test case document (test cases, per Step 3's merge rule) - filename and path
 - Robot Framework test files created (with test count) - filename and path
 - Git branch created (branch name and repository path) - if created
 - Coverage gaps addressed
