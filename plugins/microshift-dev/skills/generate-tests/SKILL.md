@@ -62,6 +62,9 @@ Walk the ticket's context **top-down**, not just its direct links:
 - **Re-read the analyzed ticket's acceptance criteria after the walk**: ACs
   added after the initial design (late customer feedback) are a common source
   of missed requirements
+- **Check `openshift-eng/edge-context`**: search it (local clone or `gh`
+  search) for the ticket key and feature name; read any test plans, decision
+  records, or review checklists found and treat them as input requirements
 
 **VALIDATION - Check for sufficient information**:
 After analyzing the ticket, verify:
