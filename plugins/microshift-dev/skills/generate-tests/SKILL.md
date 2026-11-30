@@ -20,6 +20,11 @@ Generate comprehensive Robot Framework test coverage for MicroShift/OpenShift fe
 
 **NOTE**: For other projects or to customize this workflow, see `TEMPLATE.md` alongside this skill for a generic template you can adapt.
 
+**Target profile**: This skill defines the target-agnostic generation
+pipeline. Target-specific facts — test-tree layout, keyword/resource
+discovery rules, validation commands, harness constraints — live in
+`profile.md` alongside this skill and must be read before generating tests.
+
 ## Prerequisites
 
 **Jira Access**: This command requires access to Red Hat Jira (https://issues.redhat.com).
@@ -106,16 +111,16 @@ For each test, provide:
 
 **BEFORE writing any tests:**
 
-1. Search for existing keyword files in the codebase
-2. Identify reusable keywords for common operations
-3. Check for existing resource files and utilities
-4. Use Grep/Glob to find similar test patterns
+1. Read the target profile (`profile.md` alongside this skill) — it defines
+   the repo's test-tree layout, keyword/resource locations, and discovery rules
+2. Search for existing keyword files in the codebase using the profile's
+   discovery rules
+3. Identify reusable keywords for common operations
+4. Check for existing resource files and utilities
+5. Use Grep/Glob to find similar test patterns
 
-Common keyword locations to check:
-
-- `test/extended/util/*.robot` - Utility keywords
-- `resources/**/*.robot` - Shared resource files
-- Existing test files in same feature area
+Do not hardcode keyword or resource locations — the profile's discovery rules
+are authoritative for where keywords live and how suites import them.
 
 **When creating tests:**
 

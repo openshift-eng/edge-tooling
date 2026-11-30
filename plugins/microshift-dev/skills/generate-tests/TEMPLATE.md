@@ -143,8 +143,7 @@ Customize based on YOUR project structure.
 
 ```text
 If using Robot Framework, define:
-- Common keyword locations: test/extended/util/*.robot
-- Resource file patterns: resources/**/*.robot
+- Resource file patterns: discover from your repo (e.g. test/resources/*.resource) — never hardcode historical paths
 - Naming conventions: Action_Object pattern
 - When to create new vs. reuse: Your team's guidelines
 ```
