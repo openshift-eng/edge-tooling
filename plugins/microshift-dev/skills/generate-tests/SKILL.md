@@ -136,8 +136,22 @@ For each test, provide:
 - **Priority**: Critical/High/Medium
 - **Coverage Gap**: What existing tests don't cover
 - **Test Description**: Clear objective
+- **Why it matters**: the failure mode or customer impact if this behavior
+  breaks (one sentence, no document references)
+- **Test type**: black-box / grey-box / negative / white-box
 - **Steps to Reproduce**: Concrete test steps with actual config/commands
 - **Expected Results**: Expected outcome for each step
+
+**Every field must be filled without referencing another document.** Pointers
+may be added *in addition*, never *instead* — each test case must be
+understandable standing alone.
+
+**Testability check**: before accepting a scenario, check it against the
+profile's testability-constraints knowledge base (harness facts that make
+some scenarios untestable by design). A scenario that fights the constraints
+(e.g., requires manipulating something the harness controls) must be
+redesigned or rejected at generation time — not discovered untestable after
+an on-host iteration.
 
 ### Step 4: Create Robot Framework Test Files
 

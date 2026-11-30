@@ -23,6 +23,27 @@ Do not rely on hardcoded keyword directories (the historical
    patterns and importing conventions
 3. Follow the import style already used by neighboring suites
 
+## Testability-Constraints Knowledge Base
+
+Harness facts the generator must respect or check against — scenarios that
+fight these are untestable by design and must be redesigned or rejected at
+generation time:
+
+- **Clock manipulation**: sysconfwatch restarts MicroShift on >10s clock
+  drift, which blocks clock-jump scenarios; Robot `Sleep` is wall-clock (a
+  backward step mid-sleep hangs it — use monotonic `Evaluate time.sleep`);
+  Robot timeouts are wall-clock
+- **Certificate issuance**: notAfter is anchored to the following midnight;
+  short validities can put rotation-watcher deadlines in the past
+- **Logs**: the pre-merge secrets scan removes `output.xml` and
+  `rf-debug.log` when certificate material appears in them — keyword-level
+  detail must be recoverable from junit messages and the VM journal
+- **Runtime environment**: Robot runs on the VM itself; the kubeadmin
+  kubeconfig verifies only against its issuing address; kubeconfigs live in
+  per-host directories
+- **CI**: `TEST_EXECUTION_TIMEOUT` defaults to 30m per scenario (overridable);
+  scenarios run in parallel, one VM each
+
 ## Suite Placement Rule
 
 Suites are not organized by a fixed feature-category map (the cert tests,
