@@ -283,6 +283,20 @@ git status
 - Robot Framework test file created: `test/suites/<category>/<feature-name>.robot`
 - File staged for commit: Ready to commit
 
+#### 5.3: Validate Generated Tests (mandatory)
+
+The skill is **not done** when the files are written — it is done when they
+pass mechanical validation. Run the profile's validation commands (lint
+check, format check, dry-run) over every touched suite and fix all errors
+before reporting completion.
+
+- A dry-run proves keywords and arguments resolve only — it does **not**
+  evaluate `Evaluate` expressions or keyword logic (see the behavioral smoke
+  check)
+- A lint-clean file can still fail the format check — run both
+- If validation cannot run (no toolchain available), say so explicitly in the
+  summary instead of implying the output is verified
+
 ### Step 6: Summary Report
 
 Provide:
