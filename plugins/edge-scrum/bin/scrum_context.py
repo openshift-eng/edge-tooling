@@ -199,6 +199,7 @@ def board_sprints(raw_sprints, board_id=None, warnings=None):
             "start": start,
             "end": end,
             "state": s.get("state"),
+            "completed": source_date(s.get("complete_date") or s.get("completeDate"))[0],
             "projected": False,
         })
     out.sort(key=lambda s: (s["start"], s["end"]))
@@ -274,7 +275,7 @@ def sprint_on(sprints, day):
     return None
 
 
-def current_sprint(sprints, day):
+def current_sprint(sprints, day, ending_first=False):
     """Today's sprint: the board sprint with state "active", else by date.
 
     When several sprints are active, the one containing ``day`` wins, else the
@@ -282,9 +283,16 @@ def current_sprint(sprints, day):
     starts that day is today's sprint even if nobody has started it yet (the
     sprint-change Monday). Without an active sprint, a date past the last board
     sprint maps to a projected sprint at the board's cadence.
+
+    ``ending_first`` (the weekly report): an active sprint whose end is today or past is
+    today's sprint until it is closed on the board, whenever that happens (its final
+    figures), even if the next sprint has started.
     """
     day = to_date(day)
     active = [s for s in sprints if str(s.get("state") or "").lower() == "active"]
+    ending = [s for s in active if s["end"] <= day]
+    if ending_first and ending:
+        return ending[0]
     if active:
         current = sprint_on(active, day) or active[-1]
         if current["end"] == day:
@@ -292,6 +300,17 @@ def current_sprint(sprints, day):
             return following or current
         return current
     return sprint_on(project_sprints(sprints, day), day)
+
+
+def capacity_due(sprints, current, week):
+    """Week 2 of ``current`` still owes its capacity check when the sprint before it was
+    closed on or after ``current``'s first day: the week-1 report may then have shown
+    the ending sprint's final figures (``current_sprint(ending_first=True)``)."""
+    if week != 2:
+        return False
+    before = [s for s in sprints if s is not current and not s.get("projected") and s["end"] <= current["start"]]
+    prev = max(before, key=lambda s: s["end"], default=None)
+    return bool(prev and prev.get("completed") and prev["completed"] >= current["start"])
 
 
 def sprint_weeks(sprint):
@@ -835,10 +854,13 @@ def build_context(data):
 
     result = {"today": _iso(today)}
 
-    current = current_sprint(sprints, today) if sprints else None
+    ending_first = bool(data.get("report_ending_sprint"))
+    current = current_sprint(sprints, today, ending_first) if sprints else None
     if current:
         result["current_sprint"] = {**_sprint_out(current),
                                     "week": sprint_week(current, today)}
+        if ending_first and capacity_due(sprints, current, result["current_sprint"]["week"]):
+            result["current_sprint"]["capacity_due"] = True
     else:
         result["current_sprint"] = NOT_AVAILABLE
 

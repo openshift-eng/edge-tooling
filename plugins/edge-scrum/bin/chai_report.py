@@ -52,6 +52,15 @@ def _num(value):
 # ---------------------------------------------------------------- mode and capacity
 
 
+def weekly_sprint_mode(current):
+    """The weekly report's sprint-health mode: capacity when the context says week 2 still
+    owes it (``capacity_due``, after a sprint-change Monday that showed the ending
+    sprint), else :func:`sprint_mode` of the week."""
+    if isinstance(current, dict) and current.get("capacity_due"):
+        return "capacity"
+    return sprint_mode(current.get("week") if isinstance(current, dict) else None)
+
+
 def sprint_mode(week):
     """Sprint-health mode for a sprint week: week 1 → capacity, later → mid-sprint."""
     week = _num(week)

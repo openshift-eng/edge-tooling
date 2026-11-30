@@ -113,6 +113,37 @@ class StatusStageTest(unittest.TestCase):
         self.assertEqual(["OCPBUGS-1", "TEST-2", "OCPBUGS-3"], extract_blocked_by(issue, {"Verified"}))
 
 
+class SprintChangeMondayTest(unittest.TestCase):
+    """Sprint-change Monday: the ending sprint until it is closed on the board (whenever the
+    Scrum Master closes it), then the new sprint's capacity check the next Monday."""
+
+    def ctx(self, today, closed_on=None, ending_first=True):
+        rows = board(active=14)
+        if closed_on:  # Test Sprint 14 closed, 15 started
+            rows = [dict(r, state="closed", complete_date=f"{closed_on}T15:00:00.000Z") if r["name"] == "Test Sprint 14"
+                    else dict(r, state="active") if r["name"] == "Test Sprint 15" else r for r in rows]
+        data = {"today": today, "board_id": 1000, "sprints": rows}
+        if ending_first:
+            data["report_ending_sprint"] = True
+        return sc.build_context(data)["current_sprint"]
+
+    def test_the_ending_sprint_is_reported_until_it_is_closed_then_week_2_runs_capacity(self):
+        monday = self.ctx(day(15))  # Test Sprint 14 ends today and is still active
+        self.assertEqual("Test Sprint 14", monday["name"])
+        self.assertTrue(cr.final_week(monday))
+        self.assertEqual("mid-sprint", cr.weekly_sprint_mode(monday))  # its final figures
+        week2 = self.ctx(day(15, 7), closed_on=day(15))  # closed that Monday afternoon
+        self.assertEqual(("Test Sprint 15", 2), (week2["name"], week2["week"]))
+        self.assertEqual("capacity", cr.weekly_sprint_mode(week2))  # the new sprint's capacity check
+
+    def test_week_2_is_mid_sprint_when_the_old_sprint_closed_before_the_new_one_began(self):
+        week2 = self.ctx(day(15, 7), closed_on=day(14, 18))  # closed the Friday before
+        self.assertEqual("mid-sprint", cr.weekly_sprint_mode(week2))
+
+    def test_scrum_context_still_moves_to_the_new_sprint_on_its_first_day(self):
+        self.assertEqual("Test Sprint 15", self.ctx(day(15), ending_first=False)["name"])
+
+
 class OverflowDedupeTest(unittest.TestCase):
     def test_an_issue_left_out_under_two_owners_is_named_once(self):
         import inspect

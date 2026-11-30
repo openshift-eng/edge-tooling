@@ -579,6 +579,7 @@ class LegacyRun:
         base = {"today": self.today, "board_id": BOARD, "sprints": board(self.active),
                 "schedules": self.product_pages(candidates), "engineer_count": 3, "absences": []}
         self.steps["board sprints"]["list"] += 1 + len(candidates)  # one listing per scrum-context run
+        base["report_ending_sprint"] = True  # the ending sprint until it is closed
         self.ctx = sc.build_context(base)
         self.release_results = {r: sc.build_context(dict(base, release=r)) for r in candidates}
         release_results = list(self.release_results.values())
@@ -613,7 +614,7 @@ class LegacyRun:
     # -- sprint health (step 3)
     def sprint(self, velocity, reason):
         cur = self.ctx["current_sprint"]
-        mode = cr.sprint_mode(cur["week"])
+        mode = cr.weekly_sprint_mode(cur)
         try:
             adapted = self.complete("sprint issue", self.fetch(
                 "sprint_issues", f"project in ({self.w['projects']['sprint']}) AND sprint = {cur['id']}",
@@ -972,6 +973,7 @@ class WeeklyRun(LegacyRun):
         candidates = gate["releases"]
         base = {"today": self.today, "board_id": BOARD, "schedules": self.product_pages(candidates),
                 "sprints": self.listing(), "engineer_count": 3, "absences": []}
+        base["report_ending_sprint"] = True  # the ending sprint until it is closed
         self.ctx = sc.build_context(base)
         self.release_results = {r: sc.build_context(dict(base, release=r)) for r in candidates}
         windows = [result["release"] for result in self.release_results.values()]
@@ -1005,7 +1007,7 @@ class WeeklyRun(LegacyRun):
 
     def sprint_from(self, fetched, velocity, reason):
         cur = self.ctx["current_sprint"]
-        mode = cr.sprint_mode(cur["week"])
+        mode = cr.weekly_sprint_mode(cur)
         self.take_left("sprint_issues")
         try:
             adapted = self.complete("sprint issue", fetched["sprint_issues"])
@@ -1150,7 +1152,7 @@ class WeeklyRun(LegacyRun):
         closed = sc.last_closed_sprints(self.listing(), BOARD, number) if number is not None else []
         digest = vc.roster_digest(self.roster)
         hits, to_fetch = vc.plan(closed, stored, BOARD, digest)
-        mode = cr.sprint_mode(cur["week"]) if has_sprint else None
+        mode = cr.weekly_sprint_mode(cur) if has_sprint else None
         releases = [s for s in sections if s["kind"] != cr.REFINEMENT]
         many = len(sections) > 1
         names = {"features": {}, "bugs": {}, "ref_spikes": {}}

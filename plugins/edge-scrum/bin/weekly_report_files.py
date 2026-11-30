@@ -936,7 +936,7 @@ class Engine:
 
     def sprint_from(self, fetched, velocity, reason):
         cur = self.ctx["current_sprint"]
-        mode = cr.sprint_mode(cur["week"])
+        mode = cr.weekly_sprint_mode(cur)
         self.take_left("sprint_issues")
         try:
             adapted = _complete("sprint issue", fetched["sprint_issues"])
@@ -1083,6 +1083,7 @@ class Engine:
         for key in ("absences", "absence_window", "engineer_count", "events"):
             if self.inputs.get(key) is not None:
                 base[key] = self.inputs[key]
+        base["report_ending_sprint"] = True  # the ending sprint until it is closed
         self.ctx = sc.build_context(base)
         self.release_results = {r: sc.build_context(dict(base, release=r)) for r in candidates}
         windows = [result["release"] for result in self.release_results.values()]
@@ -1094,7 +1095,7 @@ class Engine:
         closed = sc.last_closed_sprints(self.listing, q.board_id, number) if number is not None else []
         digest = vc.roster_digest(roster)
         hits, to_fetch = vc.plan(closed, None, q.board_id, digest)
-        mode = cr.sprint_mode(cur["week"]) if has_sprint else None
+        mode = cr.weekly_sprint_mode(cur) if has_sprint else None
         releases = [s for s in sections if s["kind"] != cr.REFINEMENT]
         many = len(sections) > 1
         names = {"features": {}, "bugs": {}, "ref_spikes": {}}
