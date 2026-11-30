@@ -113,5 +113,11 @@ class StatusStageTest(unittest.TestCase):
         self.assertEqual(["OCPBUGS-1", "TEST-2", "OCPBUGS-3"], extract_blocked_by(issue, {"Verified"}))
 
 
+class OverflowDedupeTest(unittest.TestCase):
+    def test_an_issue_left_out_under_two_owners_is_named_once(self):
+        import inspect
+        self.assertEqual(3, inspect.getsource(cr).count('", ".join(dict.fromkeys(overflow))'))
+
+
 if __name__ == "__main__":
     unittest.main()

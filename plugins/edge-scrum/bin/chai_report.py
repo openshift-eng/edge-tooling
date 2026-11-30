@@ -1281,7 +1281,7 @@ def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, e
             count_people(groups)  # everyone tagged counts, epic fields included
             if overflow:
                 epic_overflow = [{"what": f"{len(owners) - OWNER_LINE_LIMIT} more owner(s) in epic fields",
-                                  "why": ", ".join(overflow)}]
+                                  "why": ", ".join(dict.fromkeys(overflow))}]
 
     if sprint:
         groups = _entries(sprint["items"], team_owner, sprint.get("team_items", ()))
@@ -1290,7 +1290,7 @@ def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, e
         count_people(groups)
         if overflow:
             overflow_notes.append({"what": f"{len(owners) - OWNER_LINE_LIMIT} more owner(s) in sprint health",
-                                   "why": ", ".join(overflow)})
+                                   "why": ", ".join(dict.fromkeys(overflow))})
     if sections:
         # Not repeated across replies: an epic's missing owner is shown once, in epic fields.
         findings = [f for sec in sections for f in sec["items"]
@@ -1312,7 +1312,7 @@ def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, e
         count_people(groups)
         if overflow:
             overflow_notes.append({"what": f"{len(owners) - limit} more owner(s) in release health",
-                                   "why": ", ".join(overflow)})
+                                   "why": ", ".join(dict.fromkeys(overflow))})
     all_left_out = left_out + overflow_notes + epic_overflow + epic_left_out
     if epic_lines:
         replies.append(epic_lines)

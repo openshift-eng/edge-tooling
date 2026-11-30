@@ -141,7 +141,15 @@ def load_round(state_dir, compact_obj, loaded=None, pages=None):
         compact_obj = {f"T{n}": e for n, e in enumerate(others, 1)} if others or not packed else None
     _file_pages(state_dir, state, rnd, pages, loaded, answers, packed)
     if calls or compact_obj is not None:
-        _file_compact(state, rnd, calls, compact_obj, answers)
+        try:
+            _file_compact(state, rnd, calls, compact_obj, answers)
+        except StateError:
+            # The pages were matched: a redo takes only pages newer than them.
+            if state.get("last_page_seq", -1) > rnd.get("page_floor", -1):
+                fresh = load_state(state_dir)
+                fresh["rounds"][-1]["page_floor"] = state["last_page_seq"]
+                save_state(state_dir, fresh)
+            raise
     for req in rnd["requests"]:
         if req["tool"] == LOAD:
             name = f"{req['id']}.txt"
@@ -348,6 +356,8 @@ def parse_board_sprints(text):
                 sprint["origin_board"] = part[13:].strip()
             elif part in ("active", "future", "closed"):
                 sprint["state"] = part
+        if sprint.get("state") == "active" and not (sprint.get("start_date") and sprint.get("end_date")):
+            return None, f"board sprint listing has an active sprint without dates: {line[:120]}"
         sprints.append(sprint)
     return sprints, None
 
@@ -425,7 +435,9 @@ def release_schedule(text, release):
 # a stored result (up to 10 per call), else the get_jira_issue call that reads it whole.
 _STORED_NOTE = re.compile(r" \(continues: [\d,]+ of [\d,]+ characters; the full value is (\[[^\]\s]+\]); "
                           r"read the rest with result_page or result_tail\)$")
-_POINTER_NOTE = re.compile(r' \(cut at [\d,]+ of [\d,]+ characters; read it whole with '
+# Past query_jira's 10 stored values per call the note reads "(cut at S of T characters; this
+# query already stored 10 full values, its limit; read it whole with get_jira_issue(...))".
+_POINTER_NOTE = re.compile(r' \(cut at [\d,]+ of [\d,]+ characters; (?:[^();]+; )*read it whole with '
                            r'get_jira_issue\("([A-Z][A-Z0-9_]*-\d+)", fields="([\w.]+)"\)\)$')
 _FIELD_LINE = re.compile(r"^(\s+)([\w.]+): (.*)$")
 
@@ -1482,7 +1494,7 @@ class CheckinEngine(Engine):
 
         def owner(i):
             a = i.get("assignee") or {}
-            return mentions.get(a.get("email")) or a.get("display_name") or "unassigned"
+            return mentions.get(a.get("email")) or slack_text(a.get("display_name")) or "unassigned"
         return self.render(sprint, issues("not_started"), looks_done, why, not_checked, carrying,
                            issues("unassigned"), no_sprint, comp_epics, comp_issues, components, owner)
 

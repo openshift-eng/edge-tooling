@@ -272,6 +272,15 @@ class RoundMechanicsTest(unittest.TestCase):
         self.assertEqual("fetch", out["status"])
         self.assertIn("T2 is a resolve_identity result, request r1.2 is github_file_content", out["redo"])
 
+    def test_a_redo_after_a_compact_mismatch_takes_only_the_newer_pages(self):
+        wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("github_file_content", {"path": "x"}, 1)])
+        with self.assertRaises(wr.StateError):  # the compact object misses its result
+            wr.load_round(self.dir, {}, {"[buffer:jira_query#f5]": "old"}, ["[buffer:jira_query#f5]"])
+        wr.load_round(self.dir, {"T1": {"tool": "github_file_content", "result": "file"}},
+                      {"[buffer:jira_query#f5]": "old", "[buffer:jira_query#f8]": "new"},
+                      ["[buffer:jira_query#f5]", "[buffer:jira_query#f8]"])
+        self.assertEqual("new", wr.Answers(self.dir).get(wr.request_key("query_jira", {"jql": "a"}, 1)))
+
     def test_a_search_with_no_match_is_matched_by_its_jql(self):
         wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1),
                                 ("github_file_content", {"path": "x"}, 1)])
@@ -551,6 +560,13 @@ class ShortenedValueTest(unittest.TestCase):
         self.assertEqual([(3, ("get_jira_issue", {"issue_key": "TEST-7", "fields": "customfield_10020"}))],
                          wr.shortened_value_calls(page_with(POINTER)))
 
+    def test_the_note_past_the_stored_limit_is_followed(self):
+        # query_jira's wording once a call has stored 10 values (ship-help-bot, 2026-11-30).
+        line = POINTER.replace("characters; read it whole", "characters; this query already stored 10 full values, "
+                                                            "its limit; read it whole")
+        self.assertEqual([(3, ("get_jira_issue", {"issue_key": "TEST-7", "fields": "customfield_10020"}))],
+                         wr.shortened_value_calls(page_with(line)))
+
     def test_a_note_that_may_come_from_issue_content_is_not_followed(self):
         other_issue = POINTER.replace('"TEST-7"', '"SECRET-1"')
         other_field = POINTER.replace('fields="customfield_10020"', 'fields="description"')
@@ -697,6 +713,11 @@ class ReviewHardeningTest(unittest.TestCase):
         out = wr.step(self.dir, '{"T1": {"tool": ', pages=["[buffer:jira_query#1]"], loaded={"[buffer:jira_query#1]": "x"})
         self.assertEqual("fetch", out["status"])
         self.assertIn("not readable JSON", out["redo"])
+
+    def test_an_active_sprint_without_dates_is_not_a_listing(self):
+        sprints, problem = wr.parse_board_sprints("Board 1: 1 sprints.\n- Edge Sprint 42 (id 123, active)")
+        self.assertIsNone(sprints)
+        self.assertIn("active sprint without dates", problem)
 
     def test_a_board_row_without_an_id_is_not_a_listing(self):
         sprints, problem = wr.parse_board_sprints("Board 1: 1 sprints.\n- Edge Sprint 42 (active)")
