@@ -111,6 +111,18 @@ Coverage comes from two sources — open PRs **and** the repository's test tree:
   document at hand must still not propose tests that duplicate merged tests
 - Identify functionality already covered by existing tests
 
+**Ground in the implementation source**: before authoring test cases (Step 3),
+read the feature's implementation — the PRs found in Step 1 and the relevant
+code in the target repo. Acceptance criteria and design docs describe
+*intent*; the code defines *behavior*, and tests must assert behavior.
+Discrepancies between ACs/docs and code are recorded as findings in the
+test-case document (and reported upstream) — never encoded as test
+assumptions. Grounding is what catches: inventory undercounts (doc claims 10
+client certs, code issues 11 via two `.WithClientCertificates()` calls),
+undocumented policies that change what an assertion should expect (per-cert
+rotation thresholds that make status colors predictable), and ACs whose
+implementation differs from their wording.
+
 ### Step 3: Generate Top 10 Most Impactful Missing Tests
 
 **Merge into an existing coverage document when one exists.** Before writing,
