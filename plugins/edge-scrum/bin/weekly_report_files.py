@@ -132,24 +132,27 @@ def load_round(state_dir, compact_obj, loaded=None, pages=None):
     calls = [r for r in rnd["requests"] if r["tool"] not in (LOAD, PAGE_TOOL)]
     answers = os.path.join(state_dir, "answers")
     os.makedirs(answers, exist_ok=True)
-    packed = []
-    if compact_obj is not None:
-        compact_obj = _compact_dict(rnd, compact_obj)
-        entries = [compact_obj[k] for k in _labels(compact_obj)]
-        packed = [e for e in entries if isinstance(e, dict) and e.get("tool") == PAGE_TOOL]
-        others = [e for e in entries if not (isinstance(e, dict) and e.get("tool") == PAGE_TOOL)]
-        compact_obj = {f"T{n}": e for n, e in enumerate(others, 1)} if others or not packed else None
-    _file_pages(state_dir, state, rnd, pages, loaded, answers, packed)
-    if calls or compact_obj is not None:
-        try:
+    try:
+        packed = []
+        if compact_obj is not None:
+            compact_obj = _compact_dict(rnd, compact_obj)
+            entries = [compact_obj[k] for k in _labels(compact_obj)]
+            packed = [e for e in entries if isinstance(e, dict) and e.get("tool") == PAGE_TOOL]
+            others = [e for e in entries if not (isinstance(e, dict) and e.get("tool") == PAGE_TOOL)]
+            compact_obj = {f"T{n}": e for n, e in enumerate(others, 1)} if others or not packed else None
+        _file_pages(state_dir, state, rnd, pages, loaded, answers, packed)
+        if calls or compact_obj is not None:
             _file_compact(state, rnd, calls, compact_obj, answers)
-        except StateError:
-            # The pages were matched: a redo takes only pages newer than them.
-            if state.get("last_page_seq", -1) > rnd.get("page_floor", -1):
-                fresh = load_state(state_dir)
-                fresh["rounds"][-1]["page_floor"] = state["last_page_seq"]
-                save_state(state_dir, fresh)
-            raise
+    except StateError:
+        # Whatever failed, this attempt's pages are not this round's on a redo: it takes
+        # only pages numbered above them.
+        seqs = [int(_PAGE_HANDLE.match(h).group(1)) for h in page_handles(pages)]
+        fresh = load_state(state_dir)
+        floor = max(fresh.get("last_page_seq", -1), fresh["rounds"][-1].get("page_floor", -1))
+        if seqs and max(seqs) > floor:
+            fresh["rounds"][-1]["page_floor"] = max(seqs)
+            save_state(state_dir, fresh)
+        raise
     for req in rnd["requests"]:
         if req["tool"] == LOAD:
             name = f"{req['id']}.txt"
@@ -935,7 +938,7 @@ class Engine:
         return cr.usable_velocity(vc.combine(closed, hits, fresh))
 
     def sprint_from(self, fetched, velocity, reason):
-        cur = self.ctx["current_sprint"]
+        cur = self.sprint_cur
         mode = cr.weekly_sprint_mode(cur)
         self.take_left("sprint_issues")
         try:
@@ -960,7 +963,7 @@ class Engine:
                           "--output", os.path.join(self.work, "sprint_issues.json"))
         with open(out, encoding="utf-8") as fh:
             issues = json.load(fh)
-        return cr.sprint_health(issues, cur, self.today, mode, velocity, self.ctx["current_sprint_availability"],
+        return cr.sprint_health(issues, cur, self.today, mode, velocity, self.sprint_avail,
                                 adapted["skipped_signals"], links_complete, velocity_reason=reason,
                                 links_problems=links_problems)
 
@@ -1083,13 +1086,17 @@ class Engine:
         for key in ("absences", "absence_window", "engineer_count", "events"):
             if self.inputs.get(key) is not None:
                 base[key] = self.inputs[key]
-        base["report_ending_sprint"] = True  # the ending sprint until it is closed
         self.ctx = sc.build_context(base)
+        # Sprint health shows the ending sprint until it is closed on the board (its final
+        # figures); release sections follow the date.
+        sprint_ctx = sc.build_context(dict(base, report_ending_sprint=True))
+        self.sprint_cur = sprint_ctx["current_sprint"]
+        self.sprint_avail = sprint_ctx["current_sprint_availability"]
         self.release_results = {r: sc.build_context(dict(base, release=r)) for r in candidates}
         windows = [result["release"] for result in self.release_results.values()]
         sections, missing = cr.select_sections(self.ctx, windows, gate)
         self.missing += missing
-        cur = self.ctx["current_sprint"]
+        cur = self.sprint_cur
         has_sprint = isinstance(cur, dict) and bool(cur.get("id"))
         number = cur.get("number") if isinstance(cur, dict) else None
         closed = sc.last_closed_sprints(self.listing, q.board_id, number) if number is not None else []

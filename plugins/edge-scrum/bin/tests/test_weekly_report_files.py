@@ -281,6 +281,15 @@ class RoundMechanicsTest(unittest.TestCase):
                       ["[buffer:jira_query#f5]", "[buffer:jira_query#f8]"])
         self.assertEqual("new", wr.Answers(self.dir).get(wr.request_key("query_jira", {"jql": "a"}, 1)))
 
+    def test_a_redo_after_an_unreadable_compact_object_takes_only_the_newer_pages(self):
+        wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("github_file_content", {"path": "x"}, 1)])
+        with self.assertRaises(wr.StateError):
+            wr.load_round(self.dir, '{"T1": ', {"[buffer:jira_query#f5]": "old"}, ["[buffer:jira_query#f5]"])
+        wr.load_round(self.dir, {"T1": {"tool": "github_file_content", "result": "file"}},
+                      {"[buffer:jira_query#f5]": "old", "[buffer:jira_query#f8]": "new"},
+                      ["[buffer:jira_query#f5]", "[buffer:jira_query#f8]"])
+        self.assertEqual("new", wr.Answers(self.dir).get(wr.request_key("query_jira", {"jql": "a"}, 1)))
+
     def test_a_search_with_no_match_is_matched_by_its_jql(self):
         wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1),
                                 ("github_file_content", {"path": "x"}, 1)])

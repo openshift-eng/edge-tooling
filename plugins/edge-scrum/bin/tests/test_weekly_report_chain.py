@@ -579,8 +579,12 @@ class LegacyRun:
         base = {"today": self.today, "board_id": BOARD, "sprints": board(self.active),
                 "schedules": self.product_pages(candidates), "engineer_count": 3, "absences": []}
         self.steps["board sprints"]["list"] += 1 + len(candidates)  # one listing per scrum-context run
-        base["report_ending_sprint"] = True  # the ending sprint until it is closed
         self.ctx = sc.build_context(base)
+        # Sprint health shows the ending sprint until it is closed on the board (its final
+        # figures); release sections follow the date.
+        sprint_ctx = sc.build_context(dict(base, report_ending_sprint=True))
+        self.sprint_cur = sprint_ctx["current_sprint"]
+        self.sprint_avail = sprint_ctx["current_sprint_availability"]
         self.release_results = {r: sc.build_context(dict(base, release=r)) for r in candidates}
         release_results = list(self.release_results.values())
         windows = [result["release"] for result in release_results]
@@ -592,7 +596,7 @@ class LegacyRun:
     # -- velocity (sprint-health step 4), computed once
     def velocity(self):
         files = []
-        cur = self.ctx["current_sprint"]["number"]
+        cur = self.sprint_cur["number"]
         self.steps["board sprints"]["list"] += 1  # the closed-sprint listing (sprint-health step 4)
         for n in [n for n in sorted(self.w["velocity"]) if n < cur][-3:]:
             try:
@@ -613,7 +617,7 @@ class LegacyRun:
 
     # -- sprint health (step 3)
     def sprint(self, velocity, reason):
-        cur = self.ctx["current_sprint"]
+        cur = self.sprint_cur
         mode = cr.weekly_sprint_mode(cur)
         try:
             adapted = self.complete("sprint issue", self.fetch(
@@ -640,7 +644,7 @@ class LegacyRun:
                            "--sprint-meta", meta, "--today", self.today, "--output", "sprint_issues.json")
         with open(out, encoding="utf-8") as fh:
             issues = json.load(fh)
-        return cr.sprint_health(issues, cur, self.today, mode, velocity, self.ctx["current_sprint_availability"],
+        return cr.sprint_health(issues, cur, self.today, mode, velocity, self.sprint_avail,
                                 adapted["skipped_signals"], links_complete, velocity_reason=reason,
                                 links_problems=links_problems)
 
@@ -973,8 +977,12 @@ class WeeklyRun(LegacyRun):
         candidates = gate["releases"]
         base = {"today": self.today, "board_id": BOARD, "schedules": self.product_pages(candidates),
                 "sprints": self.listing(), "engineer_count": 3, "absences": []}
-        base["report_ending_sprint"] = True  # the ending sprint until it is closed
         self.ctx = sc.build_context(base)
+        # Sprint health shows the ending sprint until it is closed on the board (its final
+        # figures); release sections follow the date.
+        sprint_ctx = sc.build_context(dict(base, report_ending_sprint=True))
+        self.sprint_cur = sprint_ctx["current_sprint"]
+        self.sprint_avail = sprint_ctx["current_sprint_availability"]
         self.release_results = {r: sc.build_context(dict(base, release=r)) for r in candidates}
         windows = [result["release"] for result in self.release_results.values()]
         sections, missing = cr.select_sections(self.ctx, windows, gate)
@@ -1006,7 +1014,7 @@ class WeeklyRun(LegacyRun):
         return cr.usable_velocity(vc.combine(closed, hits, fresh))
 
     def sprint_from(self, fetched, velocity, reason):
-        cur = self.ctx["current_sprint"]
+        cur = self.sprint_cur
         mode = cr.weekly_sprint_mode(cur)
         self.take_left("sprint_issues")
         try:
@@ -1030,7 +1038,7 @@ class WeeklyRun(LegacyRun):
                            "--sprint-meta", meta, "--today", self.today, "--output", "sprint_issues.json")
         with open(out, encoding="utf-8") as fh:
             issues = json.load(fh)
-        return cr.sprint_health(issues, cur, self.today, mode, velocity, self.ctx["current_sprint_availability"],
+        return cr.sprint_health(issues, cur, self.today, mode, velocity, self.sprint_avail,
                                 adapted["skipped_signals"], links_complete, velocity_reason=reason,
                                 links_problems=links_problems)
 
@@ -1143,7 +1151,7 @@ class WeeklyRun(LegacyRun):
         if self.w["after_gate"]:
             self.w["after_gate"](self.w)
         sections = self.gate_and_sections(gate_fetch)  # in the gate's last paging round
-        cur = self.ctx["current_sprint"]
+        cur = self.sprint_cur
         # No current sprint id (the board listing failed after its retry, or the sprint is not
         # on the board yet): only the queries that need it are skipped (step 2b, wave 1); the
         # velocity sprints still come from a readable listing.
