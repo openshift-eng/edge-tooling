@@ -62,6 +62,13 @@ Walk the ticket's context **top-down**, not just its direct links:
 - **Re-read the analyzed ticket's acceptance criteria after the walk**: ACs
   added after the initial design (late customer feedback) are a common source
   of missed requirements
+- **Freshness check**: before investing in generation, check whether the
+  feature is alive. Jira statuses go stale — a ticket can say "Code Review"
+  for a year. Check the last commit date on the implementing PR(s) and the
+  last meaningful Jira transition. If the code hasn't moved in months and
+  the only PR activity is CI stale-markers and rebase bots, surface that to
+  the user ("this feature appears dormant — last code pushed <date>") and
+  ask whether to proceed before generating test cases for it
 - **Check `openshift-eng/edge-context`**: search it (local clone or `gh`
   search) for the ticket key and feature name; read any test plans, decision
   records, or review checklists found and treat them as input requirements
