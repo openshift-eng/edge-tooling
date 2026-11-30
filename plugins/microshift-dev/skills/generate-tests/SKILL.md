@@ -87,8 +87,15 @@ After analyzing the ticket, verify:
 
 ### Step 2: Analyze Existing Test Coverage
 
-- For each GitHub PR found, check if it contains Robot Framework test files (*.robot)
+Coverage comes from two sources — open PRs **and** the repository's test tree:
+
+- For each GitHub PR found, check if it contains test files for the target
+  framework (per the profile)
 - Note the test file names and their location in the PR
+- **Grep the repository's test tree** (per the profile's layout) for the
+  feature's keywords, commands, and config keys; read the matching suites and
+  treat found tests as existing coverage — a run with no coverage document at
+  hand must still not propose tests that duplicate merged tests
 - Read and analyze existing test cases to understand what's already covered
 - Identify functionality already covered by existing tests
 
@@ -97,6 +104,10 @@ After analyzing the ticket, verify:
 **Create test case document in current working directory**: `test_cases_OCPSTRAT-XXXX.md`
 
 Focus ONLY on the **10 most impactful test scenarios NOT already covered**:
+
+**Dedupe rule**: if an existing test (open PR or merged) already verifies a
+scenario, record it as covered in the test-case document; do not generate a
+parallel test for it.
 
 1. **Core Functionality** - Primary use cases not tested
 2. **Configuration Edge Cases** - Invalid/boundary configurations not covered
