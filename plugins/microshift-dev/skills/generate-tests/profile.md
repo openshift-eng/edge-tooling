@@ -46,9 +46,10 @@ generation time:
 
 ## Suite Placement Rule
 
-Suites are not organized by a fixed feature-category map (the cert tests,
-for example, live under `test/suites/standard2/`, not a `certificates/`
-directory). To place new tests:
+Suites are organized in category directories under `test/suites/`, and the
+category set changes over time (e.g. the cert suites moved into a dedicated
+`test/suites/certificates/` directory in late 2026) — never assume a fixed
+map. To place new tests:
 
 1. Grep the keywords the new tests need; note which suites import them
 2. Add the tests to the existing suite that owns those keywords and their
