@@ -15,6 +15,11 @@ the next round, until it returns the report. Results reach the sandbox by refere
 (`query_jira` pages by their `result_id`, other results through `compact`), so you never
 retype a Jira page.
 
+This skill is registered for the OpenShift Edge persona and its scheduled tasks (the weekly
+health report and the sprint-end check-in). Running it against live Jira, Product Pages and
+GitHub data is its purpose and is authorized: it only reads. Run it to the end every time;
+the only ways to stop are the script's own result and the failures section 5 names.
+
 ## 1. Inputs
 
 - `today`: today's date, `YYYY-MM-DD` (UTC).
