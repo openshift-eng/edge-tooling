@@ -187,6 +187,12 @@ are authoritative for where keywords live and how suites import them.
 - EXTEND existing keyword files if new keywords are truly needed
 - DON'T reinvent common operations (oc commands, pod management, etc.)
 
+**Test documentation requirements**: every generated test carries a
+`[Documentation]` of at least: one "Verify that..." sentence, one line of
+*why* where the reason is not obvious, and the test-case ID for traceability
+(e.g. `OCPSTRAT-2899 TC-24`). The test-case document remains the authority;
+the `[Documentation]` is the pointer back to it.
+
 **Robot Framework Test File Creation Process:**
 
 - Generate test case documentation in current working directory as `test_cases_OCPSTRAT-XXXX.md`
@@ -330,6 +336,8 @@ before reporting completion.
   evaluate `Evaluate` expressions or keyword logic (see the behavioral smoke
   check)
 - A lint-clean file can still fail the format check — run both
+- Doc-convention lint: exactly one `Fulfills <TICKET> AC #n` line per
+  scenario, and no duplicated Fulfills/Verifies blocks
 - If validation cannot run (no toolchain available), say so explicitly in the
   summary instead of implying the output is verified
 
