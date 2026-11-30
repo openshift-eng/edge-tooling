@@ -106,6 +106,24 @@ def queries(w):
         roster=("example/roster", "team-roster.md"))
 
 
+_SEQ = [0]
+
+
+def answer_round(requests, answer):
+    """A round answered as chai-bot answers it: query_jira pages by result_id (a handle per
+    call, numbered in call order, CHAI-1450), the other calls packed by compact."""
+    compact, pages, loaded = {}, [], {}
+    for r in requests:
+        if r["tool"] == "query_jira":
+            _SEQ[0] += 1
+            handle = f"[buffer:jira_query#{_SEQ[0]}]"
+            pages.append(handle)
+            loaded[handle] = answer(r)
+        else:
+            compact[f"T{len(compact) + 1}"] = {"tool": r["tool"], "result": answer(r)}
+    return {"compact_obj": compact or None, "pages": pages, "loaded": loaded}
+
+
 def run_script(today, active, change=None, max_rounds=40):
     """The script's outcome and its rounds, answered by the fake coordinator."""
     w = ch.world(active)
@@ -130,9 +148,7 @@ def run_script(today, active, change=None, max_rounds=40):
                 raise AssertionError(f"more than {max_rounds} rounds")
             rounds.append(out["requests"])
             assert not out["loads"], "the synthetic pages shorten no value"
-            compact = {f"T{n}": {"tool": r["tool"], "result": fake.answer(r)}
-                       for n, r in enumerate(out["requests"], 1)}
-            out = wr.step(state, compact, queries=queries(w2))
+            out = wr.step(state, queries=queries(w2), **answer_round(out["requests"], fake.answer))
         return expected, out, rounds
 
 
@@ -230,39 +246,53 @@ class RoundMechanicsTest(unittest.TestCase):
 
     def test_a_compact_object_with_another_count_asks_for_the_round_again_once(self):
         reqs = self.first_round()
-        out = wr.step(self.dir, {"T1": {"tool": "list_jira_board_sprints", "result": "x"}})
+        short = dict(answer_round(reqs, lambda r: "x"), compact_obj={"T1": {"tool": "list_jira_board_sprints",
+                                                                             "result": "x"}})
+        out = wr.step(self.dir, **short)
         self.assertEqual(("fetch", 1, reqs), (out["status"], out["round"], out["requests"]))
-        self.assertIn("holds 1 result(s), 4 were requested", out["redo"])
-        out = wr.step(self.dir, {"T1": {"tool": "list_jira_board_sprints", "result": "x"}})
+        self.assertIn("holds 1 result(s), 3 were requested", out["redo"])
+        out = wr.step(self.dir, **dict(short, pages=[]))
         self.assertEqual("incomplete", out["status"])
-        self.assertEqual("Weekly health report not posted: round 1: the compact object holds 1 result(s), "
-                         "4 were requested", out["text"])
+        self.assertEqual("Weekly health report not posted: round 1: 0 query_jira result_id(s) were passed, "
+                         "1 were requested", out["text"])
 
     def test_the_round_asked_again_is_filed_when_it_matches(self):
         reqs = self.first_round()
         wr.step(self.dir, {"T1": {"tool": "list_jira_board_sprints", "result": "x"}})
-        compact = {f"T{n}": {"tool": r["tool"], "result": "x"} for n, r in enumerate(reqs, 1)}
-        out = wr.step(self.dir, compact)
+        out = wr.step(self.dir, **answer_round(reqs, lambda r: "x"))
         self.assertNotIn("redo", out)
         self.assertTrue(wr.load_state(self.dir)["rounds"][0]["loaded"])
 
     def test_a_result_of_another_tool_is_not_matched(self):
         reqs = self.first_round()
-        compact = {f"T{n}": {"tool": r["tool"], "result": "x"} for n, r in enumerate(reqs, 1)}
-        compact["T2"]["tool"] = "query_jira"
-        out = wr.step(self.dir, compact)
+        got = answer_round(reqs, lambda r: "x")
+        got["compact_obj"]["T2"]["tool"] = "query_jira"
+        out = wr.step(self.dir, **got)
         self.assertEqual("fetch", out["status"])
         self.assertIn("T2 is a query_jira result, request r1.2 is github_file_content", out["redo"])
+
+    def test_page_result_ids_out_of_call_order_are_not_matched(self):
+        wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1)])
+        with self.assertRaises(wr.StateError) as err:
+            wr.load_round(self.dir, None, {"[buffer:jira_query#9]": "A", "[buffer:jira_query#8]": "B"},
+                          ["[buffer:jira_query#9]", "[buffer:jira_query#8]"])
+        self.assertIn("[buffer:jira_query#8] for request r1.2 is out of call order", str(err.exception))
+
+    def test_a_page_without_a_result_id_is_a_failed_call(self):
+        wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1)])
+        wr.load_round(self.dir, None, {}, [""])
+        got = wr.Answers(self.dir).get(wr.request_key("query_jira", {"jql": "a"}, 1))
+        self.assertEqual({"error": "query_jira call failed (no result_id)"}, wr.as_page(got))
 
     def test_labels_sort_numerically(self):
         self.assertEqual(["T1", "T2", "T10"], wr._labels({"T10": 0, "T2": 0, "T1": 0, "kept": 0}))
 
     def test_a_round_is_loaded_once(self):
         reqs = self.first_round()
-        compact = {f"T{n}": {"tool": r["tool"], "result": "x"} for n, r in enumerate(reqs, 1)}
-        wr.load_round(self.dir, compact)
+        got = answer_round(reqs, lambda r: "x")
+        wr.load_round(self.dir, got["compact_obj"], got["loaded"], got["pages"])
         with self.assertRaises(wr.StateError):
-            wr.load_round(self.dir, compact)
+            wr.load_round(self.dir, got["compact_obj"], got["loaded"], got["pages"])
 
 
 class AnswerParsingTest(unittest.TestCase):
@@ -407,8 +437,7 @@ def run_checkin(cw, max_rounds=20):
             rounds += 1
             assert rounds <= max_rounds
             assert not out["loads"], "the synthetic pages shorten no value"
-            compact = {f"T{n}": {"tool": r["tool"], "result": fake.answer(r)} for n, r in enumerate(out["requests"], 1)}
-            out = wr.step(state, compact)
+            out = wr.step(state, **answer_round(out["requests"], fake.answer))
         return out, rounds
 
 
@@ -563,8 +592,8 @@ class LoadRoundTest(unittest.TestCase):
         wr.new_round(self.dir, [("query_jira", {"jql": "x"}, 1), ("load", {"result_id": self.handle}, 1)])
         with self.assertRaises(wr.StateError) as err:
             wr.load_round(self.dir, None, {self.handle: "v"})
-        self.assertIn("no compact object", str(err.exception))
-        wr.load_round(self.dir, {"T1": {"tool": "query_jira", "result": "page"}}, {self.handle: "v"})
+        self.assertIn("0 query_jira result_id(s) were passed", str(err.exception))
+        wr.load_round(self.dir, None, {self.handle: "v", "[buffer:jira_query#1]": "page"}, ["[buffer:jira_query#1]"])
         self.assertTrue(wr.load_state(self.dir)["rounds"][0]["loaded"])
 
     def test_a_redo_sends_the_loads_again(self):
@@ -629,7 +658,7 @@ class ReviewHardeningTest(unittest.TestCase):
         with open(os.path.join(self.dir, "inputs.json"), "w", encoding="utf-8") as fh:
             json.dump({"today": "2030-01-08"}, fh)
         wr.step(self.dir, queries=wr.Queries(roster=("x/y", "r.md")))
-        out = wr.step(self.dir, '{"T1": {"tool": ')
+        out = wr.step(self.dir, '{"T1": {"tool": ', pages=["[buffer:jira_query#1]"], loaded={"[buffer:jira_query#1]": "x"})
         self.assertEqual("fetch", out["status"])
         self.assertIn("not readable JSON", out["redo"])
 

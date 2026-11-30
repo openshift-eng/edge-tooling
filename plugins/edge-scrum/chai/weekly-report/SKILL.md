@@ -12,7 +12,8 @@ only fetch what it asks for and post what it returns. It is read-only in Jira.
 The script decides every query (and its paging, retries and order). You take turns:
 it returns a **round** of tool calls, you make them, it reads the results and returns
 the next round, until it returns the report. Results reach the sandbox by reference
-through `compact`, so you never retype a Jira page.
+(`query_jira` pages by their `result_id`, other results through `compact`), so you never
+retype a Jira page.
 
 ## 1. Inputs
 
@@ -41,7 +42,7 @@ returned or the code raised is a failure.
    cannot start: say so as in section 5 with `Weekly health report not posted: the
    edge-scrum scripts could not be fetched: <the error>` (`Sprint-end check-in not
    posted: ...` for `mode: "checkin"`).
-2. `compact(notes="weekly report: earlier results", match="query_jira*,get_jira_issue*,list_jira_board_sprints*,list_product_pages_entities*,browse_product_pages_schedule*,github_file_content*,resolve_identity*,get_jira_create_meta*,github_pr_checks*", min_size=1)`.
+2. `compact(notes="weekly report: earlier results", match="get_jira_issue*,list_jira_board_sprints*,list_product_pages_entities*,browse_product_pages_schedule*,github_file_content*,resolve_identity*,get_jira_create_meta*,github_pr_checks*", min_size=1)`.
    This packs away the results of these tools made earlier in this conversation (for
    example a roster read for the inputs), so round 1's `compact` holds only round 1's
    results. Its object is not used; an answer that there was nothing to compact is fine.
@@ -129,31 +130,35 @@ While `out["status"] == "fetch"`:
    `out["requests"]`, **in the listed order, one at a time**, call `<tool>(**args)` with
    exactly those arguments. Do not add, skip, reorder or repeat a call, and make no other
    call to these tools during the round. A call that fails is fine: its error is the result.
-   Then call `compact(notes="weekly report round <n>", match=out["compact_match"], min_size=1)`.
-   It stores the round's results as one object in call order; note its object ID. A round
-   with no requests has no calls and no `compact`.
-2. One `sandbox_exec` with `load_result_ids` = the compact object ID (if the round had
-   calls) and every handle of the printed `loads`, exactly as printed. A load is a field
-   value `query_jira` shortened: the sandbox reads it whole from the stored result.
+   Each `query_jira` call answers with a `result_id` holding its whole page: note them in
+   call order (`""` for a call that returned an error and no `result_id`). Then, if the round
+   had calls of other tools, call `compact(notes="weekly report round <n>",
+   match=out["compact_match"], min_size=1)`: it stores those results as one object in call
+   order; note its object ID. A round with no requests has no calls and no `compact`.
+2. One `sandbox_exec` with `load_result_ids` = the compact object ID (if any), every
+   `query_jira` `result_id` of the round and every handle of the printed `loads`, exactly as
+   printed. A load is a field value `query_jira` shortened: the sandbox reads it whole from
+   the stored result.
 
 ```python
-OBJ = "<the compact object ID, or empty if the round had no calls>"
+OBJ = "<the compact object ID, or empty if the round had no compact>"
+PAGES = []  # the round's query_jira result_ids, in call order ("" for a call without one)
 loaded = {}
-for handle in out["loads"]:
+for handle in out["loads"] + [p for p in PAGES if p]:
     try:
         loaded[handle] = results.get(handle)
     except Exception as exc:  # a value that cannot be loaded stays shortened
         loaded[handle] = {"error": f"{type(exc).__name__}: {exc}"}
-out = wr.step(STATE, results.get(OBJ) if OBJ else None, loaded=loaded)
+out = wr.step(STATE, results.get(OBJ) if OBJ else None, loaded=loaded, pages=PAGES)
 save(out)
 ```
 
-If `sandbox_exec` refuses because a handle cannot be loaded, run the same code again with
-`load_result_ids` holding only the compact object ID: the script then knows that value was
-not loaded.
+If `sandbox_exec` refuses because a handle cannot be loaded, run the same code again without
+that handle in `load_result_ids`: the script then knows it was not loaded.
 
 If the printed line says `"redo": true`, the round's results did not match its requests (a
-call was left out, added or made for another tool). Make **all** of the round's calls again,
+call was left out, added or made for another tool, or a `query_jira` `result_id` is missing
+or out of call order). Make **all** of the round's calls again,
 in order, then `compact` and the `sandbox_exec` above. The script asks for a round again only
 once.
 

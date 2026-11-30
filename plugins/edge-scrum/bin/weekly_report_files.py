@@ -10,7 +10,8 @@ report. They take turns, one *round* at a time:
 2. The coordinator makes exactly those tool calls, **one at a time, in the listed order**,
    then calls ``compact(notes=..., match=<every tool of the round>, min_size=1)``. That
    stores the raw results as one object ``{"T1": {"tool", "result"}, "T2": ...}`` in call
-   order, so nothing is retyped. ``loads`` are stored values (the ``[buffer:...]`` handle
+   order, so nothing is retyped. ``query_jira`` pages are not packed: each call's
+   ``result_id`` is passed as ``pages``, in call order (CHAI-1450). ``loads`` are stored values (the ``[buffer:...]`` handle
    of a field value ``query_jira`` shortened): the sandbox loads them itself with
    ``load_result_ids``, with no tool call.
 3. ``step(state_dir, compact_obj, loaded={handle: value})`` (the object and the values
@@ -48,7 +49,11 @@ STATE_FILE = "state.json"
 TOOLS = ("query_jira", "get_jira_issue", "list_jira_board_sprints", "list_product_pages_entities",
          "browse_product_pages_schedule", "github_file_content", "resolve_identity",
          "get_jira_create_meta", "github_pr_checks")
-COMPACT_MATCH = ",".join(f"{t}*" for t in TOOLS)
+# query_jira stores every listing and answers with its result_id (CHAI-1450): compact leaves
+# such a result in its own buffer, so pages are passed by result_id (``pages``), not packed.
+PAGE_TOOL = "query_jira"
+COMPACT_MATCH = ",".join(f"{t}*" for t in TOOLS if t != PAGE_TOOL)
+_HANDLE_SEQ = re.compile(r"#(\d+)\]$")
 # Not a tool call: a stored value (a ``[buffer:...]`` handle) the sandbox loads with
 # ``load_result_ids`` and passes to :func:`step` as ``loaded``.
 LOAD = "load"
@@ -110,7 +115,7 @@ def _loaded_answer(loaded, handle):
     return json.dumps({"error": f"loaded a {type(value).__name__}, not text"})
 
 
-def load_round(state_dir, compact_obj, loaded=None):
+def load_round(state_dir, compact_obj, loaded=None, pages=None):
     """File each result of a compact object under the request it answers, and each
     loaded value (``loaded``: handle to value) under its load.
 
@@ -123,19 +128,51 @@ def load_round(state_dir, compact_obj, loaded=None):
     if not state["rounds"] or state["rounds"][-1].get("loaded"):
         raise StateError("no round is waiting for its results")
     rnd = state["rounds"][-1]
-    calls = [r for r in rnd["requests"] if r["tool"] != LOAD]
-    pages = os.path.join(state_dir, "answers")
-    os.makedirs(pages, exist_ok=True)
+    calls = [r for r in rnd["requests"] if r["tool"] not in (LOAD, PAGE_TOOL)]
+    answers = os.path.join(state_dir, "answers")
+    os.makedirs(answers, exist_ok=True)
+    _file_pages(state, rnd, pages, loaded, answers)
     if calls or compact_obj is not None:
-        _file_compact(state, rnd, calls, compact_obj, pages)
+        _file_compact(state, rnd, calls, compact_obj, answers)
     for req in rnd["requests"]:
         if req["tool"] == LOAD:
             name = f"{req['id']}.txt"
-            with open(os.path.join(pages, name), "w", encoding="utf-8") as fh:
+            with open(os.path.join(answers, name), "w", encoding="utf-8") as fh:
                 fh.write(_loaded_answer(loaded, req["args"]["result_id"]))
             state["answers"][req["key"]] = name
     rnd["loaded"] = True
     save_state(state_dir, state)
+
+
+def _file_pages(state, rnd, pages, loaded, answers):
+    """File each query_jira page, taken by the result_id its call returned (``pages``: one per
+    query_jira request, in request order; "" for a call that returned an error and no
+    result_id). The calls were made one at a time in order, so their handles' numbers rise
+    in that order and above every earlier round's: anything else is a swapped or stale
+    handle, :class:`StateError`, never a guess."""
+    reqs = [r for r in rnd["requests"] if r["tool"] == PAGE_TOOL]
+    pages = list(pages or [])
+    if len(pages) != len(reqs):
+        raise StateError(f"round {rnd['round']}: {len(pages)} query_jira result_id(s) were passed, "
+                         f"{len(reqs)} were requested")
+    last = state.get("last_page_seq", -1)
+    for req, handle in zip(reqs, pages, strict=True):
+        if handle:
+            m = _HANDLE_SEQ.search(str(handle))
+            if not m or int(m.group(1)) <= last:
+                raise StateError(f"round {rnd['round']}: the result_id {handle} for request {req['id']} is out of "
+                                 "call order")
+            last = int(m.group(1))
+            got = json.loads(_loaded_answer(loaded, handle))
+            text = got.get("value", json.dumps({"error": f"query_jira result {handle} could not be loaded: "
+                                                         f"{got.get('error')}"}))
+        else:
+            text = json.dumps({"error": "query_jira call failed (no result_id)"})
+        name = f"{req['id']}.txt"
+        with open(os.path.join(answers, name), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        state["answers"][req["key"]] = name
+    state["last_page_seq"] = last
 
 
 def _file_compact(state, rnd, calls, compact_obj, pages):
@@ -173,6 +210,7 @@ def round_out(number, requests, redo=None):
     out = {"status": "fetch", "round": number,
            "requests": [{k: r[k] for k in ("id", "tool", "args")} for r in requests if r["tool"] != LOAD],
            "loads": [r["args"]["result_id"] for r in requests if r["tool"] == LOAD],
+           "pages": sum(r["tool"] == PAGE_TOOL for r in requests),
            "compact_match": COMPACT_MATCH}
     if redo:
         out["redo"] = redo
@@ -1151,13 +1189,13 @@ def thread_marked(top_post, replies):
 RUN_FILES = (STATE_FILE, "inputs.json", "answers", "work")
 
 
-def step(state_dir, compact_obj=None, inputs=None, queries=None, mode=None, loaded=None):
+def step(state_dir, compact_obj=None, inputs=None, queries=None, mode=None, loaded=None, pages=None):
     """One turn of the loop: file the last round's results (``compact_obj``, and the values
     ``loaded`` by handle), then return the next round, the report, or the reason it cannot
     be posted. Called with ``inputs`` and no results, it starts a new run: an earlier run's
     rounds and answers in ``state_dir`` are removed."""
     os.makedirs(state_dir, exist_ok=True)
-    if inputs is not None and compact_obj is None and loaded is None:
+    if inputs is not None and compact_obj is None and loaded is None and pages is None:
         for name in RUN_FILES:
             path = os.path.join(state_dir, name)
             if os.path.isdir(path):
@@ -1172,9 +1210,9 @@ def step(state_dir, compact_obj=None, inputs=None, queries=None, mode=None, load
             json.dump(inputs, fh)
     with open(inputs_file, encoding="utf-8") as fh:
         inputs = json.load(fh)
-    if compact_obj is not None or loaded is not None:
+    if compact_obj is not None or loaded is not None or pages is not None:
         try:
-            load_round(state_dir, compact_obj, loaded)
+            load_round(state_dir, compact_obj, loaded, pages)
         except StateError as exc:
             redo = redo_round(state_dir, str(exc))
             if redo is None:
