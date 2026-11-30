@@ -54,6 +54,11 @@ Walk the ticket's context **top-down**, not just its direct links:
   assert)
 - Identify all linked implementation tickets (look in "Issue Links" section)
 - Find GitHub PR links from linked tickets or the analyzed ticket
+- **If no PR links were found in Jira**, search GitHub as a fallback (the
+  Jira development panel is often empty):
+  `gh pr list --repo openshift/microshift --search "<ticket-key>"`, and also
+  search PR titles/bodies for the feature name. Record which PRs were found
+  by which method
 - **Re-read the analyzed ticket's acceptance criteria after the walk**: ACs
   added after the initial design (late customer feedback) are a common source
   of missed requirements
