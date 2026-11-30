@@ -25,24 +25,37 @@ Do not rely on hardcoded keyword directories (the historical
 
 ## Testability-Constraints Knowledge Base
 
-Harness facts the generator must respect or check against — scenarios that
-fight these are untestable by design and must be redesigned or rejected at
-generation time:
+Facts the generator must respect or check against — scenarios that fight
+these are untestable by design and must be redesigned or rejected at
+generation time. Split into **harness facts** (apply to every MicroShift
+feature) and **domain facts** (per feature area; each domain grows its own
+section from its first painful lesson — add new facts with the date and the
+run that taught them, so staleness is visible).
 
-- **Clock manipulation**: sysconfwatch restarts MicroShift on >10s clock
-  drift, which blocks clock-jump scenarios; Robot `Sleep` is wall-clock (a
-  backward step mid-sleep hangs it — use monotonic `Evaluate time.sleep`);
-  Robot timeouts are wall-clock
-- **Certificate issuance**: notAfter is anchored to the following midnight;
-  short validities can put rotation-watcher deadlines in the past
-- **Logs**: the pre-merge secrets scan removes `output.xml` and
-  `rf-debug.log` when certificate material appears in them — keyword-level
-  detail must be recoverable from junit messages and the VM journal
+### Harness facts (all features)
+
+- **Clock**: Robot `Sleep` and Robot timeouts are wall-clock — a backward
+  clock step mid-sleep hangs them; use monotonic `Evaluate time.sleep` for
+  anything time-sensitive
 - **Runtime environment**: Robot runs on the VM itself; the kubeadmin
   kubeconfig verifies only against its issuing address; kubeconfigs live in
   per-host directories
+- **Logs**: the pre-merge secrets scan removes `output.xml` and
+  `rf-debug.log` when certificate material appears in them — keyword-level
+  detail must be recoverable from junit messages and the VM journal
 - **CI**: `TEST_EXECUTION_TIMEOUT` defaults to 30m per scenario (overridable);
   scenarios run in parallel, one VM each
+- **Topology**: the scenario framework provides a single VM — features
+  needing multi-node topologies are not expressible as standard scenarios
+  and must be flagged for a multi-node harness instead of generated
+
+### Domain facts: certificates/renewal (learned 2026-10 → 11, OCPSTRAT-2899 / PR #7695)
+
+- **Clock manipulation**: sysconfwatch restarts MicroShift on >10s clock
+  drift, which blocks clock-jump scenarios (basis of the TC-27 retirement)
+- **Certificate issuance**: notAfter is anchored to the following midnight;
+  short validities can put rotation-watcher deadlines in the past (basis of
+  the midnight-alignment assertion windows in `cert-renew.robot`)
 
 ## Suite Placement Rule
 
