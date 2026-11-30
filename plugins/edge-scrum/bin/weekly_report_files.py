@@ -50,9 +50,11 @@ TOOLS = ("query_jira", "get_jira_issue", "list_jira_board_sprints", "list_produc
          "browse_product_pages_schedule", "github_file_content", "resolve_identity",
          "get_jira_create_meta", "github_pr_checks")
 # query_jira stores every listing and answers with its result_id (CHAI-1450): compact leaves
-# such a result in its own buffer, so pages are passed by result_id (``pages``), not packed.
+# such a result in its own buffer, so pages are passed by result_id (``pages``). A search
+# with no match, or a failed call, has no result_id: compact packs it like other results.
 PAGE_TOOL = "query_jira"
-COMPACT_MATCH = ",".join(f"{t}*" for t in TOOLS if t != PAGE_TOOL)
+COMPACT_MATCH = ",".join(f"{t}*" for t in TOOLS)
+_NO_ISSUES = re.compile(r"^No issues found for JQL: (.*)$", re.S)
 # Not a tool call: a stored value (a ``[buffer:...]`` handle) the sandbox loads with
 # ``load_result_ids`` and passes to :func:`step` as ``loaded``.
 LOAD = "load"
@@ -130,7 +132,14 @@ def load_round(state_dir, compact_obj, loaded=None, pages=None):
     calls = [r for r in rnd["requests"] if r["tool"] not in (LOAD, PAGE_TOOL)]
     answers = os.path.join(state_dir, "answers")
     os.makedirs(answers, exist_ok=True)
-    _file_pages(state_dir, state, rnd, pages, loaded, answers)
+    packed = []
+    if compact_obj is not None:
+        compact_obj = _compact_dict(rnd, compact_obj)
+        entries = [compact_obj[k] for k in _labels(compact_obj)]
+        packed = [e for e in entries if isinstance(e, dict) and e.get("tool") == PAGE_TOOL]
+        others = [e for e in entries if not (isinstance(e, dict) and e.get("tool") == PAGE_TOOL)]
+        compact_obj = {f"T{n}": e for n, e in enumerate(others, 1)} if others or not packed else None
+    _file_pages(state_dir, state, rnd, pages, loaded, answers, packed)
     if calls or compact_obj is not None:
         _file_compact(state, rnd, calls, compact_obj, answers)
     for req in rnd["requests"]:
@@ -157,7 +166,18 @@ def page_handles(ids):
     return [found[n] for n in sorted(found)]
 
 
-def _file_pages(state_dir, state, rnd, pages, loaded, answers):
+def _compact_dict(rnd, compact_obj):
+    if isinstance(compact_obj, str):
+        try:
+            compact_obj = json.loads(compact_obj)
+        except ValueError as exc:
+            raise StateError(f"round {rnd['round']}: the compact object is not readable JSON ({exc})") from None
+    if not isinstance(compact_obj, dict):
+        raise StateError(f"round {rnd['round']}: the compact object is not a JSON object")
+    return compact_obj
+
+
+def _file_pages(state_dir, state, rnd, pages, loaded, answers, packed=()):
     """File each query_jira page under its request. ``pages`` are the query_jira handles the
     sandbox has loaded, in any order: this round's are the ones numbered above every earlier
     round's (and above a failed attempt of this round), and their numbers rise in call
@@ -165,6 +185,20 @@ def _file_pages(state_dir, state, rnd, pages, loaded, answers):
     left out or added, or one that failed without a result_id: :class:`StateError`, and the
     round is asked again, never guessed."""
     reqs = [r for r in rnd["requests"] if r["tool"] == PAGE_TOOL]
+    # A search with no match has no result_id: compact packed it, and its text names the JQL.
+    for entry in packed:
+        result = entry.get("result")
+        text = ad.unwrap(result if isinstance(result, (str, dict)) else json.dumps(result))
+        m = _NO_ISSUES.match(text.strip()) if isinstance(text, str) else None
+        req = next((r for r in reqs if m and r["args"].get("jql") == m.group(1).strip()), None)
+        if req is None:  # a failed call: which request it answers is not known
+            raise StateError(f"round {rnd['round']}: a query_jira answer without a result_id cannot be matched to "
+                             f"its request: {' '.join(str(text)[:150].split())}")
+        reqs.remove(req)
+        name = f"{req['id']}.txt"
+        with open(os.path.join(answers, name), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        state["answers"][req["key"]] = name
     floor = max(state.get("last_page_seq", -1), rnd.get("page_floor", -1))
     seqs = {h: int(_PAGE_HANDLE.match(h).group(1)) for h in page_handles(pages)}
     new = [h for h, n in seqs.items() if n > floor]

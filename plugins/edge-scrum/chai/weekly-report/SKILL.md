@@ -42,7 +42,7 @@ returned or the code raised is a failure.
    cannot start: say so as in section 5 with `Weekly health report not posted: the
    edge-scrum scripts could not be fetched: <the error>` (`Sprint-end check-in not
    posted: ...` for `mode: "checkin"`).
-2. `compact(notes="weekly report: earlier results", match="get_jira_issue*,list_jira_board_sprints*,list_product_pages_entities*,browse_product_pages_schedule*,github_file_content*,resolve_identity*,get_jira_create_meta*,github_pr_checks*", min_size=1)`.
+2. `compact(notes="weekly report: earlier results", match="query_jira*,get_jira_issue*,list_jira_board_sprints*,list_product_pages_entities*,browse_product_pages_schedule*,github_file_content*,resolve_identity*,get_jira_create_meta*,github_pr_checks*", min_size=1)`.
    This packs away the results of these tools made earlier in this conversation (for
    example a roster read for the inputs), so round 1's `compact` holds only round 1's
    results. Its object is not used; an answer that there was nothing to compact is fine.
@@ -130,11 +130,11 @@ While `out["status"] == "fetch"`:
    `out["requests"]`, **in the listed order, one at a time**, call `<tool>(**args)` with
    exactly those arguments. Do not add, skip, reorder or repeat a call, and make no other
    call to these tools during the round. A call that fails is fine: its error is the result.
-   Each `query_jira` call answers with a `result_id` holding its whole page: note each one.
-   Then, if the round
-   had calls of other tools, call `compact(notes="weekly report round <n>",
-   match=out["compact_match"], min_size=1)`: it stores those results as one object in call
-   order; note its object ID. A round with no requests has no calls and no `compact`.
+   Each `query_jira` call that found issues answers with a `result_id` holding its whole
+   page: note each one. Then call `compact(notes="weekly report round <n>",
+   match=out["compact_match"], min_size=1)`: it stores the other results (and a `query_jira`
+   answer without a `result_id`) as one object in call order; note its object ID, if it gives
+   one. A round with no requests has no calls and no `compact`.
 2. One `sandbox_exec` with `load_result_ids` = the compact object ID (if any), every
    `query_jira` `result_id` of the round (in any order: the script orders them by their
    numbers) and every handle of the printed `loads`, exactly as printed. The code below is
@@ -159,7 +159,7 @@ that handle in `load_result_ids`: the script then knows it was not loaded.
 
 If the printed line says `"redo": true`, the round's results did not match its requests (a
 call was left out, added or made for another tool, or a `query_jira` `result_id` is missing
-or a call failed without one). Make **all** of the round's calls again,
+or a failed `query_jira` call cannot be matched). Make **all** of the round's calls again,
 in order, then `compact` and the `sandbox_exec` above. The script asks for a round again only
 once.
 

@@ -114,13 +114,14 @@ def answer_round(requests, answer):
     call, numbered in call order, CHAI-1450), the other calls packed by compact."""
     compact, pages, loaded = {}, [], {}
     for r in requests:
-        if r["tool"] == "query_jira":
+        text = answer(r)
+        if r["tool"] == "query_jira" and not str(text).startswith("No issues found"):
             _SEQ[0] += 1
             handle = f"[buffer:jira_query#{_SEQ[0]}]"
             pages.append(handle)
-            loaded[handle] = answer(r)
-        else:
-            compact[f"T{len(compact) + 1}"] = {"tool": r["tool"], "result": answer(r)}
+            loaded[handle] = text
+        else:  # no result_id: compact packs it
+            compact[f"T{len(compact) + 1}"] = {"tool": r["tool"], "result": text}
     return {"compact_obj": compact or None, "pages": pages, "loaded": loaded}
 
 
@@ -266,10 +267,28 @@ class RoundMechanicsTest(unittest.TestCase):
     def test_a_result_of_another_tool_is_not_matched(self):
         reqs = self.first_round()
         got = answer_round(reqs, lambda r: "x")
-        got["compact_obj"]["T2"]["tool"] = "query_jira"
+        got["compact_obj"]["T2"]["tool"] = "resolve_identity"
         out = wr.step(self.dir, **got)
         self.assertEqual("fetch", out["status"])
-        self.assertIn("T2 is a query_jira result, request r1.2 is github_file_content", out["redo"])
+        self.assertIn("T2 is a resolve_identity result, request r1.2 is github_file_content", out["redo"])
+
+    def test_a_search_with_no_match_is_matched_by_its_jql(self):
+        wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1),
+                                ("github_file_content", {"path": "x"}, 1)])
+        compact = {"T1": {"tool": "query_jira", "result": {"result": "No issues found for JQL: a"}},
+                   "T2": {"tool": "github_file_content", "result": "file"}}
+        wr.load_round(self.dir, compact, {"[buffer:jira_query#4]": "B"}, ["[buffer:jira_query#4]"])
+        answers = wr.Answers(self.dir)
+        self.assertEqual(["No issues found for JQL: a", "B", "file"],
+                         [answers.get(wr.request_key(*c, 1)) for c in (("query_jira", {"jql": "a"}),
+                                                                         ("query_jira", {"jql": "b"}),
+                                                                         ("github_file_content", {"path": "x"}))])
+
+    def test_a_failed_search_without_a_result_id_asks_for_the_round_again(self):
+        wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1)])
+        with self.assertRaises(wr.StateError) as err:
+            wr.load_round(self.dir, {"T1": {"tool": "query_jira", "result": {"error": "timeout"}}}, {}, [])
+        self.assertIn("cannot be matched to its request", str(err.exception))
 
     def test_pages_are_matched_by_their_numbers_not_the_order_given(self):
         wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1)])
