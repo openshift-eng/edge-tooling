@@ -346,6 +346,13 @@ before reporting completion.
 - A lint-clean file can still fail the format check — run both
 - Doc-convention lint: exactly one `Fulfills <TICKET> AC #n` line per
   scenario, and no duplicated Fulfills/Verifies blocks
+- **Expression-type smoke**: execute every `Evaluate` / `Should Be True`
+  expression and any non-trivial keyword logic with representative argument
+  types before finishing. Dry-run and lint cannot catch these — write a
+  minimal standalone `.robot` repro locally (synthetic data, no host) and
+  run it to confirm the expression evaluates and the assertions catch their
+  violations. Ten seconds locally versus a host run (or a CI round) to find
+  a scope or type error
 - If validation cannot run (no toolchain available), say so explicitly in the
   summary instead of implying the output is verified
 

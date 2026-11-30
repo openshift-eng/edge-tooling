@@ -59,6 +59,14 @@ directory). To place new tests:
    to the most similar suites and import only `test/resources/*.resource`
    files (resource files must not contain test cases)
 
+## On-Host Smoke (optional stretch)
+
+Before opening the PR, the generated scenarios can be run once against a
+real host: make-built binaries with version ldflags + `CGO_ENABLED=0`,
+stage-and-move deploy, Robot on-host with hostname-based kubeconfig
+invocation (see the PR #7695 runbook). Optional — the mandatory validation
+above is the emit-time bar; this catches what only a real run can.
+
 ## Runtime Cost Model
 
 Cost units for estimating a scenario's runtime:
