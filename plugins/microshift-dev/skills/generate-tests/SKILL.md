@@ -356,3 +356,10 @@ Provide:
   criterion that has no test explicitly flagged as a gap
 - **Runtime cost estimate** per generated scenario, with a warning if the
   suite approaches the CI scenario window
+
+**Write results back into the coverage document**: update each generated test
+case's status there (e.g., "Written (not run)") and record, per test: file,
+line, verification done (dry-run/lint/format check/behavioral repro), and
+verification still needed (real-host run). The coverage document is the
+single authority — the summary report must not be the only place the state
+lives.
