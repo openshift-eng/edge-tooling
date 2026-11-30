@@ -102,10 +102,13 @@ Coverage comes from two sources — open PRs **and** the repository's test tree:
 - Note the test file names and their location in the PR
 - **Grep the repository's test tree** (per the profile's layout, **on the
   default branch** — a feature branch's own tests are not "existing coverage")
-  for the feature's keywords, commands, and config keys; read the matching
-  suites and treat found tests as existing coverage — a run with no coverage
+  for the feature's keywords, commands, and config keys. Candidate suites
+  must be **read in full — test bodies and [Documentation], not just test
+  names**: a name like "Configured Lifetimes Can Be Prepared While Running"
+  does not reveal that it asserts midnight-aligned notAfter windows. Map each
+  acceptance criterion to the *specific existing tests* that verify it, and
+  treat found tests as existing coverage — a run with no coverage
   document at hand must still not propose tests that duplicate merged tests
-- Read and analyze existing test cases to understand what's already covered
 - Identify functionality already covered by existing tests
 
 ### Step 3: Generate Top 10 Most Impactful Missing Tests
@@ -170,8 +173,11 @@ when a suite approaches the profile's CI scenario window. One scenario per
 AC by default produces too many tests and too much runtime.
 
 **Traceability table**: build an acceptance-criterion → test case(s) → owner
-map (owner = existing PR test, generated test, or none). **Every AC must
-appear.** Any AC with no test is flagged as a gap in the Step 6 summary
+map (owner = existing PR test, generated test, or none) — citing **specific
+test names**, not suite-level generalities: "AC #6 →
+`Renewal Messages Match The Real Impact On External Kubeconfigs`
+(cert-renew.robot)" is verifiable; "AC #6 → cert-renew.robot scenarios" is
+not, and hides duplication. **Every AC must appear.** Any AC with no test is flagged as a gap in the Step 6 summary
 regardless of how many tests were generated. An AC can be implemented by a
 story under a *different* epic than the one walked — before declaring an AC
 a gap, search Jira for the AC's topic (e.g. its metric, command, or config
