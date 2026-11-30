@@ -209,6 +209,7 @@ def _file_pages(state_dir, state, rnd, pages, loaded, answers, packed=()):
         raise StateError(f"round {rnd['round']}: {len(new)} new query_jira page(s) were loaded, "
                          f"{len(reqs)} were requested")
     for req, handle in zip(reqs, new, strict=True):
+        state.setdefault("page_seqs", {})[req["key"]] = seqs[handle]
         got = json.loads(_loaded_answer(loaded, handle))
         text = got.get("value", json.dumps({"error": f"query_jira result {handle} could not be loaded: "
                                                      f"{got.get('error')}"}))
@@ -429,21 +430,40 @@ _POINTER_NOTE = re.compile(r' \(cut at [\d,]+ of [\d,]+ characters; read it whol
 _FIELD_LINE = re.compile(r"^(\s+)([\w.]+): (.*)$")
 
 
-def shortened_value_calls(text):
+_BLOCK_KEY = re.compile(r"^\s*\[([A-Z][A-Z0-9_]*-\d+)\] ")
+_FIELD_HANDLE = re.compile(r"^\[\w+:jira_field(?:_\w+)?#(\d+)\]$")
+
+
+def shortened_value_calls(text, page_seq=None):
     """The reads that give the whole value of each shortened field on a query_jira page:
     ``[(line, call)]``, ``call`` a load of the stored value by its handle or a
-    ``get_jira_issue(fields=...)``."""
-    out = []
+    ``get_jira_issue(fields=...)``.
+
+    A note is only followed when it provably came from query_jira, not from issue content:
+    a ``get_jira_issue`` note must name the issue it is listed under and the field of its
+    own line, and the stored values must be ``jira_field`` buffers numbered exactly just
+    below the page's own handle (``page_seq``: query_jira stores a page's field values,
+    then the page). Any other note is not followed: its value stays shortened, and the
+    adapter makes that fetch incomplete."""
+    out, stored_calls, key = [], [], None
     for n, line in enumerate((text or "").splitlines()):
+        block = _BLOCK_KEY.match(line)
+        if block:
+            key = block.group(1)
+            continue
         m = _FIELD_LINE.match(line)
         if not m:
             continue
         stored, pointer = _STORED_NOTE.search(line), _POINTER_NOTE.search(line)
         if stored:
-            out.append((n, (LOAD, {"result_id": stored.group(1)})))
-        elif pointer:
+            stored_calls.append((n, (LOAD, {"result_id": stored.group(1)})))
+        elif pointer and pointer.group(1) == key and pointer.group(2) == m.group(2):
             out.append((n, ("get_jira_issue", {"issue_key": pointer.group(1), "fields": pointer.group(2)})))
-    return out
+    seqs = [_FIELD_HANDLE.match(c[1]["result_id"]) for _, c in stored_calls]
+    if page_seq is not None and all(seqs) and \
+            sorted(int(x.group(1)) for x in seqs) == list(range(page_seq - len(seqs), page_seq)):
+        out.extend(stored_calls)
+    return sorted(out)
 
 
 def whole_value(call, text):
@@ -657,12 +677,13 @@ class Engine:
                 again = True
         return again
 
-    def with_whole_values(self, pages):
+    def with_whole_values(self, pages, page_seqs=None):
         """Each page with its shortened field values read whole (Jira paging step 7): one more
         round for the reads, each sent again once when it fails. A value still not read whole
         stays shortened, and the adapter makes its fetch incomplete."""
+        page_seqs = page_seqs or [None] * len(pages)
         wanted = [(i, n, call) for i, text in enumerate(pages) if isinstance(text, str)
-                  for n, call in shortened_value_calls(ad.unwrap(text))]
+                  for n, call in shortened_value_calls(ad.unwrap(text), page_seqs[i])]
         if not wanted:
             return pages
         calls, got = [], {}
@@ -715,7 +736,9 @@ class Engine:
             answers = self.ask(page_calls + read_calls)
             if read_calls:
                 self._take_reads(read_calls, answers[len(page_calls):])
-            answers[:len(page_calls)] = self.with_whole_values(answers[:len(page_calls)])
+            seqs = load_state(self.answers.dir).get("page_seqs", {})
+            answers[:len(page_calls)] = self.with_whole_values(answers[:len(page_calls)],
+                                                               [seqs.get(request_key(*c)) for c in page_calls])
             pending = {f"{n}/{s['project'] or 'other'}#{i}": {"jql": s["sent"], "page": as_page(answers[i]),
                                                               "retried": s["retried"]}
                        for i, (n, s) in enumerate(open_slots)}

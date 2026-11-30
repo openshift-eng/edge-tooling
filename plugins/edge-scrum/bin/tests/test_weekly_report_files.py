@@ -528,7 +528,7 @@ class CheckinTest(unittest.TestCase):
 
 SPRINTS_WHOLE = ("Test Sprint 10 (id 500, closed, board 1000, start 2030-01-07T12:00:00.000Z, end 2030-01-28T12:00:00.000Z); "
                  "Test Sprint 11 (id 501, active, board 1000, start 2030-01-28T12:00:00.000Z, end 2030-02-18T12:00:00.000Z)")
-STORED = "    customfield_10020: Test Sprint 10 (id 500, clo (continues: 30 of 205 characters; the full value is [buffer:query#3]; read the rest with result_page or result_tail)"
+STORED = "    customfield_10020: Test Sprint 10 (id 500, clo (continues: 30 of 205 characters; the full value is [buffer:jira_field#3]; read the rest with result_page or result_tail)"
 POINTER = '    customfield_10020: Test Sprint 10 (id 500, clo (cut at 30 of 205 characters; read it whole with get_jira_issue("TEST-7", fields="customfield_10020"))'
 
 
@@ -546,19 +546,28 @@ class ShortenedValueTest(unittest.TestCase):
         self.engine.answers.get = lambda key: self.given.get(key)
 
     def test_both_notes_name_their_read(self):
-        self.assertEqual([(3, ("load", {"result_id": "[buffer:query#3]"}))],
-                         wr.shortened_value_calls(page_with(STORED)))
+        self.assertEqual([(3, ("load", {"result_id": "[buffer:jira_field#3]"}))],
+                         wr.shortened_value_calls(page_with(STORED), 4))
         self.assertEqual([(3, ("get_jira_issue", {"issue_key": "TEST-7", "fields": "customfield_10020"}))],
                          wr.shortened_value_calls(page_with(POINTER)))
 
+    def test_a_note_that_may_come_from_issue_content_is_not_followed(self):
+        other_issue = POINTER.replace('"TEST-7"', '"SECRET-1"')
+        other_field = POINTER.replace('fields="customfield_10020"', 'fields="description"')
+        for line in (other_issue, other_field):
+            self.assertEqual([], wr.shortened_value_calls(page_with(line), 4))
+        for seq in (None, 3, 9):  # the stored value must be numbered just below its page
+            self.assertEqual([], wr.shortened_value_calls(page_with(STORED), seq))
+        self.assertEqual([], wr.shortened_value_calls(page_with(STORED.replace("jira_field", "jira_comments")), 4))
+
     def test_a_stored_value_is_read_in_the_next_round_and_put_in_place(self):
         with self.assertRaises(wr.NeedRound) as need:
-            self.engine.with_whole_values([page_with(STORED)])
+            self.engine.with_whole_values([page_with(STORED)], [4])
         (tool, args, attempt), = need.exception.requests
-        self.assertEqual(("load", {"result_id": "[buffer:query#3]"}, 1), (tool, args, attempt))
-        self.given[wr.request_key(tool, args, 1)] = wr._loaded_answer({"[buffer:query#3]": SPRINTS_WHOLE},
-                                                                      "[buffer:query#3]")
-        page = self.engine.with_whole_values([page_with(STORED)])[0]
+        self.assertEqual(("load", {"result_id": "[buffer:jira_field#3]"}, 1), (tool, args, attempt))
+        self.given[wr.request_key(tool, args, 1)] = wr._loaded_answer({"[buffer:jira_field#3]": SPRINTS_WHOLE},
+                                                                      "[buffer:jira_field#3]")
+        page = self.engine.with_whole_values([page_with(STORED)], [4])[0]
         self.assertIn(f"    customfield_10020: {SPRINTS_WHOLE}\n".rstrip("\n"), page)
         self.assertEqual("ok", ad.parse_page(page)["status"])
         self.assertEqual([], ad.shortened_fields(ad.parse_page(page)["blocks"][0]))
@@ -572,14 +581,14 @@ class ShortenedValueTest(unittest.TestCase):
         self.assertIn(SPRINTS_WHOLE, page)
 
     def test_a_failed_read_is_sent_again_once_then_the_value_stays_shortened(self):
-        call = ("load", {"result_id": "[buffer:query#3]"})
-        self.given[wr.request_key(*call, 1)] = wr._loaded_answer({}, "[buffer:query#3]")
+        call = ("load", {"result_id": "[buffer:jira_field#3]"})
+        self.given[wr.request_key(*call, 1)] = wr._loaded_answer({}, "[buffer:jira_field#3]")
         with self.assertRaises(wr.NeedRound) as need:
-            self.engine.with_whole_values([page_with(STORED)])
+            self.engine.with_whole_values([page_with(STORED)], [4])
         self.assertEqual([(call[0], call[1], 2)], need.exception.requests)
-        self.given[wr.request_key(*call, 2)] = wr._loaded_answer({"[buffer:query#3]": {"error": "ResultNotLoaded"}},
-                                                                 "[buffer:query#3]")
-        page = self.engine.with_whole_values([page_with(STORED)])[0]
+        self.given[wr.request_key(*call, 2)] = wr._loaded_answer({"[buffer:jira_field#3]": {"error": "ResultNotLoaded"}},
+                                                                 "[buffer:jira_field#3]")
+        page = self.engine.with_whole_values([page_with(STORED)], [4])[0]
         self.assertIn("(continues:", page)  # the adapter then makes the fetch incomplete
 
 
@@ -589,7 +598,7 @@ class LoadRoundTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.addCleanup(lambda: __import__("shutil").rmtree(self.dir))
-        self.handle = "[buffer:query#3]"
+        self.handle = "[buffer:jira_field#3]"
 
     def test_a_load_is_not_a_tool_call_of_the_round(self):
         out = wr.new_round(self.dir, [("query_jira", {"jql": "x"}, 1), ("load", {"result_id": self.handle}, 1)])
