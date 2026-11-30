@@ -23,7 +23,7 @@ Every read is the
 script's: its own queries, and the follow-up reads of what Jira returned for them. It follows
 a note in a Jira answer only when the note provably came from Jira, not from issue content
 (a `get_jira_issue` note must name the issue it is listed under and the field of its own
-line; a stored value must be numbered just below its page's own `result_id`).
+line; a page's stored values must be consecutive `jira_field` results).
 
 ## 1. Inputs
 

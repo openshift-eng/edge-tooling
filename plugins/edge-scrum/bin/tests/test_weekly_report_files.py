@@ -556,9 +556,12 @@ class ShortenedValueTest(unittest.TestCase):
         other_field = POINTER.replace('fields="customfield_10020"', 'fields="description"')
         for line in (other_issue, other_field):
             self.assertEqual([], wr.shortened_value_calls(page_with(line), 4))
-        for seq in (None, 3, 9):  # the stored value must be numbered just below its page
-            self.assertEqual([], wr.shortened_value_calls(page_with(STORED), seq))
+        two = page_with(STORED) + STORED.replace("jira_field#3", "jira_field#f9") + "\n"
+        self.assertEqual([], wr.shortened_value_calls(two))  # a page's stored values are consecutive
+        self.assertEqual(2, len(wr.shortened_value_calls(two.replace("#f9", "#f4"))))
         self.assertEqual([], wr.shortened_value_calls(page_with(STORED.replace("jira_field", "jira_comments")), 4))
+        self.assertEqual(["[buffer:jira_query#f3]", "[buffer:jira_query#f12]"],
+                         wr.page_handles(["[buffer:jira_query#f12]", "[buffer:jira_field#f1]", "[buffer:jira_query#f3]"]))
 
     def test_a_stored_value_is_read_in_the_next_round_and_put_in_place(self):
         with self.assertRaises(wr.NeedRound) as need:

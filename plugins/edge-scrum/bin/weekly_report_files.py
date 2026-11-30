@@ -152,12 +152,12 @@ def load_round(state_dir, compact_obj, loaded=None, pages=None):
     save_state(state_dir, state)
 
 
-_PAGE_HANDLE = re.compile(r"^\[\w+:jira_query(?:_\w+)?#(\d+)\]$")
+_PAGE_HANDLE = re.compile(r"^\[\w+:jira_query(?:_\w+)?#f?(\d+)\]$")
 
 
 def page_handles(ids):
-    """The query_jira page handles among result IDs (``[buffer:jira_query#12]``), by number.
-    The number is the session's result counter, so it rises in call order."""
+    """The query_jira page handles among result IDs (``[buffer:jira_query#f12]``), by number.
+    The number is the counter of query_jira results, so it rises in call order."""
     found = {}
     for rid in ids or []:
         m = _PAGE_HANDLE.match(str(rid).strip())
@@ -431,7 +431,7 @@ _FIELD_LINE = re.compile(r"^(\s+)([\w.]+): (.*)$")
 
 
 _BLOCK_KEY = re.compile(r"^\s*\[([A-Z][A-Z0-9_]*-\d+)\] ")
-_FIELD_HANDLE = re.compile(r"^\[\w+:jira_field(?:_\w+)?#(\d+)\]$")
+_FIELD_HANDLE = re.compile(r"^\[\w+:jira_field(?:_\w+)?#f?(\d+)\]$")
 
 
 def shortened_value_calls(text, page_seq=None):
@@ -441,10 +441,10 @@ def shortened_value_calls(text, page_seq=None):
 
     A note is only followed when it provably came from query_jira, not from issue content:
     a ``get_jira_issue`` note must name the issue it is listed under and the field of its
-    own line, and the stored values must be ``jira_field`` buffers numbered exactly just
-    below the page's own handle (``page_seq``: query_jira stores a page's field values,
-    then the page). Any other note is not followed: its value stays shortened, and the
-    adapter makes that fetch incomplete."""
+    own line, and a page's stored values must be ``jira_field`` buffers with consecutive
+    numbers, at most 10 (query_jira stores up to 10 per call, one after another). Any
+    other note is not followed: its value stays shortened, and the adapter makes that
+    fetch incomplete. ``page_seq`` (the page's own handle number) is not needed for that."""
     out, stored_calls, key = [], [], None
     for n, line in enumerate((text or "").splitlines()):
         block = _BLOCK_KEY.match(line)
@@ -460,8 +460,8 @@ def shortened_value_calls(text, page_seq=None):
         elif pointer and pointer.group(1) == key and pointer.group(2) == m.group(2):
             out.append((n, ("get_jira_issue", {"issue_key": pointer.group(1), "fields": pointer.group(2)})))
     seqs = [_FIELD_HANDLE.match(c[1]["result_id"]) for _, c in stored_calls]
-    if page_seq is not None and all(seqs) and \
-            sorted(int(x.group(1)) for x in seqs) == list(range(page_seq - len(seqs), page_seq)):
+    numbers = sorted(int(x.group(1)) for x in seqs if x)
+    if stored_calls and all(seqs) and len(seqs) <= 10 and numbers == list(range(numbers[0], numbers[0] + len(seqs))):
         out.extend(stored_calls)
     return sorted(out)
 
