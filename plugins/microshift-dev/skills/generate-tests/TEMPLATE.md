@@ -69,7 +69,7 @@ Replace with your project details:
 
 ```text
 Define your ticket workflow:
-- Ticket URL pattern: https://issues.redhat.com/browse/$1
+- Ticket URL pattern: https://<your-jira-host>/browse/$1
 - Required ticket fields: [Description, Acceptance Criteria, etc.]
 - Linked tickets to check: [Implementation tickets, dependent tickets]
 - Where to find PR links: [Ticket fields, comments, linked items]

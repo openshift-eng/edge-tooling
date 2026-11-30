@@ -27,10 +27,10 @@ discovery rules, validation commands, harness constraints — live in
 
 ## Prerequisites
 
-**Jira Access**: This command requires access to Red Hat Jira (https://issues.redhat.com).
+**Jira Access**: This command requires access to Red Hat Jira (https://redhat.atlassian.net).
 
 - Ensure you're logged into Red Hat Jira in your browser before running this command
-- Login at: https://issues.redhat.com
+- Login at: https://redhat.atlassian.net
 
 **Fallback**: If Jira access fails, you'll be prompted to manually provide:
 
@@ -42,7 +42,7 @@ discovery rules, validation commands, harness constraints — live in
 
 ### Step 1: Analyze OCPSTRAT Ticket
 
-- Fetch the Jira ticket from `https://issues.redhat.com/browse/<JIRA-TICKET-ID>`
+- Fetch the Jira ticket from `https://redhat.atlassian.net/browse/<JIRA-TICKET-ID>`
 - Extract feature description, acceptance criteria, and technical details
 - Identify all linked USHIFT tickets (look in "Issue Links" section)
 - Find GitHub PR links from USHIFT tickets or OCPSTRAT ticket
@@ -100,7 +100,10 @@ Focus ONLY on the **10 most impactful test scenarios NOT already covered**:
 
 For each test, provide:
 
-- **Test ID**: USHIFT-XXX-TC-YYY (using the USHIFT ticket number)
+- **Test ID**: derive the ID scheme from the existing test-case/coverage
+  document when one is found (Step 2) and follow it exactly. Only if no
+  existing document or scheme is available, use `<TICKET-PROJECT>-XXX-TC-YYY`
+  based on the linked implementation ticket's project key
 - **Priority**: Critical/High/Medium
 - **Coverage Gap**: What existing tests don't cover
 - **Test Description**: Clear objective
