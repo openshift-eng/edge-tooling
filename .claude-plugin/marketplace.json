@@ -64,7 +64,7 @@
       "name": "mcp-atlassian",
       "source": "./plugins/mcp-atlassian",
       "description": "Atlassian Jira MCP server for Claude Code — provides Jira tools via the mcp-atlassian container image",
-      "version": "1.0.0"
+      "version": "1.0.1"
     },
     {
       "name": "microshift-ci",
