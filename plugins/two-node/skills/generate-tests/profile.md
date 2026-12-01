@@ -12,13 +12,19 @@ validated on HPE ProLiant e920t, OCP 4.22.0-rc.3), TNA project experience
 (arbiter backup work, TNFNodeOffline timing). Items marked **unverified**
 need confirmation against the current repos before use.
 
-## Framework
+## Framework (per feature domain — corrected 2026-12-01, first run)
 
-- **Ginkgo e2e in Go** — not Robot. Tests live in `openshift/origin`
-  (`test/extended/`, public) or `openshift-tests-private` (private
-  extended tests). Imports: `e2e`, `g` (ginkgo), `o` (gomega), and
-  `exutil` (`github.com/openshift/origin/test/extended/util`) for CLI
-  fixtures and helpers
+The test vehicle depends on the feature domain within TNF/TNA:
+
+- **Cluster-behavior features** (fencing, recovery, Pacemaker, shutdown):
+  **shell verification scripts in `openshift-eng/two-node-toolbox`**
+  (the `deploy/verify_prNNNN.sh` pattern — SSH via hypervisor jump host,
+  scored PASS/FAIL report, PR guide + results committed alongside) plus
+  **CI suites defined in `openshift/release`** (e.g. "Two-Node Fencing
+  recovery, 2 shards", built from repo-backed RHCOS images)
+- **Workload/API features**: Ginkgo e2e in Go — `openshift/origin`
+  (`test/extended/`) or `openshift-tests-private`; `exutil`
+  (`github.com/openshift/origin/test/extended/util`) for CLI fixtures
 - **Test naming**: sig/feature/severity/variant tags in the title
   (e.g. `[sig-network] [Feature:...]`); no `Author:` prefixes in origin;
   `[OTP]` tag marks ported tests. The tag set is the traceability
@@ -107,7 +113,15 @@ standard practice.
   always verify PowerState via Redfish
 - **Timing**: fencing typically recovers nodes before the 2-minute
   node-offline alert threshold — alerts rarely fire in these scenarios
-  (TNFNodeOffline observation)
+  (TNFNodeOffline observation); do not use alert-firing as a completion
+  signal — use the observable behavior (e.g. successful authenticated
+  API write)
+- **Failure induction must be deterministic** (learned 2026-12-01,
+  OCPEDGE-3272 run): network partition (corosync blackhole) and OS-level
+  crash are deterministic; BMC ForceOff is NOT (iLO's ~4s ACPI window may
+  or may not allow a Corosync leave), silently switching between two
+  recovery paths with different timings — never use it for timing or
+  path-sensitive scenarios
 
 ## Open questions (fill before first real run)
 
