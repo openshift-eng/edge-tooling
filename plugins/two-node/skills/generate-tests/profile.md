@@ -121,6 +121,22 @@ standard practice.
   reuse of a long-lived cluster), any fencing/reboot cycles, and
   observation windows
 
+## Knowledge Intake (how this profile stays true)
+
+Every surprise observed during validation, CI, review, or a host run gets
+triaged into exactly one of: **harness fact** (constrains all features),
+**domain fact** (constrains this target's feature area), **criteria
+candidate** (a rule other targets also need), or **neither** (one-off
+noise). Facts are added with the date and the run that taught them, and
+removed or corrected the same way — a fact with no recent provenance is a
+stale-fact suspect (this profile's cert-suite location went stale within
+30 days of being written; the dry-run that caught it is the provenance for
+that rule).
+
+When a generated test needed a manual fix, the fix is not done until the
+reason it was needed is recorded here. The test-case document records the
+fix; this profile records the lesson.
+
 ## Constraints KB
 
 ### Harness facts (all TNF/TNA features)

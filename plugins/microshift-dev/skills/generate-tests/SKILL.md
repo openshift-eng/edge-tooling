@@ -363,3 +363,9 @@ line, verification done (dry-run/lint/format check/behavioral repro), and
 verification still needed (real-host run). The coverage document is the
 single authority — the summary report must not be the only place the state
 lives.
+
+**Emit knowledge candidates**: for every manual fix, validation surprise, or
+harness constraint discovered during the run, emit a candidate entry for the
+profile's knowledge intake (harness fact / domain fact / criteria candidate,
+with the date and the run that taught it). The run's findings are the
+profile's next facts — they must not evaporate with the session.
