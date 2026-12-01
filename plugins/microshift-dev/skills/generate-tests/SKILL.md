@@ -139,7 +139,8 @@ implementation differs from their wording.
 **Merge into an existing coverage document when one exists.** Before writing,
 search the current directory and the project workspace for an existing
 test-case or coverage document (glob for `test-cases*.md`,
-`test_plan*.md`, `COVERAGE.md`, `coverage*.md`). If one exists: **append new
+`test_cases*.md`, `test_plan*.md`, `COVERAGE.md`,
+`coverage*.md`). If one exists: **append new
 test cases to it** using its existing ID scheme and status vocabulary, and
 update its coverage summary — do not create a parallel document. Only create
 a new document (named `test_cases_<TICKET-ID>.md` in the current working

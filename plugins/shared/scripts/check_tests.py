@@ -271,6 +271,13 @@ def main():
     report = Report()
     all_tests = []
 
+    # Reject nonexistent input paths: a misspelled filename must not
+    # silently pass validation with "0 tests checked"
+    for p in args.paths:
+        if not os.path.exists(p):
+            print(f"FAIL  [input] {p}: path does not exist")
+            report.fails += 1
+
     for path in _iter_files(args.paths):
         ext = os.path.splitext(path)[1]
         extractor = EXTRACTORS.get(ext)

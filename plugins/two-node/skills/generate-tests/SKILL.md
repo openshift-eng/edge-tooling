@@ -139,7 +139,8 @@ implementation differs from their wording.
 **Merge into an existing coverage document when one exists.** Before writing,
 search the current directory and the project workspace for an existing
 test-case or coverage document (glob for `test-cases*.md`,
-`test_plan*.md`, `COVERAGE.md`, `coverage*.md`). If one exists: **append new
+`test_cases*.md`, `test_plan*.md`, `COVERAGE.md`,
+`coverage*.md`). If one exists: **append new
 test cases to it** using its existing ID scheme and status vocabulary, and
 update its coverage summary — do not create a parallel document. Only create
 a new document (named `test_cases_<TICKET-ID>.md` in the current working
@@ -336,13 +337,12 @@ before reporting completion.
   touched files — it mechanically checks intent, traceability markers,
   topology naming, and duplicate suspects (criteria C1/C2/C3/C7 of the edge
   test criteria), and prints the AC->test map
-- **Expression-type smoke**: execute every `Evaluate` / `Should Be True`
-  expression and any non-trivial keyword logic with representative argument
-  types before finishing. Dry-run and lint cannot catch these — write a
-  minimal standalone `.robot` repro locally (synthetic data, no host) and
-  run it to confirm the expression evaluates and the assertions catch their
-  violations. Ten seconds locally versus a host run (or a CI round) to find
-  a scope or type error
+- **Logic smoke**: execute any non-trivial generated logic with
+  representative inputs before finishing — a focused `go test` / Ginkgo
+  run with synthetic data, no cluster. Compilation and lint cannot catch
+  logic errors — confirm the logic behaves and the assertions catch their
+  violations. Ten seconds locally versus a cluster run (or a CI round) to
+  find a logic error
 - If validation cannot run (no toolchain available), say so explicitly in the
   summary instead of implying the output is verified
 

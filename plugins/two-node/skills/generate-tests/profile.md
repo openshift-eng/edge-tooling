@@ -51,8 +51,9 @@ the test repos.
 | Topology | Description | Notes |
 |---|---|---|
 | SNO | single-node OpenShift | cheapest smoke target |
-| **TNA** | two-node: worker + arbiter (non-voting) | the two-node plugin's domain |
-| **TNF** | full HA (3+) with Pacemaker-managed etcd/kubelet | cluster-KB facts below |
+| **TNA** | two control-plane nodes + a lightweight arbiter that participates in etcd quorum but runs no workloads | the two-node plugin's domain |
+| **TNF** | two control-plane nodes with Pacemaker-managed etcd/kubelet and fencing (Two Node Fencing) | cluster-KB facts below |
+| Full HA | three or more control-plane nodes | `ha-ipi` / `ha-agent` toolbox targets |
 | Compact | three-node | — |
 
 A scenario (or AC) must name the topology it exercises; transitions are a
