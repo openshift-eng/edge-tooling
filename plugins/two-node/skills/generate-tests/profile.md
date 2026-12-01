@@ -55,9 +55,37 @@ the test repos.
 | **TNF** | full HA (3+) with Pacemaker-managed etcd/kubelet | cluster-KB facts below |
 | Compact | three-node | — |
 
-A scenario (or AC) must name the topology it exercises; transitions
-(None→Baremetal, OCPEDGE-2904/2905/2906) are a scenario *class*, not a
-topology.
+A scenario (or AC) must name the topology it exercises; transitions are a
+scenario *class*, not a topology — see "Topology Transitions" below.
+
+## Topology Transitions
+
+Transitions are implemented in two-node-toolbox, not in the test repos:
+
+- **SNO → 3-node HA**: `deploy/openshift-clusters/sno-to-3node.sh` + the
+  `mutable-topology/sno-to-3node` Ansible role — creates 2 new VMs and
+  updates the cluster topology in place; interactive confirmation prompt
+  (disable via `interactive_mode=false`); verification timeout via
+  `sno_transition_verify_timeout_minutes` (validated positive integer;
+  verification compares against *current* status output, not the initial
+  one)
+- Standard HA targets for the post-transition state: `ha-ipi`, `ha-agent`
+- Related Jira: OCPEDGE-2904/2905/2906 (baremetal platform transitions),
+  OCPSTRAT-3604 (infrastructure-topology-transition)
+
+**Transition-scenario rules** (testability and cost):
+
+- A transition scenario must name **from → to** (e.g. SNO → 3-node), and
+  the assertion target is the post-transition state's invariants (quorum,
+  workload continuity, node roles) — not "transition command exited 0"
+- Transitions **mutate the cluster in place** — inherently serial (never
+  parallelize), and a failed transition leaves a half-transitioned
+  cluster whose only clean teardown is full reprovisioning. The cost
+  estimate must include VM creation, topology update, verification
+  window, **and full reprovision on failure**
+- Where a rollback path exists, assert it; where none exists, that
+  absence is itself a finding to record — "no rollback" is a support
+  boundary, not just a test limitation
 
 ## Validation Commands (emit-time, **unverified against current repos**)
 
