@@ -63,6 +63,7 @@ def extract_robot(path):
     in_cases = False
     current = None
     doc_buf, tag_buf = [], []
+    active_setting = None
     with open(path, encoding="utf-8") as fh:
         for lineno, raw in enumerate(fh, 1):
             line = raw.rstrip("\n")
@@ -78,20 +79,22 @@ def extract_robot(path):
                 _flush(tests, current, doc_buf, tag_buf)
                 current = Test(stripped, "", [], [], path, lineno)
                 doc_buf, tag_buf = [], []
+                active_setting = None
                 continue
             if current is None:
                 continue
             m = re.match(r"\[(Documentation|Tags)\]\s*(.*)", stripped, re.IGNORECASE)
             if m:
-                buf = doc_buf if m.group(1).lower() == "documentation" else tag_buf
-                buf.append(m.group(2))
+                active_setting = m.group(1).lower()
+                (doc_buf if active_setting == "documentation" else tag_buf).append(m.group(2))
             elif stripped.startswith("..."):
-                if doc_buf and not tag_buf:
+                # Continuations belong to the setting they follow; a
+                # continuation with no active setting is keyword-body text,
+                # not documentation
+                if active_setting == "documentation":
                     doc_buf.append(stripped[3:].strip())
-                elif tag_buf:
+                elif active_setting == "tags":
                     tag_buf.append(stripped[3:].strip())
-                else:
-                    doc_buf.append(stripped[3:].strip())
             else:
                 # a keyword call: the test body starts; docs/tags are done
                 if doc_buf and current.doc == "":
@@ -140,14 +143,16 @@ def extract_ginkgo(path):
     with open(path, encoding="utf-8") as fh:
         lines = fh.readlines()
     for lineno, line in enumerate(lines):
-        for m in GINKGO_IT.finditer(line):
+        # Strip line comments before matching, so commented-out It()
+        # declarations are not counted as tests
+        code = re.sub(r"//.*", "", line)
+        for m in GINKGO_IT.finditer(code):
             title = m.group(1).encode().decode("unicode_escape")
             tags = re.findall(r"\[([^\]]+)\]", title)
-            context = line
-            if lineno > 0:
-                context = lines[lineno - 1] + line
-            markers = _markers_from_text(title) or _markers_from_text(
-                re.sub(r"//.*", "", context))
+            # Item 12: markers may live in the comment line directly above
+            # the It() call — extract from that text, don't strip it
+            preceding = lines[lineno - 1] if lineno > 0 else ""
+            markers = _markers_from_text(title) or _markers_from_text(preceding)
             tests.append(Test(title, "", tags, markers, path, lineno + 1))
     return tests
 
@@ -221,11 +226,12 @@ def check_c2_c7(report, tests):
 def _similar(names):
     def tokens(n):
         return set(re.findall(r"[a-z0-9]+", n))
-    first = tokens(names[0])
-    for other in names[1:]:
-        overlap = len(first & tokens(other)) / max(1, len(first | tokens(other)))
-        if overlap > 0.4:
-            return True
+    toks = [tokens(n) for n in names]
+    for i in range(len(toks)):
+        for j in range(i + 1, len(toks)):
+            overlap = len(toks[i] & toks[j]) / max(1, len(toks[i] | toks[j]))
+            if overlap > 0.4:
+                return True
     return False
 
 
@@ -237,9 +243,15 @@ TRANSITION = re.compile(
 
 def check_c3(report, test, topologies):
     text = " ".join(test.tags) + " " + test.name + " " + (test.doc or "")
-    if TRANSITION.search(text):
-        report.ok(test, "C3")
-        return
+    m = TRANSITION.search(text)
+    if m:
+        # A transition only counts when its endpoints are known topology
+        # identifiers — "fail to recover" is prose, not a transition
+        endpoints = [e for e in m.groups() if e]
+        known = {t.lower() for t in topologies}
+        if all(e.lower() in known for e in endpoints):
+            report.ok(test, "C3")
+            return
     for topo in topologies:
         if re.search(rf"\b{re.escape(topo)}\b", text, re.IGNORECASE):
             report.ok(test, "C3")
@@ -264,6 +276,7 @@ def main():
     ap.add_argument("paths", nargs="+")
     ap.add_argument("--topologies", default=",".join(DEFAULT_TOPOLOGIES))
     ap.add_argument("--ticket-acs", default="", help="comma-separated AC numbers to check coverage against, e.g. '1,2,3'")
+    ap.add_argument("--ticket", default="", help="ticket key the --ticket-acs numbers belong to (e.g. OCPSTRAT-2899); ACs count as covered only for this ticket")
     ap.add_argument("--ci-window", type=int, default=None, help="CI scenario window in minutes (declares C8)")
     args = ap.parse_args()
 
@@ -300,10 +313,16 @@ def main():
     # C2 coverage against a provided AC list
     if args.ticket_acs:
         wanted = [int(a) for a in args.ticket_acs.split(",") if a.strip()]
-        covered = {ac for (_, ac) in by_marker}
+        if args.ticket:
+            ticket = args.ticket.upper()
+            covered = {ac for (t, ac) in by_marker if t == ticket}
+            missing_scope = f" for {ticket}"
+        else:
+            covered = {ac for (_, ac) in by_marker}
+            missing_scope = ""
         for ac in wanted:
             if ac not in covered:
-                print(f"FAIL  [C2] acceptance criterion AC #{ac}: no test claims it — GAP")
+                print(f"FAIL  [C2] acceptance criterion AC #{ac}{missing_scope}: no test claims it — GAP")
                 report.fails += 1
 
     for line in report.lines:

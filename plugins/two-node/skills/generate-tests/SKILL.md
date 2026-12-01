@@ -281,7 +281,9 @@ Ask user for confirmation:
 **Commands** (use the path provided by user):
 
 ```bash
-cd <user-provided-target-repo-path>
+# Quote the path; if cd fails (wrong path, spaces), STOP — never run git
+# commands in the previous directory
+cd "<user-provided-target-repo-path>" || exit 1
 git status
 git checkout -b test-<TICKET-ID>-$(date +%Y%m%d)
 git branch --show-current
@@ -300,16 +302,9 @@ After branch is created, create the test file(s) directly in the target reposito
 
 3. Implement the top 3-5 most critical tests from Step 3
 
-4. Add file to git staging
-
-**Commands** (use the user-provided target repository path):
-
-```bash
-# After file is created, stage it
-cd <user-provided-target-repo-path>
-git add <test-file-path(s)>
-git status
-```
+Files are **not staged yet** — staging happens only after Step 5.3
+validation passes, so the index never holds a pre-fix version of a file
+that validation then corrects.
 
 **Output to user**:
 
@@ -317,7 +312,7 @@ git status
 - Repository: `<user-provided-target-repo-path>`
 - Current branch: \[branch name\]
 - Test file(s) created (paths, with test count)
-- File staged for commit: Ready to commit
+- Files written; validation (Step 5.3) next, staging after it passes
 
 #### 5.3: Validate Generated Tests (mandatory)
 
@@ -345,6 +340,15 @@ before reporting completion.
   find a logic error
 - If validation cannot run (no toolchain available), say so explicitly in the
   summary instead of implying the output is verified
+
+**After validation passes**, stage every touched file — validation fixes
+must land in the index, not just on disk:
+
+```bash
+cd "<user-provided-target-repo-path>" || exit 1
+git add <every-touched-test-file-path(s)>
+git status
+```
 
 ### Step 6: Summary Report
 
