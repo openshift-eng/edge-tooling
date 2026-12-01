@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""check_tests.py — mechanical checker for the edge test criteria (ADR 0025 draft).
+
+Checks the mechanically-checkable subset of the criteria on test files:
+  C1  intent     — documentation present, states what is verified, no doc placeholders
+  C2  traceability — traceability markers cite specific tests; AC map built from code
+  C3  topology   — test names the topology (or from->to transition) it exercises
+  C7  dedupe     — duplicate suspects: same AC claimed + similar names
+  C8  cost       — declared only if a CI window is configured (warning, not failure)
+
+Framework support via swappable extractors: Robot Framework (.robot) and
+Ginkgo (.go). New target = new extractor.
+
+Usage:
+  check_tests.py [options] <files-or-dirs>...
+
+Options:
+  --topologies SNO,TNA,TNF,compact   known topology tags (default: the union set)
+  --ticket-acs "1,2,3"               acceptance-criterion numbers to check coverage against
+  --ci-window MINUTES                emit a C8 note (suite runtime estimation is the
+                                     skill's job; this only carries the declaration)
+
+Output: per-test PASS/FAIL/WARN lines, a summary, and the AC->test map.
+Every run ends with WHAT THIS CHECK DOES NOT PROVE — read it.
+
+Exit code: 0 if no FAIL, 1 otherwise.
+"""
+
+import argparse
+import os
+import re
+import sys
+
+DEFAULT_TOPOLOGIES = ["SNO", "TNA", "TNF", "compact", "single-node", "HA"]
+
+DOC_PLACEHOLDER = re.compile(r"\bsee\s+\S+\.(md|txt)\b", re.IGNORECASE)
+VERIFY_SENTENCE = re.compile(r"verify\s+that", re.IGNORECASE)
+JIRA_KEY = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
+
+
+# ---------------------------------------------------------------- extractors
+
+class Test:
+    """Framework-neutral representation of one test case."""
+
+    def __init__(self, name, doc, tags, markers, file, line):
+        self.name = name          # test title
+        self.doc = doc            # documentation text ('' if none)
+        self.tags = tags          # list of tags
+        self.markers = markers    # list of (ticket, ac_number) traceability markers
+        self.file = file
+        self.line = line
+
+    @property
+    def location(self):
+        return f"{self.file}:{self.line}"
+
+
+def extract_robot(path):
+    """Robot Framework extractor: test cases with [Documentation], [Tags],
+    and 'Fulfills <TICKET> AC #n' traceability lines."""
+    tests = []
+    in_cases = False
+    current = None
+    doc_buf, tag_buf = [], []
+    with open(path, encoding="utf-8") as fh:
+        for lineno, raw in enumerate(fh, 1):
+            line = raw.rstrip("\n")
+            stripped = line.strip()
+            if line.startswith("***"):
+                in_cases = stripped.lower().startswith("*** test cases")
+                _flush(tests, current, doc_buf, tag_buf)
+                current = None
+                continue
+            if not in_cases or not stripped:
+                continue
+            if not line[0].isspace():
+                _flush(tests, current, doc_buf, tag_buf)
+                current = Test(stripped, "", [], [], path, lineno)
+                doc_buf, tag_buf = [], []
+                continue
+            if current is None:
+                continue
+            m = re.match(r"\[(Documentation|Tags)\]\s*(.*)", stripped, re.IGNORECASE)
+            if m:
+                buf = doc_buf if m.group(1).lower() == "documentation" else tag_buf
+                buf.append(m.group(2))
+            elif stripped.startswith("..."):
+                if doc_buf and not tag_buf:
+                    doc_buf.append(stripped[3:].strip())
+                elif tag_buf:
+                    tag_buf.append(stripped[3:].strip())
+                else:
+                    doc_buf.append(stripped[3:].strip())
+            else:
+                # a keyword call: the test body starts; docs/tags are done
+                if doc_buf and current.doc == "":
+                    current.doc = " ".join(doc_buf)
+                if tag_buf and not current.tags:
+                    current.tags = [t for t in " ".join(tag_buf).split() if t]
+    _flush(tests, current, doc_buf, tag_buf)
+    return tests
+
+
+def _flush(tests, current, doc_buf, tag_buf):
+    if current is not None:
+        if not current.doc and doc_buf:
+            current.doc = " ".join(doc_buf)
+        if not current.tags and tag_buf:
+            current.tags = [t for t in " ".join(tag_buf).split() if t]
+        current.markers = _markers_from_text(current.name + " " + current.doc + " " + " ".join(current.tags))
+        if current not in tests:
+            tests.append(current)
+
+
+FULFILLS = re.compile(r"Fulfills?\s+([A-Z][A-Z0-9]+-\d+)\s+AC\s*#?(\d+)", re.IGNORECASE)
+AC_MENTION = re.compile(r"AC\s*#?(\d+)")
+
+
+def _markers_from_text(text):
+    markers = [(t.upper(), int(a)) for t, a in FULFILLS.findall(text)]
+    if markers:
+        return markers
+    # Ginkgo-style titles sometimes carry "OCPEDGE-1234" + "AC 3" separately
+    tickets = JIRA_KEY.findall(text)
+    acs = AC_MENTION.findall(text)
+    if len(tickets) == 1 and acs:
+        return [(tickets[0].upper(), int(a)) for a in acs]
+    return []
+
+
+GINKGO_IT = re.compile(r'(?:^|[\s(])(?:\w+\.)?(?:It|PIt|FIt)\(\s*"((?:[^"\\]|\\.)*)"')
+
+
+def extract_ginkgo(path):
+    """Ginkgo extractor: It()/PIt()/FIt() titles; tags are bracket prefixes;
+    traceability markers come from Jira keys + 'AC #n' in the title or the
+    comment line directly above."""
+    tests = []
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.readlines()
+    for lineno, line in enumerate(lines):
+        for m in GINKGO_IT.finditer(line):
+            title = m.group(1).encode().decode("unicode_escape")
+            tags = re.findall(r"\[([^\]]+)\]", title)
+            context = line
+            if lineno > 0:
+                context = lines[lineno - 1] + line
+            markers = _markers_from_text(title) or _markers_from_text(
+                re.sub(r"//.*", "", context))
+            tests.append(Test(title, "", tags, markers, path, lineno + 1))
+    return tests
+
+
+EXTRACTORS = {".robot": extract_robot, ".go": extract_ginkgo}
+
+
+# ------------------------------------------------------------------- checks
+
+class Report:
+    def __init__(self):
+        self.lines = []
+        self.fails = 0
+        self.warns = 0
+        self.tests = []
+
+    def fail(self, test, criterion, msg):
+        self.fails += 1
+        self.lines.append(f"FAIL  [{criterion}] {test.location} {test.name!r}: {msg}")
+
+    def warn(self, test, criterion, msg):
+        self.warns += 1
+        self.lines.append(f"WARN  [{criterion}] {test.location} {test.name!r}: {msg}")
+
+    def ok(self, test, criterion):
+        self.lines.append(f"pass  [{criterion}] {test.location} {test.name!r}")
+
+
+def check_c1(report, test):
+    if not test.doc and not test.name_has_intent():
+        report.fail(test, "C1", "no documentation and the title states no intent")
+        return
+    text = (test.doc or "") + " " + test.name
+    if not VERIFY_SENTENCE.search(text):
+        report.fail(test, "C1", 'documentation does not state what is verified ("Verify that ...")')
+        return
+    if DOC_PLACEHOLDER.search(text):
+        report.fail(test, "C1", "documentation references a document instead of stating content")
+        return
+    report.ok(test, "C1")
+
+
+def _name_has_intent(self):
+    return bool(VERIFY_SENTENCE.search(self.name))
+
+
+Test.name_has_intent = _name_has_intent
+
+
+def check_c2_c7(report, tests):
+    by_marker = {}
+    for t in tests:
+        if not t.markers:
+            report.warn(t, "C2", "no traceability marker (Fulfills <TICKET> AC #n / Jira key + AC #n)")
+            continue
+        for ticket, ac in t.markers:
+            by_marker.setdefault((ticket, ac), []).append(t)
+    # C7 duplicate suspects: same (ticket, ac) claimed by tests with similar names
+    for (ticket, ac), group in by_marker.items():
+        if len(group) > 1:
+            names = [g.name.lower() for g in group]
+            if _similar(names):
+                for g in group:
+                    report.fail(g, "C7", f"duplicate suspect: also claims {ticket} AC #{ac}")
+            else:
+                for g in group:
+                    report.warn(g, "C7", f"multiple tests claim {ticket} AC #{ac} — confirm intentional")
+    return by_marker
+
+
+def _similar(names):
+    def tokens(n):
+        return set(re.findall(r"[a-z0-9]+", n))
+    first = tokens(names[0])
+    for other in names[1:]:
+        overlap = len(first & tokens(other)) / max(1, len(first | tokens(other)))
+        if overlap > 0.4:
+            return True
+    return False
+
+
+TRANSITION = re.compile(
+    r"(?:\b(\w[\w-]*)\s*(?:->|→)\s*(\w[\w-]*)\b)"   # arrow form: SNO->3-node
+    r"|(?:\b(\w[\w-]*)\s+to\s+(\w[\w-]*)\b)",        # word form: SNO to 3-node
+    re.IGNORECASE)
+
+
+def check_c3(report, test, topologies):
+    text = " ".join(test.tags) + " " + test.name + " " + (test.doc or "")
+    if TRANSITION.search(text):
+        report.ok(test, "C3")
+        return
+    for topo in topologies:
+        if re.search(rf"\b{re.escape(topo)}\b", text, re.IGNORECASE):
+            report.ok(test, "C3")
+            return
+    report.warn(test, "C3", f"no topology named (known: {', '.join(topologies)}, or a from->to transition)")
+
+
+NOT_PROVEN = """
+WHAT THIS CHECK DOES NOT PROVE (read this before trusting green):
+  - that documentation claims match the test's actual behavior
+  - that assertions assert enough, or anything
+  - that the test is worth writing (importance is not checkable)
+  - testability against harness constraints, grounding against source,
+    freshness of the feature (criteria C4-C6: the generate-tests skill's job)
+  - runtime cost / CI-window fit beyond what is declared to this tool
+"""
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("paths", nargs="+")
+    ap.add_argument("--topologies", default=",".join(DEFAULT_TOPOLOGIES))
+    ap.add_argument("--ticket-acs", default="", help="comma-separated AC numbers to check coverage against, e.g. '1,2,3'")
+    ap.add_argument("--ci-window", type=int, default=None, help="CI scenario window in minutes (declares C8)")
+    args = ap.parse_args()
+
+    topologies = [t.strip() for t in args.topologies.split(",") if t.strip()]
+    report = Report()
+    all_tests = []
+
+    for path in _iter_files(args.paths):
+        ext = os.path.splitext(path)[1]
+        extractor = EXTRACTORS.get(ext)
+        if not extractor:
+            print(f"skip  {path}: no extractor for {ext}")
+            continue
+        try:
+            tests = extractor(path)
+        except Exception as e:  # noqa: BLE001
+            print(f"ERROR parsing {path}: {e}")
+            report.fails += 1
+            continue
+        all_tests.extend(tests)
+
+    for t in all_tests:
+        check_c1(report, t)
+        check_c3(report, t, topologies)
+    by_marker = check_c2_c7(report, all_tests)
+
+    # C2 coverage against a provided AC list
+    if args.ticket_acs:
+        wanted = [int(a) for a in args.ticket_acs.split(",") if a.strip()]
+        covered = {ac for (_, ac) in by_marker}
+        for ac in wanted:
+            if ac not in covered:
+                print(f"FAIL  [C2] acceptance criterion AC #{ac}: no test claims it — GAP")
+                report.fails += 1
+
+    for line in report.lines:
+        print(line)
+    print(f"\n{len(all_tests)} tests checked: {report.fails} FAIL, {report.warns} WARN")
+
+    if by_marker:
+        print("\nAC -> test map (computed from code):")
+        for (ticket, ac) in sorted(by_marker):
+            names = "; ".join(t.name for t in by_marker[(ticket, ac)])
+            print(f"  {ticket} AC #{ac}: {names}")
+
+    print(NOT_PROVEN)
+    sys.exit(1 if report.fails else 0)
+
+
+def _iter_files(paths):
+    for p in paths:
+        if os.path.isfile(p):
+            yield p
+        elif os.path.isdir(p):
+            for root, _dirs, files in os.walk(p):
+                for f in sorted(files):
+                    if os.path.splitext(f)[1] in EXTRACTORS:
+                        yield os.path.join(root, f)
+
+
+if __name__ == "__main__":
+    main()

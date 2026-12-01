@@ -331,6 +331,10 @@ before reporting completion.
 - A lint-clean file can still fail the format check — run both
 - Doc-convention lint: exactly one `Fulfills <TICKET> AC #n` line per
   scenario, and no duplicated Fulfills/Verifies blocks
+- **Criteria check**: run `plugins/shared/scripts/check_tests.py` over the
+  touched files — it mechanically checks intent, traceability markers,
+  topology naming, and duplicate suspects (criteria C1/C2/C3/C7 of the edge
+  test criteria), and prints the AC->test map
 - **Expression-type smoke**: execute every `Evaluate` / `Should Be True`
   expression and any non-trivial keyword logic with representative argument
   types before finishing. Dry-run and lint cannot catch these — write a
