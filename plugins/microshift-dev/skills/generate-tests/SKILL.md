@@ -202,165 +202,116 @@ story under a *different* epic than the one walked — before declaring an AC
 a gap, search Jira for the AC's topic (e.g. its metric, command, or config
 key) to find cross-epic implementing stories and PRs.
 
-### Step 4: Create Robot Framework Test Files
+### Step 4: Create Test Files (framework and conventions per the profile)
 
 **BEFORE writing any tests:**
 
 1. Read the target profile (`profile.md` alongside this skill) — it defines
-   the repo's test-tree layout, keyword/resource locations, and discovery rules
-2. Search for existing keyword files in the codebase using the profile's
+   the framework, the repo's test-tree layout, reusable-helper locations and
+   discovery rules, and the framework conventions (setup/teardown patterns,
+   reuse rules, naming)
+2. Search for existing reusable helpers in the codebase using the profile's
    discovery rules
-3. Identify reusable keywords for common operations
-4. Check for existing resource files and utilities
+3. Identify reusable helpers for common operations
+4. Check for existing fixtures/utilities/resource files
 5. Use Grep/Glob to find similar test patterns
 
-Do not hardcode keyword or resource locations — the profile's discovery rules
-are authoritative for where keywords live and how suites import them.
+Do not hardcode helper or resource locations — the profile's discovery rules
+are authoritative for where they live and how tests import them.
 
 **When creating tests:**
 
-- REUSE existing keywords whenever possible
-- DON'T create duplicate keywords that already exist
-- EXTEND existing keyword files if new keywords are truly needed
+- REUSE existing helpers whenever possible
+- DON'T create duplicates of helpers that already exist
+- EXTEND existing helper files if new helpers are truly needed
 - DON'T reinvent common operations (oc commands, pod management, etc.)
 
-**Test documentation requirements**: every generated test carries a
-`[Documentation]` of at least: one "Verify that..." sentence, one line of
-*why* where the reason is not obvious, and the test-case ID for traceability
-(e.g. `OCPSTRAT-2899 TC-24`). The test-case document remains the authority;
-the `[Documentation]` is the pointer back to it.
+**Test documentation requirements**: every generated test documents, via the
+framework's documentation mechanism (per the profile), at least: one "Verify
+that..." sentence, one line of *why* where the reason is not obvious, and the
+test-case ID for traceability. The test-case document remains the authority;
+the in-code documentation is the pointer back to it.
 
-**Robot Framework Test File Creation Process:**
+**Test File Creation Process:**
 
 - Generate or update the test-case document per Step 3's merge rule (append
   to an existing coverage document when one exists)
-- Robot Framework test files will be created in microshift repository AFTER git branch is created in Step 5
-- Follow microshift repo naming convention: lowercase with hyphens (kebab-case)
-  - Example files in microshift: `backup-restore-on-reboot.robot`, `multi-nic.robot`, `isolated-network.robot`
-- If Robot Framework tests exist in PRs, create files with matching names
-- **Place tests in the suite that owns the keywords they need**: grep for the
-  keywords the new tests use, find the existing suites that import them, and
+- Test files are created in the target repository AFTER the git branch is
+  created in Step 5
+- Follow the target repo's naming convention (per the profile)
+- If tests exist in PRs, create files with matching names
+- **Place tests in the suite that owns the helpers they need**: grep for the
+  helpers the new tests use, find the existing suites that import them, and
   add the tests to one of those suites. Create a new suite only when no
   existing suite has the needed setup/teardown machinery
 - When creating a new suite is unavoidable: determine its directory by finding
-  where tests with similar setup/keywords live (per the profile's placement
+  where tests with similar setup/helpers live (per the profile's placement
   rule), never from a fixed category map; and import only genuine
-  resource/keyword files — **never a file containing test cases**
-- Implement the top 3-5 most critical missing tests in Robot Framework
-- Follow existing patterns from similar test files in microshift codebase
-- Include proper setup, teardown, and error handling
+  helper/resource files — **never a file containing test cases**
+- Implement the top 3-5 most critical missing tests
+- Follow existing patterns from similar test files in the target codebase
+- Include proper setup, teardown, and error handling, per the profile's
+  framework conventions
 
-**CRITICAL Robot Framework Teardown Rules**:
-
-- DO: Write clean teardowns without `Run Keyword And Ignore Error`
-- DON'T: Use `Run Keyword And Ignore Error` in ANY teardown section
-- Robot Framework teardowns automatically continue execution even if keywords fail
-- This applies to: `[Teardown]`, `Suite Teardown`, `Test Teardown`, and keyword teardowns
-- Only use `Run Keyword And Ignore Error` in test cases/setup when you need conditional logic
-
-**Correct Teardown Example**:
-
-```robot
-Suite Teardown    Cleanup Test Resources
-
-Cleanup Test Resources
-    [Documentation]    Clean up all test resources
-    Oc Delete    pod --all -n ${NAMESPACE}
-    Remove Test Files
-    Restart MicroShift
-```
-
-**Incorrect Teardown (DON'T DO THIS)**:
-
-```robot
-Suite Teardown    Run Keyword And Ignore Error    Cleanup Test Resources
-
-Cleanup Test Resources
-    Run Keyword And Ignore Error    Oc Delete    pod --all -n ${NAMESPACE}
-    Run Keyword And Ignore Error    Remove Test Files
-```
-
-**Keyword Reuse Example**:
-
-```robot
-# GOOD - Reusing existing keywords
-*** Test Cases ***
-Test CoreDNS Hosts File
-    [Documentation]    Test hosts file resolution
-    Setup MicroShift Config    dns.hostsFile=/etc/custom-hosts
-    Restart MicroShift
-    Wait For MicroShift Ready
-    Deploy Test Pod    dns-test    ${NAMESPACE}
-    ${ip}=    Resolve Hostname In Pod    dns-test    ${NAMESPACE}    test.local
-    Should Be Equal    ${ip}    192.168.1.100
-
-# BAD - Creating duplicate keywords
-*** Keywords ***
-My Custom MicroShift Restart
-    [Documentation]    Restart MicroShift (DON'T DO THIS - use existing keyword!)
-    Run Process    systemctl    restart    microshift
-    Sleep    10s
-```
-
-### Step 5: Create Git Branch and Robot Framework Tests in MicroShift Repository
+### Step 5: Create Git Branch and Test Files in the Target Repository
 
 **IMPORTANT**: Before creating git branch, **WAIT for user confirmation**.
 
 Ask user for confirmation:
 
-**Prompt user**: "Would you like me to create a new git branch in the microshift repository? The branch will be named `test-OCPSTRAT-XXXX-YYYYMMDD`. (yes/no)"
+**Prompt user**: "Would you like me to create a new git branch in the target repository? The branch will be named `test-<TICKET-ID>-YYYYMMDD`. (yes/no)"
 
 **If user confirms (yes)**:
 
 #### 5.1: Create Git Branch
 
-1. Ask user for the microshift repository path on their system
-2. Navigate to the microshift repository
+1. Ask user for the target repository path on their system
+2. Navigate to the target repository
 3. Check current git status
-4. Create new branch: `test-OCPSTRAT-XXXX-$(date +%Y%m%d)`
+4. Create new branch: `test-<TICKET-ID>-$(date +%Y%m%d)`
 5. Confirm branch creation and provide branch name
 
-**Prompt user**: "Please provide the full path to your microshift repository (e.g., /home/username/microshift):"
+**Prompt user**: "Please provide the full path to your target repository (the profile names the repo if known):"
 
 **Commands** (use the path provided by user):
 
 ```bash
-cd <user-provided-microshift-repo-path>
+cd <user-provided-target-repo-path>
 git status
-git checkout -b test-OCPSTRAT-XXXX-$(date +%Y%m%d)
+git checkout -b test-<TICKET-ID>-$(date +%Y%m%d)
 git branch --show-current
 ```
 
-#### 5.2: Create Robot Framework Test Files in the New Branch
+#### 5.2: Create Test Files in the New Branch
 
-After branch is created, create Robot Framework test file directly in the microshift repository:
+After branch is created, create the test file(s) directly in the target repository:
 
 1. Determine the suite directory by finding where tests with similar
    setup/keywords live (per the profile's placement rule), not from a fixed
    category map
 
-2. Create the .robot file with kebab-case naming convention
-   - Example: `test/suites/network/coredns-hosts-file.robot`
+2. Create the test file(s) with the target repo's naming convention (per
+   the profile)
 
 3. Implement the top 3-5 most critical tests from Step 3
 
 4. Add file to git staging
 
-**Commands** (use the user-provided microshift repository path):
+**Commands** (use the user-provided target repository path):
 
 ```bash
 # After file is created, stage it
-cd <user-provided-microshift-repo-path>
-git add test/suites/<category>/<feature-name>.robot
+cd <user-provided-target-repo-path>
+git add <test-file-path(s)>
 git status
 ```
 
 **Output to user**:
 
-- Branch created: test-OCPSTRAT-XXXX-YYYYMMDD
-- Repository: `<user-provided-microshift-repo-path>`
+- Branch created: test-<TICKET-ID>-YYYYMMDD
+- Repository: `<user-provided-target-repo-path>`
 - Current branch: \[branch name\]
-- Robot Framework test file created: `test/suites/<category>/<feature-name>.robot`
+- Test file(s) created (paths, with test count)
 - File staged for commit: Ready to commit
 
 #### 5.3: Validate Generated Tests (mandatory)
@@ -393,7 +344,7 @@ Provide:
 - List of tickets and PRs analyzed (epic, child stories, linked tickets)
 - Existing test files found (with coverage summary)
 - Test case document (test cases, per Step 3's merge rule) - filename and path
-- Robot Framework test files created (with test count) - filename and path
+- Test file(s) created (with test count) - filename and path
 - Git branch created (branch name and repository path) - if created
 - Coverage gaps addressed
 - Remaining gaps (if any)

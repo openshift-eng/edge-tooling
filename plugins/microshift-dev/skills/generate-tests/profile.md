@@ -13,6 +13,48 @@ Read this file before generating tests.
 - Keywords and resources: `test/resources/*.resource`
   (e.g. `common.resource`, `kubeconfig.resource`, `certificates.resource`)
 
+## Framework Conventions (Robot Framework)
+
+**Teardown rules**:
+
+- DO: Write clean teardowns without `Run Keyword And Ignore Error`
+- DON'T: Use `Run Keyword And Ignore Error` in ANY teardown section
+- Robot Framework teardowns automatically continue execution even if
+  keywords fail — this applies to `[Teardown]`, `Suite Teardown`,
+  `Test Teardown`, and keyword teardowns
+- Only use `Run Keyword And Ignore Error` in test cases/setup when you need
+  conditional logic
+
+```robot
+# GOOD teardown
+Suite Teardown    Cleanup Test Resources
+
+Cleanup Test Resources
+    [Documentation]    Clean up all test resources
+    Oc Delete    pod --all -n ${NAMESPACE}
+    Remove Test Files
+    Restart MicroShift
+
+# BAD teardown - DON'T DO THIS
+Suite Teardown    Run Keyword And Ignore Error    Cleanup Test Resources
+```
+
+**Keyword reuse** — reuse existing keywords; never hand-roll a duplicate:
+
+```robot
+# GOOD - Reusing existing keywords
+Test CoreDNS Hosts File
+    [Documentation]    Test hosts file resolution
+    Setup MicroShift Config    dns.hostsFile=/etc/custom-hosts
+    Restart MicroShift
+    Wait For MicroShift Ready
+
+# BAD - Creating duplicate keywords
+My Custom MicroShift Restart
+    Run Process    systemctl    restart    microshift
+    Sleep    10s
+```
+
 ## Keyword/Resource Discovery Rule
 
 Do not rely on hardcoded keyword directories (the historical
