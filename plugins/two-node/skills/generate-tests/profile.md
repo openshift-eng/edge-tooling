@@ -1,0 +1,123 @@
+# TNF/TNA Profile (draft)
+
+Target-specific facts for the generate-tests pipeline — the second profile,
+proving the pipeline/profile contract ports beyond MicroShift. Drafted
+2026-12-01 in the project workspace; the eventual home is a new skill
+directory (e.g. `plugins/two-node/skills/generate-tests/`) with the shared
+pipeline, **not** the microshift command.
+
+Sources: `ci:test-porter` agent knowledge (Ginkgo/origin conventions),
+`two-node/references/cluster-knowledge-base.md` (TNF architecture facts,
+validated on HPE ProLiant e920t, OCP 4.22.0-rc.3), TNA project experience
+(arbiter backup work, TNFNodeOffline timing). Items marked **unverified**
+need confirmation against the current repos before use.
+
+## Framework
+
+- **Ginkgo e2e in Go** — not Robot. Tests live in `openshift/origin`
+  (`test/extended/`, public) or `openshift-tests-private` (private
+  extended tests). Imports: `e2e`, `g` (ginkgo), `o` (gomega), and
+  `exutil` (`github.com/openshift/origin/test/extended/util`) for CLI
+  fixtures and helpers
+- **Test naming**: sig/feature/severity/variant tags in the title
+  (e.g. `[sig-network] [Feature:...]`); no `Author:` prefixes in origin;
+  `[OTP]` tag marks ported tests. The tag set is the traceability
+  mechanism this profile uses where MicroShift uses `Fulfills` lines
+- **Helpers/fixtures**: prefer `exutil` equivalents; copy small helpers
+  (<50 lines) when no equivalent exists; fixtures (YAML/JSON) go to the
+  package's `testdata/` and are compiled in via bindata
+  (`make update-bindata`)
+
+## Test Tree Layout / Suite Placement
+
+Sig tag maps to the destination package under `test/extended/`:
+`[sig-network]` → `networking/`, `[sig-storage]` → `storage/`,
+`[sig-auth]` → `authentication|authorization/`,
+`[sig-api-machinery]` → `apiserver/`, `[sig-node]` → `node/`, etc. If no
+matching package exists, create one and register it in
+`test/extended/include.go` (blank import). TNF/TNA-specific deployment
+and cluster-bring-up automation lives in
+`openshift-eng/two-node-toolbox` (`deploy/openshift-clusters/`), not in
+the test repos.
+
+## Topologies (first-class — see the topology-explicit criteria)
+
+| Topology | Description | Notes |
+|---|---|---|
+| SNO | single-node OpenShift | cheapest smoke target |
+| **TNA** | two-node: worker + arbiter (non-voting) | the two-node plugin's domain |
+| **TNF** | full HA (3+) with Pacemaker-managed etcd/kubelet | cluster-KB facts below |
+| Compact | three-node | — |
+
+A scenario (or AC) must name the topology it exercises; transitions
+(None→Baremetal, OCPEDGE-2904/2905/2906) are a scenario *class*, not a
+topology.
+
+## Validation Commands (emit-time, **unverified against current repos**)
+
+```bash
+go build ./test/extended/...   # compile = the keyword/argument resolution check
+make update-bindata            # after adding fixtures
+make verify                    # lint + formatting + generated-file checks
+```
+
+No dry-run equivalent — Ginkgo compilation is the resolution check;
+behavioral smoke for non-trivial logic means a `go test` run of the
+package with a focused `-ginkgo.focus` filter, **unverified** as the
+standard practice.
+
+## Runtime Cost Model
+
+- **Cluster provisioning dominates** — bare metal boot ~3 min per cycle,
+  fence cycle ~3 min, EC2/dev-scripts cluster bring-up tens of minutes
+- **CI**: Prow, 15–20 jobs per origin PR, up to **5 hours**; scenario
+  timeouts are per-job, junit results in job artifacts (GCS) — a failed
+  job does not mean the ported test failed (triage junit, not job color)
+- Cost estimate per scenario must include: topology provisioning (or
+  reuse of a long-lived cluster), any fencing/reboot cycles, and
+  observation windows
+
+## Constraints KB
+
+### Harness facts (all TNF/TNA features)
+
+- Tests require a **provisioned cluster** — no local/single-box loop; the
+  fast smoke options are a long-lived shared cluster, clusterbot, or the
+  two-node-toolbox EC2 flow (`make inventory`, `./configure`, pull secret
+  at `deploy/openshift-clusters/roles/dev-scripts/install-dev-files/`)
+- API access via `oc` with the cluster's kubeconfig; test results land in
+  Prow junit artifacts, not local logs
+- **Topology is a parameter** — a scenario must state which topology it
+  needs; not every job runs every topology
+
+### Domain facts: TNF Pacemaker topology (validated 2026, HPE ProLiant e920t)
+
+- **TNF is not standard OpenShift**: Pacemaker manages etcd and kubelet as
+  cluster resources; stopping Pacemaker resources stops etcd and kills the
+  API in ~5s — standard shutdown/drain procedures are invalid
+- **Pacemaker standby persists across reboots** (CIB on disk): a cold-booted
+  cluster does NOT self-recover; `pcs node unstandby --all` is the only
+  recovery path
+- **Fencing semantics**: graceful shutdown (Corosync leave) → no fencing;
+  hard loss (token timeout ~10s) → STONITH fence + survivor restarts etcd
+  with `--force-new-cluster`; double-fence ~90s after network partition is
+  known behavior, not a failure
+- **BMC nondeterminism**: HPE iLO ForceOff may or may not allow a Corosync
+  leave (~4s ACPI window), and can silently fail (HTTP 200, no power-off) —
+  always verify PowerState via Redfish
+- **Timing**: fencing typically recovers nodes before the 2-minute
+  node-offline alert threshold — alerts rarely fire in these scenarios
+  (TNFNodeOffline observation)
+
+## Open questions (fill before first real run)
+
+1. Where do TNF/TNA feature tests actually land today — origin
+   (`test/extended/`) vs openshift-tests-private? The two-node RHEL
+   verification flow creates OCPEDGE stories, but the e2e home for
+   Pacemaker/fencing behavior needs confirming
+2. Correct emit-time behavioral smoke for Ginkgo (focused `go test`? a
+   dedicated smoke env?)
+3. Cluster reuse policy for the fast loop — shared long-lived TNA cluster
+   vs per-run provisioning
+4. Whether `[Serial]`-style scheduling tags are required for
+   fencing/reboot scenarios (they mutate cluster state)
