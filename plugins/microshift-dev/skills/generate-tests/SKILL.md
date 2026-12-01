@@ -3,7 +3,7 @@ name: microshift-dev:generate-tests
 argument-hint: <jira-ticket-id>
 description: Generate test cases for a Jira OCPSTRAT ticket and automate them using Robot Framework
 user-invocable: true
-allowed-tools: Bash, Read, Write, Glob, Grep, WebFetch
+allowed-tools: Bash, Read, Write, Glob, Grep, WebFetch, mcp__jira__jira_get_issue, mcp__jira__jira_search
 ---
 
 # microshift-dev:generate-tests

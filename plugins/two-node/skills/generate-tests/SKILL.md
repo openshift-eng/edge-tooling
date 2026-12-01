@@ -3,7 +3,7 @@ name: two-node:generate-tests
 argument-hint: <jira-ticket-id>
 description: Generate Ginkgo e2e test cases for a TNF/TNA (two-node/OpenShift edge) Jira ticket
 user-invocable: true
-allowed-tools: Bash, Read, Write, Glob, Grep, WebFetch
+allowed-tools: Bash, Read, Write, Glob, Grep, WebFetch, mcp__jira__jira_get_issue, mcp__jira__jira_search
 ---
 
 # two-node:generate-tests
