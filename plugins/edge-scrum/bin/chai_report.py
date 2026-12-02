@@ -962,6 +962,7 @@ def _key_number(key):
 
 OWNER_LINE_LIMIT = 6  # owners per reply; the HTML report lists everyone
 ISSUE_LINES = 8  # issue lines under one owner, then "+N more issue(s) in the attached file"
+LINE_KEYS = 8  # keys on one issue line, then "+N more in the attached file" (Slack caps a message at 40,000 characters)
 SME_KEYS = 10  # feature keys on the "assign SMEs" line
 PEOPLE_NAMES = 8  # names on the top post's third line
 JIRA_BROWSE = "https://redhat.atlassian.net/browse/"
@@ -1026,7 +1027,9 @@ def _issue_lines(entries):
     lines = []
     for labels, es in order:
         es = sorted(es, key=lambda e: _key_number(e["key"]))
-        keys = ", ".join(("🆕 " if e.get("new") else "") + jira_link(e["key"]) for e in es)
+        keys = ", ".join(("🆕 " if e.get("new") else "") + jira_link(e["key"]) for e in es[:LINE_KEYS])
+        if len(es) > LINE_KEYS:
+            keys += f", +{len(es) - LINE_KEYS} more {IN_FILE}"
         lines.append(f"    ◦ {keys}: {', '.join(labels)}")
     if len(lines) > ISSUE_LINES:
         more = sum(len(es) for _, es in order[ISSUE_LINES - 1:])

@@ -108,10 +108,16 @@ class PageTest(unittest.TestCase):
     def test_jira_text_cannot_inject_markup(self):
         findings = [{"section": "Sprint health", "owner": "<b>Mallory</b>", "key": "TEST-9", "labels": ["unpointed"]}]
         page = wh.render(report(findings), CAPACITY, [], None,
-                         {"TEST-9": {"summary": "x</script><script>alert(1)</script>", "type": "Story"}}, "2030-01-28")
-        self.assertNotIn("</script><script>alert(1)", page)  # "</" is escaped inside the data
+                         {"TEST-9": {"summary": "<!--<script>x</script><script>alert(1)</script>", "type": "Story"}},
+                         "2030-01-28")
+        self.assertNotIn("</script><script>alert(1)", page)  # "<" is escaped inside the data
+        self.assertNotIn("<!--", page.split("const ROWS = ", 1)[1].split("</script>", 1)[0])
         self.assertIn("<option>&lt;b&gt;Mallory&lt;/b&gt;</option>", page)
-        self.assertEqual(rows_of(page)[0]["summary"], "x</script><script>alert(1)</script>")  # rendered escaped by JS
+        self.assertEqual(rows_of(page)[0]["summary"], "<!--<script>x</script><script>alert(1)</script>")  # escaped by JS
+
+    def test_columns_sort_from_the_keyboard(self):
+        page = self.page([])
+        self.assertEqual(page.count('<th scope="col"><button type="button" data-k='), len(wh.COLUMNS))
 
 
 if __name__ == "__main__":

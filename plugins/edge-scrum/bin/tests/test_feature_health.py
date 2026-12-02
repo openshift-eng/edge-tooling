@@ -564,6 +564,12 @@ class FormatTest(unittest.TestCase):
         self.assertEqual(cr._issue_lines(mixed), ["    ◦ <https://redhat.atlassian.net/browse/A-1|A-1>: x, y", "    ◦ <https://redhat.atlassian.net/browse/B-3|B-3>: x, z",
                                                   "    ◦ 🆕 <https://redhat.atlassian.net/browse/A-2|A-2>: x"])
 
+    def test_keys_on_one_line_are_capped(self):
+        entries = [{"key": f"USHIFT-{n}", "labels": ["unpointed"], "new": False} for n in range(1, 21)]
+        [line] = cr._issue_lines(entries)
+        self.assertEqual(line.count("<https://"), cr.LINE_KEYS)
+        self.assertTrue(line.endswith(", +12 more in the attached file: unpointed"), line)
+
     def test_issue_lines_under_one_owner_are_capped(self):
         entries = [{"key": f"FEAT-{n}", "labels": [f"problem {n}"], "new": False} for n in range(10)]
         lines = cr._issue_lines(entries)

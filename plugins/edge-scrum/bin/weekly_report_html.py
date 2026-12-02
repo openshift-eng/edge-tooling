@@ -127,7 +127,9 @@ input { flex:1; min-width:180px; } .count { color:var(--muted); margin-left:auto
 .tablewrap { overflow-x:auto; border:1px solid var(--line); border-radius:10px; }
 table { border-collapse:collapse; width:100%; min-width:760px; }
 th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
-th { background:var(--card); font-size:12px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); cursor:pointer; user-select:none; }
+th { background:var(--card); padding:0; }
+th button { all:unset; box-sizing:border-box; display:block; width:100%; padding:8px 10px; cursor:pointer; font-size:12px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); }
+th button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
 tr:last-child td { border-bottom:none; } a { color:var(--accent); text-decoration:none; } a:hover { text-decoration:underline; }
 td.key { white-space:nowrap; } td.summary { color:var(--muted); max-width:340px; }
 .leftout { color:var(--muted); margin-top:20px; }
@@ -147,8 +149,10 @@ function render() {
     `<td>${esc(r.problem)}</td><td>${esc(r.action)}</td></tr>`).join("");
   $("count").textContent = `${new Set(shown.map(r => r.key)).size} issue(s), ${new Set(shown.map(r => r.person)).size} people`;
 }
-document.querySelectorAll("th").forEach(th => th.onclick = () => {
-  const k = th.dataset.k; asc = sortKey === k ? !asc : true; sortKey = k; render(); });
+document.querySelectorAll("th button").forEach(b => b.addEventListener("click", () => {
+  const k = b.dataset.k; asc = sortKey === k ? !asc : true; sortKey = k;
+  document.querySelectorAll("th").forEach(th => th.removeAttribute("aria-sort"));
+  b.parentElement.setAttribute("aria-sort", asc ? "ascending" : "descending"); render(); }));
 ["person", "section", "q"].forEach(id => $(id).addEventListener("input", render));
 render();
 """
@@ -159,8 +163,17 @@ def _esc(text):
 
 
 def _json(value):
-    # Inside <script>: "</" must not end the element.
-    return json.dumps(value, ensure_ascii=False).replace("</", "<\\/")
+    # Inside <script>: no "<" at all, so neither "</script" nor "<!--" can change how it is parsed.
+    return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+
+
+COLUMNS = (("person", "Person"), ("key", "Issue"), ("summary", "Summary"), ("type", "Type"),
+           ("section", "Section"), ("problem", "Problem"), ("action", "What to do"))
+
+
+def _headers():
+    """Sortable headers: a native button in each, so the keyboard sorts too."""
+    return "".join(f'<th scope="col"><button type="button" data-k="{k}">{label}</button></th>' for k, label in COLUMNS)
 
 
 def _link(key):
@@ -205,9 +218,7 @@ def render(report, sprint, sections, epic_gaps, issues, today):
 <select id="section" aria-label="Section"><option value="">All sections</option>{"".join(f"<option>{_esc(s)}</option>" for s in section_names)}</select>
 <input id="q" type="search" placeholder="Search a name, issue or problem" aria-label="Search">
 <span class="count" id="count"></span></div>
-<div class="tablewrap"><table><thead><tr><th data-k="person">Person</th><th data-k="key">Issue</th>
-<th data-k="summary">Summary</th><th data-k="type">Type</th><th data-k="section">Section</th>
-<th data-k="problem">Problem</th><th data-k="action">What to do</th></tr></thead><tbody id="rows"></tbody></table></div>
+<div class="tablewrap"><table><thead><tr>{_headers()}</tr></thead><tbody id="rows"></tbody></table></div>
 {f'<p class="leftout">Left out: {_esc(left_out)}</p>' if left_out else ""}
 </main><script>const ROWS = {_json(table)}; const JIRA = {_json(cr.JIRA_BROWSE)};{SCRIPT}</script></body></html>
 """

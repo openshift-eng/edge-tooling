@@ -505,39 +505,39 @@ class CheckinTest(unittest.TestCase):
 
     def test_looks_done_needs_all_four_checks(self):
         self.assertEqual(["OCPEDGE-10"], [r["key"] for r in self.by_kind["looks_done"]])
-        self.assertIn("looks done (1 linked code pull request merged, child issues done, no open blockers)",
-                      self.by_kind["looks_done"][0]["text"])
+        self.assertEqual(":white_check_mark: *Looks done: confirm to close* · <https://redhat.atlassian.net/browse/OCPEDGE-10|OCPEDGE-10> Item OCPEDGE-10, "
+                         "<@U000TEST1>\n1 linked code pull request merged · child issues done · no open blockers · "
+                         "if nobody clicks, it stays open", self.by_kind["looks_done"][0]["text"])
+        self.assertEqual("looks_done", self.out["replies"][0]["kind"])  # the replies that need a click come first
         self.assertEqual(["Close it", "Keep open"], self.by_kind["looks_done"][0]["buttons"])
 
     def test_unreadable_pr_is_not_checked(self):
-        self.assertEqual("Not checked (status unverifiable): <https://redhat.atlassian.net/browse/OCPEDGE-12|OCPEDGE-12>",
-                         self.by_kind["not_checked"][0]["text"])
+        self.assertEqual(":grey_question: *Not checked (1)*: their status could not be verified\n"
+                         "<https://redhat.atlassian.net/browse/OCPEDGE-12|OCPEDGE-12>", self.by_kind["not_checked"][0]["text"])
 
     def test_carrying_over_per_owner_without_looks_done_or_not_checked(self):
         text = self.by_kind["carrying_over"][0]["text"]
-        self.assertTrue(text.startswith("Carrying over:\n"))
+        self.assertTrue(text.startswith(":repeat: *Carrying over (5)*: re-point the remaining work and comment why\n"))
         for key in ("OCPEDGE-11", "OCPEDGE-13", "OCPEDGE-14", "USHIFT-20", "OCPBUGS-25"):
             self.assertIn(f"|{key}>", text)
         for key in ("OCPEDGE-10", "OCPEDGE-12"):
             self.assertNotIn(f"|{key}>", text)
-        self.assertIn("<@U000TEST1>: re-point remaining work and comment why:", text)
-        self.assertIn("<@U000TEST2>: re-point remaining work and comment why: "
-                      "<https://redhat.atlassian.net/browse/USHIFT-20|USHIFT-20>", text)
+        self.assertIn("• <@U000TEST1>: <https://redhat.atlassian.net/browse/OCPEDGE-14|OCPEDGE-14>, ", text)  # most issues first
+        self.assertTrue(text.endswith("• <@U000TEST2>: <https://redhat.atlassian.net/browse/USHIFT-20|USHIFT-20> (1)"))
 
     def test_not_started_and_unassigned_and_no_sprint(self):
         # Option A: one reply for every not-started issue, no buttons (no click already means carry over).
         [not_started] = self.by_kind["not_started"]
         self.assertEqual(([], None), (not_started["buttons"], not_started.get("key")))
-        lines = not_started["text"].splitlines()
-        self.assertEqual("Not started: these carry over to the next sprint. To move one to the backlog instead, "
-                         "change it in Jira (nothing was changed):", lines[0])
-        self.assertIn("<https://redhat.atlassian.net/browse/OCPEDGE-1|OCPEDGE-1> Write the plan, <@U000TEST1>", lines[1:])
-        self.assertEqual(self.out["counts"]["not started"], len(lines) - 1)
+        self.assertEqual(":hourglass_flowing_sand: *Not started (1)*: they carry over to the next sprint; to move one "
+                         "to the backlog, change it in Jira (nothing was changed)\n"
+                         "• <@U000TEST1>\n    ◦ <https://redhat.atlassian.net/browse/OCPEDGE-1|OCPEDGE-1> Write the plan", not_started["text"])
         for r in self.out["replies"]:  # buttons only on looks-done replies
             self.assertEqual(r["buttons"], ["Close it", "Keep open"] if r["kind"] == "looks_done" else [], r["kind"])
         self.assertIn("OCPBUGS-30|OCPBUGS-30> Nobody's bug (New)", self.by_kind["unassigned"][0]["text"])
         no_sprint = self.by_kind["no_open_sprint"][0]["text"]
-        self.assertIn("|OCPEDGE-40> Fell out (In Progress), <@U000TEST1>", no_sprint)
+        self.assertIn("• <@U000TEST1>\n    ◦ <https://redhat.atlassian.net/browse/OCPEDGE-40|OCPEDGE-40> Fell out (In Progress)",
+                      no_sprint)
         self.assertNotIn("OCPEDGE-41", no_sprint)
 
     def test_component_candidates(self):
@@ -548,8 +548,14 @@ class CheckinTest(unittest.TestCase):
                          [(i["key"], i["epic"], i["epic_components"], i["from"]) for i in c["issues"]])
 
     def test_counts(self):
-        self.assertEqual(["1 not started", "1 look done", "5 carrying over", "1 unassigned",
-                          "1 in progress with no sprint"], self.out["first_message_parts"])
+        self.assertEqual(["1 look done", "1 not started", "5 carrying over", "1 in progress with no sprint",
+                          "1 unassigned"], self.out["first_message_parts"])
+
+    def test_long_summaries_are_cut_on_one_line(self):
+        cw = checkin_world()
+        cw["not_started"]["OCPEDGE"]["OCPEDGE-1"] = B("OCPEDGE-1", status="To Do", summary="x" * 100)
+        text = next(r["text"] for r in run_checkin(cw)[0]["replies"] if r["kind"] == "not_started")
+        self.assertIn("|OCPEDGE-1> " + "x" * (wr.SUMMARY_CHARS - 1) + "…", text)
 
     def test_a_failed_fetch_stops_the_checkin(self):
         cw = checkin_world()
@@ -803,7 +809,7 @@ class CheckinHardeningTest(unittest.TestCase):
         text = next(r["text"] for r in out["replies"] if r["kind"] == "not_started")
         line = next(ln for ln in text.splitlines() if "OCPEDGE-1|" in ln)
         self.assertIn("Ping &lt;!channel&gt; &amp; &lt;x|y&gt;", line)
-        self.assertTrue(line.startswith("<https://redhat.atlassian.net/browse/OCPEDGE-1|OCPEDGE-1> "))
+        self.assertTrue(line.startswith("    ◦ <https://redhat.atlassian.net/browse/OCPEDGE-1|OCPEDGE-1> "))
 
     def test_an_issue_in_two_states_is_listed_once_as_not_checked(self):
         cw = checkin_world()

@@ -1328,6 +1328,8 @@ def step(state_dir, compact_obj=None, inputs=None, queries=None, mode=None, load
 # ---------------------------------------------------------------- the sprint-end check-in
 
 CHECKIN_FILTER = 104882
+SUMMARY_CHARS = 70  # a check-in line's summary, then "…"
+CARRY_KEYS = 12  # keys on one owner's carrying-over line
 CHECKIN_PROJECTS = ("OCPEDGE", "USHIFT", "OCPBUGS")
 NOT_CODE_REPOS = {"openshift-eng/edge-context"}  # decisions and documentation, not code
 _PR_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)\b")
@@ -1606,38 +1608,62 @@ class CheckinEngine(Engine):
         def status(i):
             return (i.get("status") or {}).get("name") or ""
         replies = []
-        if not_started:  # one reply, no buttons: no click already means carry over
-            replies.append({"kind": "not_started", "buttons": [], "text": "\n".join(
-                ["Not started: these carry over to the next sprint. To move one to the backlog instead, "
-                 "change it in Jira (nothing was changed):"]
-                + [f"{link(i['key'])} {slack_text(i['summary'])}, {owner(i)}" for i in not_started])})
+
+        def short(i):  # a summary for one line: whole up to SUMMARY_CHARS, then cut with "…"
+            text = " ".join(str(i.get("summary") or "").split())
+            return slack_text(text if len(text) <= SUMMARY_CHARS else text[:SUMMARY_CHARS - 1].rstrip() + "…")
+
+        def by_owner(items, line):  # • owner, then their issues below; most issues first
+            groups = {}
+            for i in items:
+                groups.setdefault(owner(i), []).append(i)
+            out = []
+            for who, its in sorted(groups.items(), key=lambda kv: (-len(kv[1]), str(kv[0]).casefold())):
+                out.append(f"• {who}")
+                out += [f"    ◦ {line(i)}" for i in its]
+            return out
+
+        # The replies that need a click come first, one message each (a click replaces all of a
+        # message's buttons); every other section is one message: a title with its count and what to
+        # do, then each owner's issues.
         for i in looks_done:
             n = why[i["key"]]
             replies.append({"kind": "looks_done", "key": i["key"], "buttons": ["Close it", "Keep open"],
-                            "text": f"{link(i['key'])} {slack_text(i['summary'])}, {owner(i)}: looks done ({n} linked code pull "
-                                    f"request{'s' if n != 1 else ''} merged, child issues done, no open blockers). "
-                                    "If nobody clicks, it stays open."})
+                            "text": f":white_check_mark: *Looks done: confirm to close* · {link(i['key'])} {short(i)}, "
+                                    f"{owner(i)}\n{n} linked code pull request{'s' if n != 1 else ''} merged · child "
+                                    "issues done · no open blockers · if nobody clicks, it stays open"})
+        if not_started:  # one reply, no buttons: no click already means carry over
+            replies.append({"kind": "not_started", "buttons": [], "text": "\n".join([
+                f":hourglass_flowing_sand: *Not started ({len(not_started)})*: they carry over to the next sprint; "
+                "to move one to the backlog, change it in Jira (nothing was changed)",
+                *by_owner(not_started, lambda i: f"{link(i['key'])} {short(i)}")])})
         if not_checked:
-            replies.append({"kind": "not_checked", "buttons": [], "text": "Not checked (status unverifiable): "
-                            + ", ".join(link(i["key"]) for i in not_checked)})
+            replies.append({"kind": "not_checked", "buttons": [], "text": "\n".join(
+                [f":grey_question: *Not checked ({len(not_checked)})*: their status could not be verified",
+                 ", ".join(link(i["key"]) for i in not_checked)])})
         if no_sprint:
-            replies.append({"kind": "no_open_sprint", "buttons": [], "text": "\n".join(
-                ["In progress but in no open sprint: owners, please add each to the next sprint, move it back, "
-                 "or close it (nothing was changed):"]
-                + [f"{link(i['key'])} {slack_text(i['summary'])} ({status(i)}), {owner(i)}" for i in no_sprint])})
+            replies.append({"kind": "no_open_sprint", "buttons": [], "text": "\n".join([
+                f":warning: *In progress but in no open sprint ({len(no_sprint)})*: add each to the next sprint, "
+                "move it back, or close it (nothing was changed)",
+                *by_owner(no_sprint, lambda i: f"{link(i['key'])} {short(i)} ({status(i)})")])})
         if carrying:
-            by_owner = {}
+            groups = {}
             for i in carrying:
-                by_owner.setdefault(owner(i), []).append(i["key"])
+                groups.setdefault(owner(i), []).append(i["key"])
+            lines = []
+            for who, keys in sorted(groups.items(), key=lambda kv: (-len(kv[1]), str(kv[0]).casefold())):
+                shown = ", ".join(link(k) for k in keys[:CARRY_KEYS])
+                more = f", +{len(keys) - CARRY_KEYS} more" if len(keys) > CARRY_KEYS else ""
+                lines.append(f"• {who}: {shown}{more} ({len(keys)})")
             replies.append({"kind": "carrying_over", "buttons": [], "text": "\n".join(
-                ["Carrying over:"] + [f"{o}: re-point remaining work and comment why: "
-                                      + ", ".join(link(k) for k in keys) for o, keys in by_owner.items()])})
+                [f":repeat: *Carrying over ({len(carrying)})*: re-point the remaining work and comment why", *lines])})
         if unassigned:
-            replies.append({"kind": "unassigned", "buttons": [], "text": "\n".join(
-                ["Unassigned and not done, for a manager to assign or move (nothing was changed):"]
-                + [f"{link(i['key'])} {slack_text(i['summary'])} ({status(i)})" for i in unassigned])})
-        counts = {"not started": len(not_started), "look done": len(looks_done), "carrying over": len(carrying),
-                  "unassigned": len(unassigned), "in progress with no sprint": len(no_sprint)}
+            replies.append({"kind": "unassigned", "buttons": [], "text": "\n".join([
+                f":bust_in_silhouette: *Unassigned ({len(unassigned)})*: for a manager to assign or move "
+                "(nothing was changed)",
+                *(f"• {link(i['key'])} {short(i)} ({status(i)})" for i in unassigned)])})
+        counts = {"look done": len(looks_done), "not started": len(not_started), "carrying over": len(carrying),
+                  "in progress with no sprint": len(no_sprint), "unassigned": len(unassigned)}
         candidates = {
             "components": components,
             "components_note": None if components else "OCPEDGE's components could not be read",
