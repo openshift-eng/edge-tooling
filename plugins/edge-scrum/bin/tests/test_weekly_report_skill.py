@@ -127,7 +127,11 @@ class SkillCodeTest(unittest.TestCase):
     def test_the_checked_scripts_return_round_1(self):
         out, labels, printed = run_skill([LIST, LOAD], fetched(scripts()))
         self.assertEqual(("fetch", 1, []), (out["status"], out["round"], out["loads"]))
-        self.assertEqual({"status", "round", "redo", "requests", "loads", "stored"}, set(printed[-1]))
+        self.assertEqual({"status", "round", "redo", "requests", "loads", "stored", "next"}, set(printed[-1]))
+        pages = sum(r["tool"] == "query_jira" for r in out["requests"])
+        self.assertEqual(f"make the {len(out['requests'])} call(s) in order, one at a time, then compact, then "
+                         f"sandbox_exec; PAGES needs the result_id of each of the {pages} query_jira call(s) that "
+                         "found issues", printed[-1]["next"])
         self.assertEqual(labels, [printed[-1]["stored"]])
 
     def test_each_step_is_stored_under_its_own_label(self):
@@ -140,6 +144,16 @@ class SkillCodeTest(unittest.TestCase):
         self.assertEqual(3, len(set(labels)))
         self.assertEqual([1, 2, 3], [int(p["stored"].rsplit("-", 1)[1]) for p in printed[1:]])
         self.assertFalse(printed[2]["redo"])  # round 1 matched: its pages by result_id, the rest compacted
+
+    def test_a_redo_prints_why_and_a_round_is_asked_for_again_at_most_twice(self):
+        # Round 1 answered with nothing (no PAGES, no compact): asked again with the reason, twice, then not posted.
+        out, _, printed = run_skill([LIST, LOAD, ROUND, ROUND, ROUND], fetched(scripts()))
+        first, second = printed[2], printed[3]
+        self.assertEqual((True, 1, True), (first["redo"], first["round"], second["redo"]))
+        self.assertRegex(first["why"], r"^round 1: no query_jira result_id was given for request r1\.\d+$")
+        self.assertTrue(first["next"].startswith(f"make the {first['requests']} call(s) in order"))
+        self.assertEqual("incomplete", out["status"])
+        self.assertIn("round 1: no query_jira result_id was given for request", out["text"])
 
     def test_a_changed_or_cut_script_runs_nothing(self):
         for change in (lambda t: t + "\n# changed\n", lambda t: t[:1000]):

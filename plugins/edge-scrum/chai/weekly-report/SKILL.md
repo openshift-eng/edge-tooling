@@ -87,6 +87,14 @@ def save(out):
     label = results.store(json.dumps(out), label=f"weekly-report-{RUN}-{STEP}", kind="text")
     summary = {"status": out["status"], "round": out.get("round"), "redo": bool(out.get("redo")),
                "requests": len(out.get("requests", [])), "loads": out.get("loads", []), "stored": label}
+    if out["status"] == "fetch":
+        n = summary["requests"]
+        summary["next"] = (f"make the {n} call(s) in order, one at a time, then compact, then sandbox_exec"
+                           if n else "no calls and no compact: sandbox_exec with the loads")
+        if out.get("pages"):
+            summary["next"] += f"; PAGES needs the result_id of each of the {out['pages']} query_jira call(s) that found issues"
+    if out.get("redo"):
+        summary["why"] = str(out["redo"])[:300]
     if page:
         summary["html"] = results.store(page, label=f"weekly-report-{RUN}-{STEP}-html", kind="text")
     print(json.dumps(summary))
@@ -159,8 +167,7 @@ While `out["status"] == "fetch"`:
    `query_jira` `result_id` of the round and every handle of the printed `loads`, exactly as
    printed. In the code below, `PAGES` maps each `query_jira` request's `id` to the
    `result_id` that call returned, copied from your own calls (leave out a request whose call
-   returned no `result_id`). The script checks that each page fits its request and asks for
-   the round again if one does not. A load is a field value `query_jira` shortened: the
+   returned no `result_id`). A load is a field value `query_jira` shortened: the
    sandbox reads it whole from the stored result.
 
 ```python
@@ -179,11 +186,14 @@ save(out)
 If `sandbox_exec` refuses because a handle cannot be loaded, run the same code again without
 that handle in `load_result_ids`: the script then knows it was not loaded.
 
+The printed `next` says what this round needs: its calls, then `compact`, then `sandbox_exec`,
+or, when it has no requests, only `sandbox_exec` with the loads.
+
 If the printed line says `"redo": true`, the round's results did not match its requests (a
 call was left out, added or made for another tool, a `query_jira` request has no `result_id`
-in `PAGES`, or a failed `query_jira` call cannot be matched). Make **all** of the round's calls again,
-in order, then `compact` and the `sandbox_exec` above. The script asks for a round again only
-once.
+in `PAGES`, or a failed `query_jira` call cannot be matched); the printed `why` says which. Fix
+that, then make **all** of the round's calls again, in order, then `compact` and the
+`sandbox_exec` above. The script asks for a round again at most twice.
 
 ## 4. The result
 

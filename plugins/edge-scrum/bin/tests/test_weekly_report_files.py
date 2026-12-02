@@ -266,13 +266,16 @@ class RoundMechanicsTest(unittest.TestCase):
         self.assertEqual(["list_jira_board_sprints", "github_file_content", "list_product_pages_entities",
                           "query_jira"], tools)
 
-    def test_a_compact_object_with_another_count_asks_for_the_round_again_once(self):
+    def test_a_compact_object_with_another_count_asks_for_the_round_again_twice(self):
         reqs = self.first_round()
         short = dict(answer_round(reqs, lambda r: "x"), compact_obj={"T1": {"tool": "list_jira_board_sprints",
                                                                              "result": "x"}})
         out = wr.step(self.dir, **short)
         self.assertEqual(("fetch", 1, reqs), (out["status"], out["round"], out["requests"]))
         self.assertIn("holds 1 result(s), 3 were requested", out["redo"])
+        out = wr.step(self.dir, **dict(short, pages=[]))
+        self.assertEqual(("fetch", 1, reqs), (out["status"], out["round"], out["requests"]))
+        self.assertEqual("round 1: no query_jira result_id was given for request r1.4", out["redo"])
         out = wr.step(self.dir, **dict(short, pages=[]))
         self.assertEqual("incomplete", out["status"])
         self.assertEqual("Weekly health report not posted: round 1: no query_jira result_id was given for request "
@@ -746,6 +749,13 @@ class LoadRoundTest(unittest.TestCase):
         wr.new_round(self.dir, [("query_jira", {"jql": "x"}, 1), ("load", {"result_id": self.handle}, 1)])
         out = wr.redo_round(self.dir, "a call was left out")
         self.assertEqual(([self.handle], 1, "a call was left out"), (out["loads"], len(out["requests"]), out["redo"]))
+
+    def test_a_round_is_asked_for_again_at_most_twice(self):
+        wr.new_round(self.dir, [("query_jira", {"jql": "x"}, 1)])
+        self.assertIsNotNone(wr.redo_round(self.dir, "first"))
+        self.assertIsNotNone(wr.redo_round(self.dir, "second"))
+        self.assertIsNone(wr.redo_round(self.dir, "third"))
+        self.assertEqual(["first", "second"], wr.load_state(self.dir)["rounds"][0]["redone"])
 
     def test_starting_a_run_removes_the_last_runs_rounds(self):
         first = wr.step(self.dir, inputs={"today": "2030-01-08"}, queries=wr.Queries(roster=("x/y", "r.md")))

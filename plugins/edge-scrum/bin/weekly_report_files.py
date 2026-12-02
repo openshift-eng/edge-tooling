@@ -305,16 +305,21 @@ def _not_posted(inputs):
             else "Weekly health report not posted")
 
 
+REDOS = 2  # times a round is asked for again before the report is not posted
+
+
 def redo_round(state_dir, reason):
-    """The last round once more, with all its calls, when its compact object did not match
-    (a call left out, added or of another tool); None when it was already asked again."""
+    """The last round once more, with all its calls, when its results did not match its requests
+    (a call left out, added or of another tool, a page without its result_id); None when it was
+    already asked for again :data:`REDOS` times."""
     state = load_state(state_dir)
     if not state["rounds"] or state["rounds"][-1].get("loaded"):
         return None
     rnd = state["rounds"][-1]
-    if rnd.get("redone"):
+    redone = rnd.get("redone") or []
+    if len(redone) >= REDOS:
         return None
-    rnd["redone"] = reason
+    rnd["redone"] = [*redone, reason]
     save_state(state_dir, state)
     return round_out(rnd["round"], rnd["requests"], redo=reason)
 
