@@ -10,6 +10,7 @@ must end with the same "not posted" line.
 
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -110,18 +111,22 @@ _SEQ = [0]
 
 
 def answer_round(requests, answer):
-    """A round answered as chai-bot answers it: query_jira pages by result_id (a handle per
-    call, numbered in call order, CHAI-1450), the other calls packed by compact."""
-    compact, pages, loaded = {}, [], {}
+    """A round answered as chai-bot answers it: each query_jira page by the result_id its call
+    returned, mapped to its request id (CHAI-1450), the other calls packed by compact. The
+    result numbers run backwards, as when calls are made in parallel and finish out of order:
+    the mapping, not the order, files each page."""
+    compact, pages, loaded, found = {}, {}, {}, []
     for r in requests:
         text = answer(r)
         if r["tool"] == "query_jira" and not str(text).startswith("No issues found"):
-            _SEQ[0] += 1
-            handle = f"[buffer:jira_query#{_SEQ[0]}]"
-            pages.append(handle)
-            loaded[handle] = text
+            found.append((r, text))
         else:  # no result_id: compact packs it
             compact[f"T{len(compact) + 1}"] = {"tool": r["tool"], "result": text}
+    _SEQ[0] += len(found) + 1
+    for n, (r, text) in enumerate(found):
+        handle = f"[buffer:jira_query#f{_SEQ[0] - n}]"
+        pages[r["id"]] = handle
+        loaded[handle] = text
     return {"compact_obj": compact or None, "pages": pages, "loaded": loaded}
 
 
@@ -270,8 +275,8 @@ class RoundMechanicsTest(unittest.TestCase):
         self.assertIn("holds 1 result(s), 3 were requested", out["redo"])
         out = wr.step(self.dir, **dict(short, pages=[]))
         self.assertEqual("incomplete", out["status"])
-        self.assertEqual("Weekly health report not posted: round 1: 0 new query_jira page(s) were loaded, "
-                         "1 were requested", out["text"])
+        self.assertEqual("Weekly health report not posted: round 1: no query_jira result_id was given for request "
+                         "r1.4", out["text"])
 
     def test_the_round_asked_again_is_filed_when_it_matches(self):
         reqs = self.first_round()
@@ -291,19 +296,19 @@ class RoundMechanicsTest(unittest.TestCase):
     def test_a_redo_after_a_compact_mismatch_takes_only_the_newer_pages(self):
         wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("github_file_content", {"path": "x"}, 1)])
         with self.assertRaises(wr.StateError):  # the compact object misses its result
-            wr.load_round(self.dir, {}, {"[buffer:jira_query#f5]": "old"}, ["[buffer:jira_query#f5]"])
+            wr.load_round(self.dir, {}, {"[buffer:jira_query#f5]": "old"}, {"r1.1": "[buffer:jira_query#f5]"})
         wr.load_round(self.dir, {"T1": {"tool": "github_file_content", "result": "file"}},
                       {"[buffer:jira_query#f5]": "old", "[buffer:jira_query#f8]": "new"},
-                      ["[buffer:jira_query#f5]", "[buffer:jira_query#f8]"])
+                      {"r1.1": "[buffer:jira_query#f8]"})
         self.assertEqual("new", wr.Answers(self.dir).get(wr.request_key("query_jira", {"jql": "a"}, 1)))
 
     def test_a_redo_after_an_unreadable_compact_object_takes_only_the_newer_pages(self):
         wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("github_file_content", {"path": "x"}, 1)])
         with self.assertRaises(wr.StateError):
-            wr.load_round(self.dir, '{"T1": ', {"[buffer:jira_query#f5]": "old"}, ["[buffer:jira_query#f5]"])
+            wr.load_round(self.dir, '{"T1": ', {"[buffer:jira_query#f5]": "old"}, {"r1.1": "[buffer:jira_query#f5]"})
         wr.load_round(self.dir, {"T1": {"tool": "github_file_content", "result": "file"}},
                       {"[buffer:jira_query#f5]": "old", "[buffer:jira_query#f8]": "new"},
-                      ["[buffer:jira_query#f5]", "[buffer:jira_query#f8]"])
+                      {"r1.1": "[buffer:jira_query#f8]"})
         self.assertEqual("new", wr.Answers(self.dir).get(wr.request_key("query_jira", {"jql": "a"}, 1)))
 
     def test_a_search_with_no_match_is_matched_by_its_jql(self):
@@ -311,7 +316,7 @@ class RoundMechanicsTest(unittest.TestCase):
                                 ("github_file_content", {"path": "x"}, 1)])
         compact = {"T1": {"tool": "query_jira", "result": {"result": "No issues found for JQL: a"}},
                    "T2": {"tool": "github_file_content", "result": "file"}}
-        wr.load_round(self.dir, compact, {"[buffer:jira_query#4]": "B"}, ["[buffer:jira_query#4]"])
+        wr.load_round(self.dir, compact, {"[buffer:jira_query#4]": "B"}, {"r1.2": "[buffer:jira_query#4]"})
         answers = wr.Answers(self.dir)
         self.assertEqual(["No issues found for JQL: a", "B", "file"],
                          [answers.get(wr.request_key(*c, 1)) for c in (("query_jira", {"jql": "a"}),
@@ -321,24 +326,41 @@ class RoundMechanicsTest(unittest.TestCase):
     def test_a_failed_search_without_a_result_id_asks_for_the_round_again(self):
         wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1)])
         with self.assertRaises(wr.StateError) as err:
-            wr.load_round(self.dir, {"T1": {"tool": "query_jira", "result": {"error": "timeout"}}}, {}, [])
+            wr.load_round(self.dir, {"T1": {"tool": "query_jira", "result": {"error": "timeout"}}}, {}, {})
         self.assertIn("cannot be matched to its request", str(err.exception))
 
-    def test_pages_are_matched_by_their_numbers_not_the_order_given(self):
-        wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1)])
-        handles = ["[buffer:jira_query#9]", "[object:compact#3]", "[buffer:jira_field#8]", "[buffer:jira_query#7]"]
-        wr.load_round(self.dir, None, {"[buffer:jira_query#9]": "B", "[buffer:jira_query#7]": "A"}, handles)
+    def test_pages_are_filed_by_request_id_whatever_their_order(self):
+        # Sol's run (2026-12-02): calls made in parallel finished out of order, so the result numbers
+        # did not follow the requests. The coordinator's mapping files each page under its request.
+        wr.new_round(self.dir, [("query_jira", {"jql": "project = OCPEDGE ORDER BY key DESC"}, 1),
+                                ("query_jira", {"jql": "project = USHIFT ORDER BY key DESC"}, 1)])
+        wr.load_round(self.dir, None, {"[buffer:jira_query#f9]": "[OCPEDGE-1] a", "[buffer:jira_query#f7]": "[USHIFT-2] b"},
+                      {"r1.1": "[buffer:jira_query#f9]", "r1.2": "[buffer:jira_query#f7]"})
         answers = wr.Answers(self.dir)
-        self.assertEqual(["A", "B"], [answers.get(wr.request_key("query_jira", {"jql": j}, 1)) for j in "ab"])
+        self.assertEqual(["[OCPEDGE-1] a", "[USHIFT-2] b"],
+                         [answers.get(wr.request_key("query_jira", {"jql": f"project = {p} ORDER BY key DESC"}, 1))
+                          for p in ("OCPEDGE", "USHIFT")])
+
+    def test_a_missing_or_repeated_result_id_asks_for_the_round_again(self):
+        wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1)])
+        with self.assertRaises(wr.StateError) as err:
+            wr.load_round(self.dir, None, {"[buffer:jira_query#f5]": "x"}, {"r1.1": "[buffer:jira_query#f5]"})
+        self.assertIn("no query_jira result_id was given for request r1.2", str(err.exception))
+        with self.assertRaises(wr.StateError) as err:
+            wr.load_round(self.dir, None, {"[buffer:jira_query#f6]": "x"},
+                          {"r1.1": "[buffer:jira_query#f6]", "r1.2": "[buffer:jira_query#f6]"})
+        self.assertIn("not all different", str(err.exception))
 
     def test_a_redo_takes_only_pages_newer_than_the_failed_attempt(self):
         wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1)])
-        with self.assertRaises(wr.StateError) as err:  # one call failed without a result_id
-            wr.load_round(self.dir, None, {"[buffer:jira_query#5]": "old"}, ["[buffer:jira_query#5]"])
-        self.assertIn("1 new query_jira page(s) were loaded, 2 were requested", str(err.exception))
-        pages = ["[buffer:jira_query#5]", "[buffer:jira_query#11]", "[buffer:jira_query#12]"]
-        wr.load_round(self.dir, None, {"[buffer:jira_query#11]": "A", "[buffer:jira_query#12]": "B",
-                                       "[buffer:jira_query#5]": "old"}, pages)
+        with self.assertRaises(wr.StateError):  # one call failed without a result_id
+            wr.load_round(self.dir, None, {"[buffer:jira_query#5]": "old"}, {"r1.1": "[buffer:jira_query#5]"})
+        with self.assertRaises(wr.StateError) as err:  # the redo may not reuse the failed attempt's page
+            wr.load_round(self.dir, None, {"[buffer:jira_query#5]": "old", "[buffer:jira_query#12]": "B"},
+                          {"r1.1": "[buffer:jira_query#5]", "r1.2": "[buffer:jira_query#12]"})
+        self.assertIn("from an earlier round", str(err.exception))
+        wr.load_round(self.dir, None, {"[buffer:jira_query#13]": "A", "[buffer:jira_query#14]": "B"},
+                      {"r1.1": "[buffer:jira_query#13]", "r1.2": "[buffer:jira_query#14]"})
         answers = wr.Answers(self.dir)
         self.assertEqual(["A", "B"], [answers.get(wr.request_key("query_jira", {"jql": j}, 1)) for j in "ab"])
 
@@ -564,7 +586,10 @@ class CheckinTest(unittest.TestCase):
             cw["not_started"]["OCPEDGE"][f"OCPEDGE-{n}"] = B(f"OCPEDGE-{n}", status="To Do", summary="y" * 90)
         text = next(r["text"] for r in run_checkin(cw, max_rounds=40)[0]["replies"] if r["kind"] == "not_started")
         self.assertLessEqual(len(text), wr.cr.REPLY_CHARS)
-        self.assertTrue(text.endswith("… (cut here at Slack's message limit: the rest is on the sprint board)"))
+        shown = sum(1 for line in text.splitlines() if line.startswith("    ◦ "))
+        omitted = int(re.search(r"… \+(\d+) more not shown", text).group(1))
+        self.assertEqual(801, shown + omitted)  # every not-started issue is shown or counted
+        self.assertTrue(text.endswith(f"see the <{wr.CHECKIN_BOARD}|OpenShift Edge board>"))
 
     def test_long_summaries_are_cut_on_one_line(self):
         cw = checkin_world()
@@ -691,8 +716,8 @@ class LoadRoundTest(unittest.TestCase):
         wr.new_round(self.dir, [("query_jira", {"jql": "x"}, 1), ("load", {"result_id": self.handle}, 1)])
         with self.assertRaises(wr.StateError) as err:
             wr.load_round(self.dir, None, {self.handle: "v"})
-        self.assertIn("0 new query_jira page(s) were loaded", str(err.exception))
-        wr.load_round(self.dir, None, {self.handle: "v", "[buffer:jira_query#1]": "page"}, ["[buffer:jira_query#1]"])
+        self.assertIn("no query_jira result_id was given for request r1.1", str(err.exception))
+        wr.load_round(self.dir, None, {self.handle: "v", "[buffer:jira_query#1]": "page"}, {"r1.1": "[buffer:jira_query#1]"})
         self.assertTrue(wr.load_state(self.dir)["rounds"][0]["loaded"])
 
     def test_a_redo_sends_the_loads_again(self):
@@ -757,7 +782,7 @@ class ReviewHardeningTest(unittest.TestCase):
         with open(os.path.join(self.dir, "inputs.json"), "w", encoding="utf-8") as fh:
             json.dump({"today": "2030-01-08"}, fh)
         wr.step(self.dir, queries=wr.Queries(roster=("x/y", "r.md")))
-        out = wr.step(self.dir, '{"T1": {"tool": ', pages=["[buffer:jira_query#1]"], loaded={"[buffer:jira_query#1]": "x"})
+        out = wr.step(self.dir, '{"T1": {"tool": ', pages={"r1.4": "[buffer:jira_query#1]"}, loaded={"[buffer:jira_query#1]": "x"})
         self.assertEqual("fetch", out["status"])
         self.assertIn("not readable JSON", out["redo"])
 

@@ -146,25 +146,28 @@ whole JSON is stored under the printed `stored` label: its result ID is in this
 While `out["status"] == "fetch"`:
 
 1. If the round has requests (`requests` above 0): make its tool calls. For each entry of
-   `out["requests"]`, **in the listed order, one at a time**, call `<tool>(**args)` with
-   exactly those arguments. Do not add, skip, reorder or repeat a call, and make no other
-   call to these tools during the round. A call that fails is fine: its error is the result.
-   Each `query_jira` call that found issues answers with a `result_id` holding its whole
-   page: note each one. Then call `compact(notes="weekly report round <n>",
+   `out["requests"]`, **in the listed order, one at a time** (one call per step, never several
+   at once), call `<tool>(**args)` with exactly those arguments. Do not add, skip, reorder or
+   repeat a call, and make no other call to these tools during the round. A call that fails
+   is fine: its error is the result. Each `query_jira` call that found issues answers with a
+   `result_id` holding its whole page: note it next to that request's `id` (for example
+   `r2.1`). Then call `compact(notes="weekly report round <n>",
    match=out["compact_match"], min_size=1)`: it stores the other results (and a `query_jira`
    answer without a `result_id`) as one object in call order; note its object ID, if it gives
    one. A round with no requests has no calls and no `compact`.
 2. One `sandbox_exec` with `load_result_ids` = the compact object ID (if any), every
-   `query_jira` `result_id` of the round (in any order: the script orders them by their
-   numbers) and every handle of the printed `loads`, exactly as printed. The code below is
-   run as written: you type no result ID into it except the compact object ID. A load is a field value `query_jira` shortened: the sandbox reads it whole from
-   the stored result.
+   `query_jira` `result_id` of the round and every handle of the printed `loads`, exactly as
+   printed. In the code below, `PAGES` maps each `query_jira` request's `id` to the
+   `result_id` that call returned, copied from your own calls (leave out a request whose call
+   returned no `result_id`). The script checks that each page fits its request and asks for
+   the round again if one does not. A load is a field value `query_jira` shortened: the
+   sandbox reads it whole from the stored result.
 
 ```python
 OBJ = "<the compact object ID, or empty if the round had no compact>"
-PAGES = [e["id"] for e in results.list() if e.get("id")]  # the script picks this round's query_jira pages
+PAGES = {}  # {"<request id>": "<the result_id its query_jira call returned>", ...}
 loaded = {}
-for handle in out["loads"] + wr.page_handles(PAGES):
+for handle in out["loads"] + list(PAGES.values()):
     try:
         loaded[handle] = results.get(handle)
     except Exception as exc:  # a value that cannot be loaded stays shortened
@@ -177,8 +180,8 @@ If `sandbox_exec` refuses because a handle cannot be loaded, run the same code a
 that handle in `load_result_ids`: the script then knows it was not loaded.
 
 If the printed line says `"redo": true`, the round's results did not match its requests (a
-call was left out, added or made for another tool, or a `query_jira` `result_id` is missing
-or a failed `query_jira` call cannot be matched). Make **all** of the round's calls again,
+call was left out, added or made for another tool, a `query_jira` request has no `result_id`
+in `PAGES`, or a failed `query_jira` call cannot be matched). Make **all** of the round's calls again,
 in order, then `compact` and the `sandbox_exec` above. The script asks for a round again only
 once.
 

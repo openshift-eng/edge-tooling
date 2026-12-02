@@ -83,18 +83,19 @@ HARNESS = textwrap.dedent('''
         code = code.replace('"<the listing\\'s result_id>"', json.dumps("[object:web_list#0]"))
         code = code.replace("INPUTS = {}", "INPUTS = " + repr(spec["inputs"]))
         code = code.replace('"<the compact object ID, or empty if the round had no compact>"', json.dumps(spec["obj"]))
+        code = code.replace("PAGES = {}", "PAGES = " + repr(spec["pages"]))
         exec(compile(code, "skill", "exec"), globals())
     json.dump({"out": globals().get("out"), "labels": sorted(results.stored)}, open(sys.argv[2], "w"))
 ''')
 
 
-def run_skill(codes, loaded, inputs=None, obj=""):
+def run_skill(codes, loaded, inputs=None, obj="", pages=None):
     """Run the skill's code blocks in a fresh ``python -I``: the last step's output, the
     stored labels and the JSON lines printed."""
     with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as tools:
         spec, result, harness = (os.path.join(tools, n) for n in ("spec.json", "out.json", "harness.py"))
         with open(spec, "w", encoding="utf-8") as fh:
-            json.dump({"codes": codes, "loaded": loaded, "obj": obj,
+            json.dump({"codes": codes, "loaded": loaded, "obj": obj, "pages": pages or {},
                        "inputs": inputs or {"mode": "weekly", "today": "2030-01-08"}}, fh)
         with open(harness, "w", encoding="utf-8") as fh:
             fh.write(HARNESS)
@@ -133,9 +134,9 @@ class SkillCodeTest(unittest.TestCase):
         reqs = run_skill([LIST, LOAD], fetched(scripts()))[0]["requests"]
         calls = [r for r in reqs if r["tool"] != "query_jira"]
         compact = {f"T{n}": {"tool": r["tool"], "result": "x"} for n, r in enumerate(calls, 1)}
-        pages = [f"[buffer:jira_query#{n + 40}]" for n, r in enumerate(reqs, 1) if r["tool"] == "query_jira"]
-        loaded = dict(fetched(scripts()), **{"[object:compact#0]": compact}, **{p: "x" for p in pages})
-        _, labels, printed = run_skill([LIST, LOAD, ROUND, ROUND], loaded, obj="[object:compact#0]")
+        pages = {r["id"]: f"[buffer:jira_query#f{90 - n}]" for n, r in enumerate(reqs) if r["tool"] == "query_jira"}
+        loaded = dict(fetched(scripts()), **{"[object:compact#0]": compact}, **{p: "x" for p in pages.values()})
+        _, labels, printed = run_skill([LIST, LOAD, ROUND, ROUND], loaded, obj="[object:compact#0]", pages=pages)
         self.assertEqual(3, len(set(labels)))
         self.assertEqual([1, 2, 3], [int(p["stored"].rsplit("-", 1)[1]) for p in printed[1:]])
         self.assertFalse(printed[2]["redo"])  # round 1 matched: its pages by result_id, the rest compacted

@@ -147,7 +147,8 @@ def load_round(state_dir, compact_obj, loaded=None, pages=None):
     except StateError:
         # Whatever failed, this attempt's pages are not this round's on a redo: it takes
         # only pages numbered above them.
-        seqs = [int(_PAGE_HANDLE.match(h).group(1)) for h in page_handles(pages)]
+        given = pages.values() if isinstance(pages, dict) else (pages or [])
+        seqs = [int(_PAGE_HANDLE.match(h).group(1)) for h in page_handles(given)]
         fresh = load_state(state_dir)
         floor = max(fresh.get("last_page_seq", -1), fresh["rounds"][-1].get("page_floor", -1))
         if seqs and max(seqs) > floor:
@@ -190,12 +191,13 @@ def _compact_dict(rnd, compact_obj):
 
 
 def _file_pages(state_dir, state, rnd, pages, loaded, answers, packed=()):
-    """File each query_jira page under its request. ``pages`` are the query_jira handles the
-    sandbox has loaded, in any order: this round's are the ones numbered above every earlier
-    round's (and above a failed attempt of this round), and their numbers rise in call
-    order, so the n-th of them answers the n-th query_jira request. Another count is a call
-    left out or added, or one that failed without a result_id: :class:`StateError`, and the
-    round is asked again, never guessed."""
+    """File each query_jira page under its request. ``pages`` maps each query_jira request's id to
+    the result_id its call returned (the coordinator writes it from its own calls, so call order
+    and timing do not matter). Every request that found issues needs one result_id, all different
+    and newer than every earlier round's (and than a failed attempt of this round). Anything else
+    is a call left out, added or mismatched: :class:`StateError`, and the round is asked again,
+    never guessed. (A page that does not honor its ``key <`` bound is caught by the paging check,
+    which sends that page again once.)"""
     reqs = [r for r in rnd["requests"] if r["tool"] == PAGE_TOOL]
     # A search with no match has no result_id: compact packed it, and its text names the JQL.
     for entry in packed:
@@ -211,26 +213,36 @@ def _file_pages(state_dir, state, rnd, pages, loaded, answers, packed=()):
         with open(os.path.join(answers, name), "w", encoding="utf-8") as fh:
             fh.write(text)
         state["answers"][req["key"]] = name
+    mapping = {str(k).strip(): str(v or "").strip() for k, v in (pages or {}).items()} if isinstance(pages, dict) else {}
     floor = max(state.get("last_page_seq", -1), rnd.get("page_floor", -1))
-    seqs = {h: int(_PAGE_HANDLE.match(h).group(1)) for h in page_handles(pages)}
-    new = [h for h, n in seqs.items() if n > floor]
-    if len(new) != len(reqs):
-        if new:  # a redo takes only pages newer than this attempt's
-            rnd["page_floor"] = max(seqs[h] for h in new)
-            save_state(state_dir, state)
-        raise StateError(f"round {rnd['round']}: {len(new)} new query_jira page(s) were loaded, "
-                         f"{len(reqs)} were requested")
-    for req, handle in zip(reqs, new, strict=True):
-        state.setdefault("page_seqs", {})[req["key"]] = seqs[handle]
+    chosen, seqs = [], {}
+    for req in reqs:
+        handle = mapping.get(req["id"], "")
+        m = _PAGE_HANDLE.match(handle)
+        if not m:
+            raise StateError(f"round {rnd['round']}: no query_jira result_id was given for request {req['id']}"
+                             + (f" ({handle!r} is not one)" if handle else ""))
+        seqs[handle] = int(m.group(1))
+        chosen.append((req, handle))
+    stale = [h for h, n in seqs.items() if n <= floor]
+    if len(seqs) != len(chosen) or stale:
+        raise StateError(f"round {rnd['round']}: the query_jira result_ids given are "
+                         + ("not all different" if len(seqs) != len(chosen) else f"from an earlier round ({stale[0]})"))
+    texts = {}
+    for req, handle in chosen:
         got = json.loads(_loaded_answer(loaded, handle))
-        text = got.get("value", json.dumps({"error": f"query_jira result {handle} could not be loaded: "
-                                                     f"{got.get('error')}"}))
+        if "value" in got:
+            texts[req["id"]] = got["value"]
+        else:
+            texts[req["id"]] = json.dumps({"error": f"query_jira result {handle} could not be loaded: {got.get('error')}"})
+    for req, handle in chosen:
+        state.setdefault("page_seqs", {})[req["key"]] = seqs[handle]
         name = f"{req['id']}.txt"
         with open(os.path.join(answers, name), "w", encoding="utf-8") as fh:
-            fh.write(text)
+            fh.write(texts[req["id"]])
         state["answers"][req["key"]] = name
-    if new:
-        state["last_page_seq"] = seqs[new[-1]]
+    if seqs:
+        state["last_page_seq"] = max([floor, *seqs.values()])
 
 
 def _file_compact(state, rnd, calls, compact_obj, pages):
@@ -1334,6 +1346,7 @@ def step(state_dir, compact_obj=None, inputs=None, queries=None, mode=None, load
 # ---------------------------------------------------------------- the sprint-end check-in
 
 CHECKIN_FILTER = 104882
+CHECKIN_BOARD = "https://redhat.atlassian.net/jira/software/c/projects/OCPEDGE/boards/11479"
 SUMMARY_CHARS = 70  # a check-in line's summary, then "…"
 CARRY_KEYS = 12  # keys on one owner's carrying-over line
 CHECKIN_PROJECTS = ("OCPEDGE", "USHIFT", "OCPBUGS")
@@ -1378,6 +1391,22 @@ def create_meta_components(text):
                 break
             names.append(m.group(1))
     return names or None
+
+
+def checkin_bounded(text):
+    """A check-in reply within Slack's message limit: cut at a line, ending with how many issue lines
+    were left out and a link to the board where they are."""
+    if len(text) <= cr.REPLY_CHARS:
+        return text
+    lines, kept, size = text.splitlines(), [], 0
+    for line in lines:
+        if size + len(line) + 1 > cr.REPLY_CHARS - 200:
+            break
+        kept.append(line)
+        size += len(line) + 1
+    omitted = sum(1 for line in lines[len(kept):] if line.startswith(("• ", "    ◦ ")))
+    return "\n".join(kept + [f"… +{omitted} more not shown (Slack's message limit): see the "
+                              f"<{CHECKIN_BOARD}|OpenShift Edge board>"])
 
 
 def link(key):
@@ -1669,7 +1698,7 @@ class CheckinEngine(Engine):
                 "(nothing was changed)",
                 *(f"• {link(i['key'])} {short(i)} ({status(i)})" for i in unassigned)])})
         for r in replies:  # each reply is one Slack message (40,000 characters at most)
-            r["text"] = cr._bounded(r["text"], "… (cut here at Slack's message limit: the rest is on the sprint board)")
+            r["text"] = checkin_bounded(r["text"])
         counts = {"look done": len(looks_done), "not started": len(not_started), "carrying over": len(carrying),
                   "in progress with no sprint": len(no_sprint), "unassigned": len(unassigned)}
         candidates = {
