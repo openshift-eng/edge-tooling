@@ -1,6 +1,5 @@
 aliases:
   edge-reviewers:
-    - brandisher
     - suleymanakbas91
     - ggiguash
     - jerpeter1
@@ -21,7 +20,6 @@ aliases:
     - copejon
     - agullon
   edge-approvers:
-    - brandisher
     - suleymanakbas91
     - ggiguash
     - jerpeter1
