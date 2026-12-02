@@ -198,6 +198,10 @@ which. Fix that, then make **all** of the round's calls again, in order, with ex
 arguments, then `compact` and the `sandbox_exec` above. The script asks for a round again at
 most twice.
 
+A next round that repeats some of the last round's calls is not a redo: each is an answer
+that failed, was cut off, or names another issue, pull request or person than its request
+(a call made out of order), asked for once more. Make them as listed.
+
 ## 4. The result
 
 - `"status": "report"` (weekly): `out["text"]` is the whole Slack post: the top post, then

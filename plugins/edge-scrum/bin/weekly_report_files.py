@@ -563,19 +563,17 @@ def whole_value(call, text):
     page = as_page(text)
     if isinstance(page, dict):
         return None
-    lines = ad.unwrap(page).splitlines()
-    try:
-        start = next(i for i, ln in enumerate(lines) if ln.strip() == "Requested fields:")
-    except StopIteration:
+    text = ad.unwrap(page)
+    # Answers are matched to calls by order, so the answer must be for this call's issue (a
+    # call made out of order is another issue's), read from the response's own Requested
+    # fields area, never from an example in its description.
+    if ad.issue_key_of(text) != args["issue_key"]:
         return None
-    prefix = f"{args['fields']}: "
-    for line in lines[start + 1:]:
-        if line.startswith(prefix):
-            value = line[len(prefix):]
-            return None if _STORED_NOTE.search(" " + value) or _POINTER_NOTE.search(" " + value) else value
-        if not line.strip():
-            break
-    return None
+    areas = ad.requested_fields_areas(text)
+    value = areas[0].get(args["fields"]) if len(areas) == 1 else None
+    if value is None or _STORED_NOTE.search(" " + value) or _POINTER_NOTE.search(" " + value):
+        return None
+    return value
 
 
 # ---------------------------------------------------------------- scripts, in-process
@@ -1317,20 +1315,32 @@ class Engine:
         if not emails:
             return {}
         calls = [("resolve_identity", {"identifier": e}) for e in emails.values()]
+        answers = self.ask_retrying(calls, lambda t, i: identity_answered(t, calls[i][1]["identifier"]))
         out = {}
-        for owner, text in zip(emails, self.ask_retrying(calls, identity_answered), strict=True):
-            value = parse_json_answer(text)
-            mention = value.get("slack_mention") if isinstance(value, dict) else None
-            if isinstance(mention, str) and re.fullmatch(r"<@[UW][A-Z0-9]+>", mention):
+        for (owner, email), text in zip(emails.items(), answers, strict=True):
+            mention = identity_mention(text, email)
+            if mention:
                 out[owner] = mention
         return out
 
 
-def identity_answered(text):
-    """A resolve_identity answer (a person found or not found), not a failed call."""
+def identity_answered(text, identifier):
+    """A resolve_identity answer for ``identifier`` (a person found or not found), not a
+    failed call. Answers are matched to calls by order, so the answer must name the
+    identifier it was asked for: one made out of order is another person's."""
     value = parse_json_answer(text)
-    return isinstance(value, dict) and value.get("error") is None and (
-        value.get("status") in ("ok", "not_found") or "slack_mention" in value)
+    asked = (value.get("input") or {}).get("identifier") if isinstance(value, dict) else None
+    return (isinstance(value, dict) and value.get("error") is None
+            and value.get("status") in ("ok", "not_found")
+            and isinstance(asked, str) and asked.strip().casefold() == identifier.strip().casefold())
+
+
+def identity_mention(text, identifier):
+    """The Slack mention in a resolve_identity answer for ``identifier``, or None."""
+    if not identity_answered(text, identifier):
+        return None
+    mention = parse_json_answer(text).get("slack_mention")
+    return mention if isinstance(mention, str) and re.fullmatch(r"<@[UW][A-Z0-9]+>", mention) else None
 
 
 def report_owners(sprint, computed, gaps, scrum_master=None):
@@ -1483,6 +1493,19 @@ def slack_text(value):
     """Jira text for a Slack message: ``&``, ``<`` and ``>`` escaped, so a summary cannot make
     a link or a special mention (``<!channel>``). Links and mentions are added unescaped."""
     return str(value or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def pr_answer_for(value, repo, number):
+    """Whether a github_pr_checks answer is a whole one for ``repo`` #``number``. Answers are
+    matched to calls by order, so it must name the pull request it was asked for: one made
+    out of order is another pull request's state."""
+    if not (isinstance(value, dict) and value.get("status") == "ok"):
+        return False
+    try:
+        same_number = int(value.get("pr_number")) == int(number)
+    except (TypeError, ValueError):
+        return False
+    return same_number and str(value.get("repo") or "").casefold() == str(repo).casefold()
 
 
 class CheckinEngine(Engine):
@@ -1649,7 +1672,7 @@ class CheckinEngine(Engine):
                 return out
             for (_, args, attempt), text in zip(calls, self.ask(calls), strict=True):
                 pr, value = (args["repo"], args["pr_number"]), parse_json_answer(text)
-                state = value.get("pr_state") if isinstance(value, dict) and value.get("status") == "ok" else None
+                state = value.get("pr_state") if pr_answer_for(value, *pr) else None
                 if state or attempt >= 2:
                     out[pr] = state or None
                 else:
@@ -1696,11 +1719,11 @@ class CheckinEngine(Engine):
         if not emails:
             return {}
         calls = [("resolve_identity", {"identifier": e.split("@")[0], "kind": "kerberos"}) for e in emails]
+        answers = self.ask_retrying(calls, lambda t, i: identity_answered(t, calls[i][1]["identifier"]))
         out = {}
-        for e, text in zip(emails, self.ask_retrying(calls, identity_answered), strict=True):
-            value = parse_json_answer(text)
-            mention = value.get("slack_mention") if isinstance(value, dict) else None
-            if isinstance(mention, str) and re.fullmatch(r"<@[UW][A-Z0-9]+>", mention):
+        for e, text in zip(emails, answers, strict=True):
+            mention = identity_mention(text, e.split("@")[0])
+            if mention:
                 out[e] = mention
         return out
 

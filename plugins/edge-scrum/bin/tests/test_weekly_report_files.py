@@ -94,7 +94,9 @@ class FakeCoordinator:
 
     def resolve_identity(self, args):
         user = ch.SLACK.get(args["identifier"])
-        return {"status": "ok", "slack_mention": f"<@{user}>"} if user else {"status": "not_found"}
+        asked = {"kind": "email", "identifier": args["identifier"]}
+        return ({"status": "ok", "input": asked, "slack_mention": f"<@{user}>"} if user
+                else {"status": "not_found", "input": asked})
 
     def answer(self, request):
         result = getattr(self, request["tool"])(request["args"])
@@ -118,7 +120,23 @@ _SEQ = [0]
 _ALL_HANDLES = []
 
 
-def answer_round(requests, answer, legacy=False):
+def made_out_of_order(compact, misorder):
+    """The compact entries as when the coordinator makes a round's first call of a tool after
+    its other calls of that tool (live, 2026-12-02: r3.26 after r3.27–r3.34), for each tool
+    in ``misorder`` (tool: rounds left to do it in) with two or more calls in the round."""
+    entries = list(compact.values())
+    for tool, left in misorder.items():
+        spots = [n for n, e in enumerate(entries) if e["tool"] == tool]
+        if left and len(spots) > 1:
+            first = entries[spots[0]]
+            for a, b in zip(spots, spots[1:]):
+                entries[a] = entries[b]
+            entries[spots[-1]] = first
+            misorder[tool] = left - 1
+    return {f"T{n}": e for n, e in enumerate(entries, 1)}
+
+
+def answer_round(requests, answer, legacy=False, misorder=None):
     """A round answered as chai-bot answers it: each query_jira page by the result_id its call
     returned, mapped to its request id (CHAI-1450), the other calls packed by compact. The
     result numbers run backwards, as when calls are made in parallel and finish out of order:
@@ -131,6 +149,8 @@ def answer_round(requests, answer, legacy=False):
             found.append((r, text))
         else:  # no result_id: compact packs it
             compact[f"T{len(compact) + 1}"] = {"tool": r["tool"], "result": text}
+    if misorder:
+        compact = made_out_of_order(compact, misorder)
     _SEQ[0] += len(found) + 1
     for n, (r, text) in enumerate(found):
         handle = f"[buffer:jira_query#f{_SEQ[0] - len(found) + 1 + n if legacy else _SEQ[0] - n}]"
@@ -145,7 +165,7 @@ def answer_round(requests, answer, legacy=False):
 LAST_REPORT = []
 
 
-def run_script(today, active, change=None, max_rounds=40, legacy=False, drop_fields=None):
+def run_script(today, active, change=None, max_rounds=40, legacy=False, drop_fields=None, misorder=None):
     """The script's outcome and its rounds, answered by the fake coordinator."""
     w = ch.world(active)
     if change:
@@ -170,7 +190,7 @@ def run_script(today, active, change=None, max_rounds=40, legacy=False, drop_fie
                 raise AssertionError(f"more than {max_rounds} rounds")
             rounds.append(out["requests"])
             assert not out["loads"], "the synthetic pages shorten no value"
-            out = wr.step(state, queries=queries(w2), **answer_round(out["requests"], fake.answer, legacy))
+            out = wr.step(state, queries=queries(w2), **answer_round(out["requests"], fake.answer, legacy, misorder))
         LAST_REPORT[:] = [report]  # the reference report, for the sweep's HTML check
         return expected, out, rounds
 
@@ -228,6 +248,56 @@ class SprintPageCheckTest(unittest.TestCase):
         expected, got, _ = run_script(ch.day(14, 2), 14, drop_fields={"velocity_13": 1})
         got.pop("html", None)
         self.assertEqual(expected, got)
+
+
+class OutOfOrderCallTest(unittest.TestCase):
+    """Answers are matched to calls by order. A call made out of order (live, 2026-12-02)
+    hands each answer of that tool to another request: an answer that does not name its
+    request is asked for again once, and one that still does not is never used."""
+
+    def test_identities_made_out_of_order_once_give_the_same_report(self):
+        expected, got, rounds = run_script(ch.day(14, 2), 14, misorder={"resolve_identity": 1})
+        got.pop("html", None)
+        self.assertEqual("report", expected["status"])
+        self.assertIn("<@U000TEST1>", expected["text"])
+        self.assertEqual(expected, got)
+        asked = [r["args"]["identifier"] for rnd in rounds for r in rnd if r["tool"] == "resolve_identity"]
+        self.assertEqual(2 * len(set(asked)), len(asked))  # each asked for again once
+
+    def test_identities_always_out_of_order_never_mention_the_wrong_person(self):
+        expected, got, _ = run_script(ch.day(14, 2), 14, misorder={"resolve_identity": 99})
+        self.assertEqual("report", got["status"])
+        self.assertNotIn("<@", got["text"])  # plain names, never another person's mention
+        self.assertIn("CC: Alex Example, Morgan Manager", got["text"])
+
+    def test_checkin_calls_made_out_of_order_once_give_the_same_check_in(self):
+        want, _ = run_checkin(checkin_world())
+        for tool in ("github_pr_checks", "get_jira_issue", "resolve_identity"):
+            with self.subTest(tool=tool):
+                got, _ = run_checkin(checkin_world(), misorder={tool: 1})
+                self.assertEqual(want, got)
+
+    def test_pr_states_always_out_of_order_never_make_an_issue_look_done(self):
+        # In order: OCPEDGE-10's pull request is merged, OCPEDGE-12's unreadable. Shifted, PR 3's
+        # call got PR 4's merged state: before the check, OCPEDGE-12 looked done.
+        out, _ = run_checkin(checkin_world(), misorder={"github_pr_checks": 99})
+        self.assertEqual("checkin", out["status"])
+        self.assertEqual([], [r for r in out["replies"] if r["kind"] == "looks_done"])
+        not_checked = next(r["text"] for r in out["replies"] if r["kind"] == "not_checked")
+        for key in ("OCPEDGE-10", "OCPEDGE-12"):
+            self.assertIn(f"|{key}>", not_checked)
+
+    def test_answers_must_name_their_request(self):
+        ok = {"status": "ok", "repo": "openshift/a", "pr_number": 3, "pr_state": "merged"}
+        self.assertTrue(wr.pr_answer_for(ok, "OpenShift/A", 3))
+        self.assertFalse(wr.pr_answer_for(ok, "openshift/a", 4))
+        self.assertFalse(wr.pr_answer_for({**ok, "repo": "openshift/b"}, "openshift/a", 3))
+        self.assertFalse(wr.pr_answer_for({k: v for k, v in ok.items() if k != "pr_number"}, "openshift/a", 3))
+        found = json.dumps({"status": "ok", "input": {"kind": "email", "identifier": "a@x.com"},
+                            "slack_mention": "<@U1>"})
+        self.assertEqual("<@U1>", wr.identity_mention(found, "a@x.com"))
+        self.assertIsNone(wr.identity_mention(found, "b@x.com"))
+        self.assertIsNone(wr.identity_mention(json.dumps({"status": "ok", "slack_mention": "<@U1>"}), "a@x.com"))
 
 
 class LegacyPageListTest(unittest.TestCase):
@@ -581,7 +651,8 @@ class FakeCheckin:
 
     def github_pr_checks(self, args):
         state = self.cw["prs"][args["pr_number"]]
-        return {"status": "ok", "pr_state": state} if state else {"error": "GitHub API timed out"}
+        return ({"status": "ok", "repo": args["repo"], "pr_number": args["pr_number"], "pr_state": state}
+                if state else {"error": "GitHub API timed out"})
 
     def list_jira_board_sprints(self, args):
         return ("Board 11479: 2 sprints.\n"
@@ -597,14 +668,16 @@ class FakeCheckin:
 
     def resolve_identity(self, args):
         user = ch.SLACK.get(f"{args['identifier']}@redhat.com")
-        return {"status": "ok", "slack_mention": f"<@{user}>"} if user else {"status": "not_found"}
+        asked = {"kind": "kerberos", "identifier": args["identifier"]}
+        return ({"status": "ok", "input": asked, "slack_mention": f"<@{user}>"} if user
+                else {"status": "not_found", "input": asked})
 
     def answer(self, request):
         result = getattr(self, request["tool"])(request["args"])
         return result if isinstance(result, str) else json.dumps(result)
 
 
-def run_checkin(cw, max_rounds=20):
+def run_checkin(cw, max_rounds=20, misorder=None):
     fake = FakeCheckin(cw)
     with tempfile.TemporaryDirectory() as state:
         out = wr.step(state, inputs={"today": "2026-11-30"}, mode="checkin")
@@ -613,7 +686,7 @@ def run_checkin(cw, max_rounds=20):
             rounds += 1
             assert rounds <= max_rounds
             assert not out["loads"], "the synthetic pages shorten no value"
-            out = wr.step(state, **answer_round(out["requests"], fake.answer))
+            out = wr.step(state, **answer_round(out["requests"], fake.answer, misorder=misorder))
         return out, rounds
 
 
@@ -789,6 +862,22 @@ class ShortenedValueTest(unittest.TestCase):
         page = self.engine.with_whole_values([page_with(POINTER)])[0]
         self.assertIn(SPRINTS_WHOLE, page)
 
+    def test_a_read_answer_for_another_issue_or_from_a_description_is_not_used(self):
+        call = ("get_jira_issue", {"issue_key": "TEST-7", "fields": "customfield_10020"})
+        own = ("[TEST-7] Synthetic\nType: Story | Status: In Progress\n\nDescription:\n{example}\n"
+               "Requested fields:\ncustomfield_10020: {value}\n\nComments: none\n")
+        self.assertEqual(SPRINTS_WHOLE, wr.whole_value(call, own.format(example="x", value=SPRINTS_WHOLE)))
+        other = own.format(example="x", value=SPRINTS_WHOLE).replace("[TEST-7]", "[TEST-8]")
+        self.assertIsNone(wr.whole_value(call, other))  # a call made out of order: another issue's answer
+        example = "Requested fields:\ncustomfield_10020: Fake Sprint (id 9)\n\nComments: none\n"
+        self.assertEqual(SPRINTS_WHOLE, wr.whole_value(call, own.format(example=example, value=SPRINTS_WHOLE)))
+        whole = "Requested fields:\ncustomfield_10020: Fake Sprint (id 9)\n\nComments: 2 total\n"
+        self.assertIsNone(wr.whole_value(call, own.format(example=whole, value=SPRINTS_WHOLE)))  # can't tell which
+        self.given[wr.request_key(*call, 1)] = other
+        with self.assertRaises(wr.NeedRound) as need:
+            self.engine.with_whole_values([page_with(POINTER)])
+        self.assertEqual([(call[0], call[1], 2)], need.exception.requests)  # asked for again once
+
     def test_a_failed_read_is_sent_again_once_then_the_value_stays_shortened(self):
         call = ("load", {"result_id": "[buffer:jira_field#3]"})
         self.given[wr.request_key(*call, 1)] = wr._loaded_answer({}, "[buffer:jira_field#3]")
@@ -939,8 +1028,10 @@ class ReviewHardeningTest(unittest.TestCase):
         with self.assertRaises(wr.NeedRound) as need:
             self.engine.ask_retrying(calls, lambda t: not isinstance(wr.schedule_tasks(t), dict))
         self.assertEqual([(calls[1][0], calls[1][1], 2)], need.exception.requests)  # only the failed one
-        self.assertFalse(wr.identity_answered(json.dumps({"error": "LDAP timed out"})))
-        self.assertTrue(wr.identity_answered(json.dumps({"status": "not_found"})))
+        asked = {"input": {"kind": "kerberos", "identifier": "jdoe"}}
+        self.assertFalse(wr.identity_answered(json.dumps({"error": "LDAP timed out"}), "jdoe"))
+        self.assertTrue(wr.identity_answered(json.dumps({"status": "not_found", **asked}), "jdoe"))
+        self.assertTrue(wr.identity_answered(json.dumps({"status": "ok", **asked}), "JDoe "))
 
     def test_a_product_pages_cursor_must_be_null_or_a_value(self):
         args = {"kind": "product", "shortname": "openshift"}
