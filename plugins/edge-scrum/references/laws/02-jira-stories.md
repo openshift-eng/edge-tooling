@@ -7,14 +7,16 @@
 ## Issue Hierarchy
 
 ```text
-Stories / Spikes / Tasks
+Stories / Tasks  (and Spikes that refine an epic)
   └── Epics  (linked via the Parent field)
         └── Features / Initiatives  (linked via the Parent field)
 
-Bugs  (standalone: no parent epic)
+Spikes  (often standalone: e.g. blocking the feature they refine)
+Bugs    (standalone: no parent epic)
 ```
 
-- Stories, Spikes and Tasks **MUST** link to an Epic via the **Parent** field before entering a sprint (edge-context story readiness checklist: "Parent (epic) is set"; Tasks: the spike checklist's "same as any Story/Task; a spike still needs to roll up to an epic", and the epic checklist sizes Stories/Spikes/Tasks "per the Story checklist"). (Jira Cloud replaced **Epic Link** with Parent; some skills still read the legacy `customfield_10014`.)
+- Stories and Tasks **MUST** link to an Epic via the **Parent** field before entering a sprint (edge-context story readiness checklist: "Parent (epic) is set"; Tasks: the spike checklist's "same as any Story/Task", and the epic checklist sizes Stories/Spikes/Tasks "per the Story checklist"). (Jira Cloud replaced **Epic Link** with Parent; some skills still read the legacy `customfield_10014`.)
+- Spikes **MAY** have a parent epic. A spike that refines an epic can sit in it; a spike that refines a feature is standalone and blocks the feature, so the capacity to investigate is captured. Spikes are often standalone on purpose (team decision, 2026-12-02). Note: edge-context's spike checklist still says "a spike still needs to roll up to an epic"; this file follows the team decision until edge-context is updated.
 - Bugs never have a parent epic: they're standalone deliverables (OCPBUGS, OCPEDGE, USHIFT; including Vulnerability and Weakness).
 - Epics link to a Feature or Initiative via the **Parent** field (RECOMMENDED, not REQUIRED; standalone epics may omit this).
 - Stories without a parent epic are non-compliant.

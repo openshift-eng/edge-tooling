@@ -278,18 +278,19 @@ def _development_checks(f, key, owner, epics, spike_map, story_list, links, expe
     return found
 
 
-# Law 02: Stories, Spikes and Tasks need a parent epic; a bug never does, in any project, and
-# CVE trackers (Vulnerability, Weakness; "Task" once normalized) count as bugs.
-NO_EPIC_NEEDED = ("Bug", "Vulnerability", "Weakness")
+# Law 02: Stories and Tasks need a parent epic; a bug never has one, in any project, and CVE
+# trackers (Vulnerability, Weakness; "Task" once normalized) count as bugs. A spike may or may
+# not have one (often standalone on purpose, e.g. blocking the feature it refines).
+NO_EPIC_NEEDED = ("Bug", "Vulnerability", "Weakness", "Spike")
 
 
 def needs_no_epic(issue):
-    """Whether a sprint issue is exempt from the "no epic" check (a bug or a CVE tracker)."""
-    return issue.get("type") == "Bug" or issue.get("issue_type_name") in NO_EPIC_NEEDED
+    """Whether a sprint issue is exempt from the "no epic" check (a bug, a CVE tracker or a spike)."""
+    return issue.get("type") in ("Bug", "Spike") or issue.get("issue_type_name") in NO_EPIC_NEEDED
 
 
 def sprint_findings(issues, mode, sprint_end=False, links_complete=True):
-    """Sprint issue checks. Capacity mode: unpointed, no epic (not for bugs). Mid-sprint:
+    """Sprint issue checks. Capacity mode: unpointed, no epic (not for bugs or spikes). Mid-sprint:
     explicit blocks on open issues (open "is blocked by" links when
     ``links_complete``, ``Blocked`` / ``Parked`` labels). ``sprint_end`` (the
     sprint's last week) adds "carry-over" for every open issue. Owner: the

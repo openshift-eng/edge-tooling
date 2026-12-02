@@ -149,8 +149,8 @@ class SprintChangeMondayTest(unittest.TestCase):
 
 
 class NoEpicForBugsTest(unittest.TestCase):
-    """Law 02: Stories, Spikes and Tasks need a parent epic; a bug never does, in any project, and CVE
-    trackers (Vulnerability, Weakness) count as bugs (2026-12-02)."""
+    """Law 02: Stories and Tasks need a parent epic; a bug never has one, in any project, and CVE
+    trackers (Vulnerability, Weakness) count as bugs; a spike may or may not (2026-12-02)."""
 
     def issue(self, key, type_, raw=None):
         return {"key": key, "type": type_, "issue_type_name": raw or type_, "sp": 1, "epic_key": "No Epic",
@@ -161,11 +161,11 @@ class NoEpicForBugsTest(unittest.TestCase):
                   self.issue("OCPBUGS-4", "Task", "Vulnerability"), self.issue("OCPBUGS-5", "Task", "Weakness"),
                   self.issue("OCPEDGE-6", "Story"), self.issue("OCPEDGE-7", "Spike"), self.issue("USHIFT-8", "Task")]
         flagged = [f["key"] for f in rules.sprint_findings(issues, "capacity") if f["check"] == "no_epic"]
-        self.assertEqual(["OCPEDGE-6", "OCPEDGE-7", "USHIFT-8"], flagged)
+        self.assertEqual(["OCPEDGE-6", "USHIFT-8"], flagged)  # the spike OCPEDGE-7 is not flagged
 
-    def test_bugs_are_still_checked_for_points(self):
-        bug = dict(self.issue("OCPBUGS-1", "Bug"), sp=0)
-        self.assertEqual(["unpointed"], [f["check"] for f in rules.sprint_findings([bug], "capacity")])
+    def test_bugs_and_spikes_are_still_checked_for_points(self):
+        for item in (self.issue("OCPBUGS-1", "Bug"), self.issue("OCPEDGE-7", "Spike")):
+            self.assertEqual(["unpointed"], [f["check"] for f in rules.sprint_findings([dict(item, sp=0)], "capacity")])
 
     def test_the_transform_keeps_the_jira_type_name(self):
         raw = {"key": "OCPBUGS-4", "summary": "CVE tracker", "issue_type": {"name": "Vulnerability"},
