@@ -23,6 +23,14 @@ validated in Python against the RCA schema; invalid output is corrected by
 resuming the same session with the validation errors (up to 3 retries within
 the stage timeout) and only validated output is saved.
 
+Cost estimates appear as `N/A (cost unavailable)` when pricing or usage is
+missing; a zero provider estimate with nonzero token usage is not assumed free.
+Mixed priced/unpriced runs show a partial known subtotal, and session durations
+are retained regardless of cost availability.
+In `cost-summary.json`, unavailable estimates are `null`; `cost_status` is
+`reported`, `unavailable`, or `partial`. Partial amounts are known subtotals,
+not complete totals.
+
 ```bash
 python3 plugins/microshift-ci/scripts/run-doctor.py \
     --harness claude --model claude-opus-4-6 \

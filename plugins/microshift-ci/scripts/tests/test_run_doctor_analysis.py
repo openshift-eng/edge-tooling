@@ -189,6 +189,34 @@ class AnalyzeSingleJobTests(unittest.TestCase):
             stats, {"cost_usd": 0, "cost_is_cumulative": True})
         self.assertEqual(stats["cost_usd"], 0.5)
 
+    def test_unpriced_correction_retains_duration_and_partial_cost(self):
+        harness = FakeHarness([
+            FakeResult(final_text=INVALID_RCA_TEXT,
+                       stats={"cost_usd": 0.5, "cost_status": "reported",
+                              "duration_ms": 1000}),
+            FakeResult(final_text=self.valid_text,
+                       stats={"cost_usd": None, "cost_status": "unavailable",
+                              "duration_ms": 2000}),
+        ])
+        saved, _, errors, stats = self.run_analysis(harness)
+        self.assertTrue(saved)
+        self.assertEqual(errors, [])
+        self.assertEqual(stats["cost_usd"], 0.5)
+        self.assertEqual(stats["cost_status"], "partial")
+        self.assertEqual(stats["duration_ms"], 3000)
+
+    def test_all_unpriced_attempts_have_no_cost_estimate(self):
+        harness = FakeHarness([
+            FakeResult(final_text=INVALID_RCA_TEXT,
+                       stats={"cost_usd": None, "cost_status": "unavailable"}),
+            FakeResult(final_text=self.valid_text,
+                       stats={"cost_usd": None, "cost_status": "unavailable"}),
+        ])
+        saved, _, _, stats = self.run_analysis(harness)
+        self.assertTrue(saved)
+        self.assertIsNone(stats["cost_usd"])
+        self.assertEqual(stats["cost_status"], "unavailable")
+
     def test_relative_investigation_paths_are_resolved_before_launch(self):
         harness = FakeHarness([FakeResult(final_text=self.valid_text)])
         for key in ("artifacts_dir", "graphs_dir", "source_dir"):
@@ -345,6 +373,19 @@ class CostRecoveryTests(unittest.TestCase):
             pipeline = run_doctor.DoctorPipeline.__new__(run_doctor.DoctorPipeline)
             self.assertEqual(pipeline.extract_cost(path)["cost_usd"], 0.75)
 
+    def test_unpriced_opencode_log_recovery_preserves_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "opencode.log"
+            path.write_text("\n".join([
+                json.dumps({"type": "step_start", "timestamp": 1000}),
+                json.dumps({"type": "step_finish", "timestamp": 2500,
+                            "part": {"cost": 0, "tokens": {"input": 100}}}),
+            ]) + "\n")
+            pipeline = run_doctor.DoctorPipeline.__new__(run_doctor.DoctorPipeline)
+            self.assertEqual(pipeline.extract_cost(path), {
+                "cost_usd": None, "cost_status": "unavailable", "duration_ms": 1500,
+            })
+
     def test_older_claude_log_recovery_adds_per_invocation_costs(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "claude.log"
@@ -367,6 +408,142 @@ class CostRecoveryTests(unittest.TestCase):
                 for cost in (0.5, 0.25)) + "\n")
             pipeline = run_doctor.DoctorPipeline.__new__(run_doctor.DoctorPipeline)
             self.assertEqual(pipeline.extract_cost(path)["cost_usd"], 0.75)
+
+
+class CostSummaryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.pipeline = run_doctor.DoctorPipeline.__new__(run_doctor.DoctorPipeline)
+        self.pipeline.workdir = Path(self.tmp.name)
+        self.pipeline.logs_dir = self.pipeline.workdir / "logs"
+        self.pipeline.logs_dir.mkdir()
+        self.pipeline.diagnostics_file = self.pipeline.workdir / "diagnostics.txt"
+        self.pipeline.analyze_costs = {}
+
+    def write_log(self, name, cost, duration=1000, tokens=None):
+        path = self.pipeline.logs_dir / name
+        part = {"cost": cost, "tokens": {"input": 100} if tokens is None else tokens}
+        path.write_text("\n".join([
+            json.dumps({"type": "step_start", "timestamp": 1000}),
+            json.dumps({"type": "step_finish", "timestamp": 1000 + duration,
+                        "part": part}),
+        ]) + "\n")
+        return path
+
+    def test_unpriced_jobs_are_counted_and_keep_runtime(self):
+        self.write_log("prow-job-analyzer-4.22-123.log", cost=0, duration=1500)
+        costs = self.pipeline.compute_costs()
+        self.assertIsNone(costs["total_cost_usd"])
+        self.assertEqual(costs["cost_status"], "unavailable")
+        self.assertEqual(costs["total_duration_ms"], 1500)
+        release = costs["stages"]["analyze"]["releases"]["4.22"]
+        self.assertEqual(len(release["jobs"]), 1)
+        self.assertIsNone(release["cost_usd"])
+        self.assertEqual(release["duration_ms"], 1500)
+        self.assertEqual(release["jobs"][0]["cost_status"], "unavailable")
+        saved = json.loads((self.pipeline.workdir / "cost-summary.json").read_text())
+        self.assertEqual(saved, costs)
+        diagnostics = self.pipeline.diagnostics_file.read_text()
+        self.assertIn("1 jobs, N/A (cost unavailable)", diagnostics)
+        self.assertIn("1.5s summed session duration", diagnostics)
+        self.assertIn("Grand Total: N/A", diagnostics)
+        self.assertNotIn("$0.00", diagnostics)
+
+    def test_mixed_pricing_is_a_partial_subtotal_not_an_average(self):
+        self.write_log("prow-job-analyzer-4.22-123.log", cost=0, duration=1500)
+        self.write_log("prow-job-analyzer-4.22-456.log", cost=0.5, duration=2000)
+        costs = self.pipeline.compute_costs()
+        self.assertEqual(costs["total_cost_usd"], 0.5)
+        self.assertEqual(costs["cost_status"], "partial")
+        self.assertEqual(costs["total_duration_ms"], 3500)
+        stage = costs["stages"]["analyze"]
+        self.assertEqual(stage["cost_status"], "partial")
+        self.assertEqual(stage["releases"]["4.22"]["cost_status"], "partial")
+        diagnostics = self.pipeline.diagnostics_file.read_text()
+        self.assertIn("$0.50 known subtotal (partial)", diagnostics)
+        self.assertNotIn("avg", diagnostics)
+
+    def test_known_zero_cost_is_not_dropped(self):
+        self.write_log("prow-job-analyzer-4.22-123.log", cost=0,
+                       tokens={"input": 0, "output": 0})
+        costs = self.pipeline.compute_costs()
+        self.assertEqual(costs["total_cost_usd"], 0)
+        self.assertEqual(costs["cost_status"], "reported")
+        self.assertEqual(costs["total_duration_ms"], 1000)
+        self.assertIn("1 jobs, $0.00", self.pipeline.diagnostics_file.read_text())
+
+    def test_paid_jobs_keep_existing_estimates_and_averages(self):
+        self.write_log("prow-job-analyzer-4.22-123.log", cost=0.5)
+        self.write_log("prow-job-analyzer-4.22-456.log", cost=0.25)
+        costs = self.pipeline.compute_costs()
+        self.assertEqual(costs["total_cost_usd"], 0.75)
+        self.assertEqual(costs["cost_status"], "reported")
+        self.assertIn("avg $0.375/job", self.pipeline.diagnostics_file.read_text())
+
+    def test_cached_unpriced_stats_and_reuse_without_log_are_retained(self):
+        self.write_log("prow-job-analyzer-4.22-123.log", cost=100)
+        self.pipeline.analyze_costs = {
+            "prow-job-analyzer-4.22-123.log": {
+                "cost_usd": None, "cost_status": "unavailable", "duration_ms": 1500,
+            },
+            "prow-job-analyzer-4.22-456.log": {
+                "cost_usd": 0, "cost_status": "reported", "duration_ms": 0,
+            },
+        }
+        costs = self.pipeline.compute_costs()
+        self.assertEqual(costs["total_cost_usd"], 0)
+        self.assertEqual(costs["cost_status"], "partial")
+        self.assertEqual(costs["total_duration_ms"], 1500)
+        self.assertEqual(len(costs["stages"]["analyze"]["releases"]["4.22"]["jobs"]), 2)
+
+    def test_non_session_logs_do_not_create_unpriced_jobs(self):
+        (self.pipeline.logs_dir / "prepare.log").write_text("\n".join([
+            json.dumps({"timestamp": 1000, "message": "collecting jobs"}),
+            json.dumps({"timestamp": 2000, "message": "collection done"}),
+        ]) + "\n")
+        self.write_log("prow-job-analyzer-4.22-123-debug.log", cost=100)
+        self.write_log("prow-job-analyzer-4.22-123-hook.log", cost=100)
+        costs = self.pipeline.compute_costs()
+        self.assertEqual(costs["stages"], {})
+        self.assertEqual(costs["total_cost_usd"], 0)
+        self.assertEqual(costs["cost_status"], "reported")
+
+    def test_job_diagnostics_formats_unknown_and_partial_estimates(self):
+        self.pipeline._write_job_diagnostics({
+            "unknown": {"success": True, "stats": {
+                "cost_usd": None, "cost_status": "unavailable"}},
+            "partial": {"success": True, "stats": {
+                "cost_usd": 0.5, "cost_status": "partial"}},
+            "zero": {"success": True, "stats": {
+                "cost_usd": 0, "cost_status": "reported"}},
+        })
+        diagnostics = self.pipeline.diagnostics_file.read_text()
+        self.assertIn("unknown: OK, N/A (cost unavailable)", diagnostics)
+        self.assertIn("partial: OK, $0.50 known subtotal (partial)", diagnostics)
+        self.assertIn("zero: OK, $0.00", diagnostics)
+
+    def test_html_report_includes_unavailable_cost_and_duration(self):
+        self.write_log("prow-job-analyzer-4.22-123.log", cost=0, duration=1500)
+        self.pipeline.compute_costs()
+        jobs = self.pipeline.workdir / "jobs"
+        jobs.mkdir()
+        (jobs / "release-4.22-summary.json").write_text(json.dumps({
+            "release": "4.22", "total_failed": 0, "issues": [],
+            "breakdown": {"build": 0, "test": 0, "infrastructure": 0},
+        }))
+        proc = subprocess.run([
+            sys.executable, str(SCRIPT.parent / "create-report.py"),
+            "--component", "microshift", "--workdir", str(self.pipeline.workdir),
+            "4.22",
+        ], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = (self.pipeline.workdir / "report-microshift-ci-doctor.html").read_text()
+        marker = "window.REPORT_DATA = "
+        data, _ = json.JSONDecoder().raw_decode(report.split(marker, 1)[1])
+        self.assertIn("Grand Total: N/A", data["diagnostics_text"])
+        self.assertIn("1.5s summed session duration", data["diagnostics_text"])
+        self.assertNotIn("$0.00", data["diagnostics_text"])
 
 
 if __name__ == "__main__":

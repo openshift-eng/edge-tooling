@@ -16,6 +16,7 @@ acceptable — run-doctor.py validates it and drives corrections.
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -31,14 +32,71 @@ SESSION_FAILED = "failed"
 SESSION_TIMEOUT = "timeout"
 
 
+def _cost_stats(cost, tokens=None):
+    """Normalize an estimate without interpreting unpriced token usage as free.
+
+    A zero is only known when the provider also reports zero token usage.
+    In particular, OpenCode can report cost=0 for models with no pricing.
+    """
+    valid = (isinstance(cost, (int, float)) and not isinstance(cost, bool)
+             and math.isfinite(cost) and cost >= 0)
+    counts = []
+
+    def collect(value):
+        if isinstance(value, dict):
+            for child in value.values():
+                collect(child)
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            counts.append(value)
+
+    collect(tokens)
+    usage_reported = isinstance(tokens, dict) and (
+        {"input", "output"} <= tokens.keys()
+        or {"input_tokens", "output_tokens"} <= tokens.keys())
+    known = valid and (cost > 0 or (
+        usage_reported and bool(counts) and all(n == 0 for n in counts)))
+    return {"cost_usd": cost if known else None,
+            "cost_status": "reported" if known else "unavailable"}
+
+
+def merge_cost_stats(total, incoming, cumulative=False):
+    """Merge estimates, retaining a known subtotal when some costs are unknown.
+
+    Missing status on an existing numeric estimate is supported for callers
+    using the older stats format. An empty *total* is the aggregation identity.
+    """
+    cost = incoming.get("cost_usd")
+    status = incoming.get("cost_status",
+                          "reported" if cost is not None else "unavailable")
+    if "cost_usd" not in total:
+        total.update(cost_usd=cost, cost_status=status)
+        return
+    previous = total["cost_usd"]
+    previous_status = total.get(
+        "cost_status", "reported" if previous is not None else "unavailable")
+    if previous is None:
+        combined = cost
+    elif cost is None:
+        combined = previous
+    else:
+        combined = max(previous, cost) if cumulative else previous + cost
+    if status == previous_status == "reported":
+        combined_status = "reported"
+    elif status == previous_status == "unavailable":
+        combined_status = "unavailable"
+    else:
+        combined_status = "partial"
+    total.update(cost_usd=combined, cost_status=combined_status)
+
+
 class HarnessSessionResult:
     """Outcome of one harness session invocation (start or resume).
 
     status is one of "completed", "failed", or "timeout". final_text is the
     last assistant message extracted from the transcript (also populated on
     timeout, where it is the best salvageable output). stats carries
-    normalized usage counters; keys are harness-dependent beyond the common
-    cost_usd / duration_ms / num_turns set.
+    normalized usage counters; cost_usd is nullable and cost_status identifies
+    reported estimates, unavailable costs, or partial known subtotals.
     """
 
     def __init__(self, status, final_text=None, session_id=None, stats=None,
@@ -238,9 +296,9 @@ def _parse_claude_log(log_path, offset=0):
     """
     session_id = None
     final_text = None
-    cost_usd = 0.0
+    costs = {}
+    invocation_costs = {}
     cost_is_cumulative = True
-    cost_before_invocation = 0.0
     duration_ms = 0
     num_turns = 0
     subagent_turns = 0
@@ -260,21 +318,23 @@ def _parse_claude_log(log_path, offset=0):
                 if not isinstance(record, dict):
                     continue
                 if record.get("type") == "system" and record.get("subtype") == "init":
+                    if invocation_costs:
+                        merge_cost_stats(costs, invocation_costs, cost_is_cumulative)
+                        invocation_costs = {}
                     version = re.match(r"(\d+)\.(\d+)\.(\d+)",
                                        str(record.get("claude_code_version", "")))
                     if version:
                         cost_is_cumulative = (
                             tuple(map(int, version.groups())) >= (2, 1, 277))
-                    cost_before_invocation = cost_usd
                 elif record.get("type") == "result":
                     sid = record.get("session_id")
                     if isinstance(sid, str) and sid:
                         session_id = sid
-                    # Error results can contain zeroed counters.
-                    cost = record.get("total_cost_usd") or 0
-                    if not cost_is_cumulative:
-                        cost += cost_before_invocation
-                    cost_usd = max(cost_usd, cost)
+                    merge_cost_stats(
+                        invocation_costs,
+                        _cost_stats(record.get("total_cost_usd"), record.get("usage")),
+                        cumulative=True,
+                    )
                     duration_ms += record.get("duration_ms") or 0
                     num_turns += record.get("num_turns") or 0
                     denials = record.get("permission_denials")
@@ -301,8 +361,11 @@ def _parse_claude_log(log_path, offset=0):
                                 context_exhausted = True
     except OSError:
         pass
+    if invocation_costs:
+        merge_cost_stats(costs, invocation_costs, cost_is_cumulative)
     stats = {
-        "cost_usd": cost_usd,
+        "cost_usd": costs.get("cost_usd"),
+        "cost_status": costs.get("cost_status", "unavailable"),
         "cost_is_cumulative": cost_is_cumulative,
         "duration_ms": duration_ms,
         "num_turns": num_turns,
@@ -444,7 +507,7 @@ def _parse_opencode_log(log_path, offset=0):
     session_id = None
     message_texts = {}
     message_order = []
-    cost_usd = 0.0
+    costs = {}
     step_count = 0
     timestamps = []
     try:
@@ -481,9 +544,8 @@ def _parse_opencode_log(log_path, offset=0):
                         message_texts[mid].append(text)
                 elif event_type == "step_finish":
                     step_count += 1
-                    cost = part.get("cost")
-                    if isinstance(cost, (int, float)):
-                        cost_usd += cost
+                    merge_cost_stats(
+                        costs, _cost_stats(part.get("cost"), part.get("tokens")))
     except OSError:
         pass
     final_text = None
@@ -491,7 +553,8 @@ def _parse_opencode_log(log_path, offset=0):
         final_text = "\n".join(message_texts[message_order[-1]])
     duration_ms = (max(timestamps) - min(timestamps)) if len(timestamps) >= 2 else 0
     stats = {
-        "cost_usd": cost_usd,
+        "cost_usd": costs.get("cost_usd"),
+        "cost_status": costs.get("cost_status", "unavailable"),
         "duration_ms": duration_ms,
         "num_turns": step_count,
     }

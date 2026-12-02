@@ -33,9 +33,23 @@ from urllib import parse, request
 # The runner is invoked through plugin symlinks, so sys.path[0] points at the
 # plugin's scripts directory rather than this file's resolved location.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from doctor_harness import _parse_claude_log, create_harness
+from doctor_harness import (
+    _parse_claude_log, _parse_opencode_log, create_harness, merge_cost_stats,
+)
 
 log = logging.getLogger("doctor")
+
+
+def _format_cost(stats, key="cost_usd"):
+    """Format an estimate without presenting missing pricing as zero spend."""
+    cost = stats.get(key)
+    status = stats.get("cost_status", "reported" if cost is not None else "unavailable")
+    if cost is None or status == "unavailable":
+        return "N/A (cost unavailable)"
+    if status == "partial":
+        return f"${cost:.2f} known subtotal (partial)"
+    return f"${cost:.2f}"
+
 
 _active_children = set()
 _children_lock = threading.RLock()
@@ -614,16 +628,14 @@ class DoctorPipeline:
             return False, ""
 
     def extract_cost(self, log_path):
-        """Extract cost_usd and duration_ms from an analyzer session log.
+        """Extract nullable cost, availability, and duration from a session log.
 
         Understands both harness log formats: claude stream-json (result
         events) and opencode NDJSON (step_finish events plus event
         timestamps). Claude cost scope depends on its version; OpenCode step
         costs are additive.
         """
-        cost_usd = 0
-        duration_ms = 0
-        timestamps = []
+        parser = _parse_opencode_log
         try:
             with open(log_path, errors="replace") as f:
                 for line in f:
@@ -636,23 +648,13 @@ class DoctorPipeline:
                         continue
                     if not isinstance(record, dict):
                         continue
-                    ts = record.get("timestamp")
-                    if isinstance(ts, int):
-                        timestamps.append(ts)
                     if record.get("type") == "result":
-                        stats = _parse_claude_log(log_path)[2]
-                        return {key: stats[key] for key in ("cost_usd", "duration_ms")}
-                    elif record.get("type") == "step_finish":
-                        part = record.get("part")
-                        if isinstance(part, dict):
-                            cost = part.get("cost")
-                            if isinstance(cost, (int, float)):
-                                cost_usd += cost
+                        parser = _parse_claude_log
+                        break
         except OSError:
             pass
-        if duration_ms == 0 and len(timestamps) >= 2:
-            duration_ms = max(timestamps) - min(timestamps)
-        return {"cost_usd": cost_usd, "duration_ms": duration_ms}
+        stats = parser(log_path)[2]
+        return {key: stats[key] for key in ("cost_usd", "cost_status", "duration_ms")}
 
     def _write_job_diagnostics(self, results):
         """Write per-job cost and session stats to diagnostics.txt."""
@@ -661,7 +663,6 @@ class DoctorPipeline:
         for label in sorted(results):
             r = results[label]
             stats = r.get("stats", {})
-            cost = stats.get("cost_usd", 0)
             num_turns = stats.get("num_turns", 0)
             subagent_turns = stats.get("subagent_turns", 0)
             perm_denials = stats.get("permission_denials", 0)
@@ -673,7 +674,7 @@ class DoctorPipeline:
             turn_str = f"{num_turns} turns"
             if subagent_turns > 0:
                 turn_str += f" (+{subagent_turns} subagent)"
-            parts = [f"  {label}: {status}, ${cost:.2f}, {turn_str}"]
+            parts = [f"  {label}: {status}, {_format_cost(stats)}, {turn_str}"]
             if corrections > 0:
                 parts.append(f"{corrections} correction attempts")
             if timed_out:
@@ -846,7 +847,8 @@ class DoctorPipeline:
                         "stats": stats,
                     }
                     self.analyze_costs[job_info["log_name"]] = {
-                        "cost_usd": stats.get("cost_usd", 0),
+                        "cost_usd": stats.get("cost_usd"),
+                        "cost_status": stats.get("cost_status", "unavailable"),
                         "duration_ms": stats.get("duration_ms", 0),
                     }
                     if success:
@@ -862,7 +864,8 @@ class DoctorPipeline:
                     self.message(f"ERROR: {label} raised exception: {exc}")
                     results[label] = {
                         "success": False, "output_path": None, "validation_errors": [],
-                        "stats": {"cost_usd": 0, "duration_ms": 0, "num_turns": 0,
+                        "stats": {"cost_usd": None, "cost_status": "unavailable",
+                                  "duration_ms": 0, "num_turns": 0,
                                   "correction_attempts": 0},
                     }
 
@@ -1040,19 +1043,25 @@ class DoctorPipeline:
     # ------------------------------------------------------------------
 
     def compute_costs(self):
-        """Parse all stream-json logs and produce a cost summary."""
-        costs = {"stages": {}, "total_cost_usd": 0, "total_duration_ms": 0}
+        """Summarize session estimates and durations, including unpriced jobs."""
+        costs = {"stages": {}, "total_duration_ms": 0}
 
-        for log_file in sorted(self.logs_dir.glob("*.log")):
+        log_names = {p.name for p in self.logs_dir.glob("*.log")} | self.analyze_costs.keys()
+        for log_name in sorted(log_names):
+            log_file = self.logs_dir / log_name
+            name = log_file.stem
+            # Claude debug/hook logs are not independent analyzer sessions.
+            if name.endswith(("-debug", "-hook")):
+                continue
             cached = self.analyze_costs.get(log_file.name)
             if cached:
                 cost_info = cached
             else:
                 cost_info = self.extract_cost(log_file)
-            if cost_info["cost_usd"] > 0:
+            if (name.startswith("prow-job-analyzer-")
+                    or cost_info["cost_usd"] is not None):
                 stage = "other"
                 release = "all"
-                name = log_file.stem
                 if name.startswith("prow-job-analyzer"):
                     stage = "analyze"
                     # prow-job-analyzer-<release>-<build_id> or
@@ -1065,26 +1074,32 @@ class DoctorPipeline:
                 if stage not in costs["stages"]:
                     costs["stages"][stage] = {
                         "releases": {},
-                        "total_cost_usd": 0, "total_duration_ms": 0,
+                        "total_duration_ms": 0,
                     }
                 stage_data = costs["stages"][stage]
                 if release not in stage_data["releases"]:
                     stage_data["releases"][release] = {
-                        "jobs": [], "cost_usd": 0, "duration_ms": 0,
+                        "jobs": [], "duration_ms": 0,
                     }
                 rel_data = stage_data["releases"][release]
                 rel_data["jobs"].append({
                     "name": name,
                     "cost_usd": cost_info["cost_usd"],
+                    "cost_status": cost_info.get("cost_status", "unavailable"),
                     "duration_ms": cost_info["duration_ms"],
                 })
-                rel_data["cost_usd"] += cost_info["cost_usd"]
+                merge_cost_stats(rel_data, cost_info)
                 rel_data["duration_ms"] += cost_info["duration_ms"]
-                stage_data["total_cost_usd"] += cost_info["cost_usd"]
+                merge_cost_stats(stage_data, cost_info)
                 stage_data["total_duration_ms"] += cost_info["duration_ms"]
-                costs["total_cost_usd"] += cost_info["cost_usd"]
+                merge_cost_stats(costs, cost_info)
                 costs["total_duration_ms"] += cost_info["duration_ms"]
 
+        for data in costs["stages"].values():
+            data["total_cost_usd"] = data.pop("cost_usd")
+        # No sessions means no analysis spend, unlike an unpriced session.
+        costs["total_cost_usd"] = costs.pop("cost_usd", 0)
+        costs.setdefault("cost_status", "reported")
         cost_path = self.workdir / "cost-summary.json"
         with open(cost_path, "w") as f:
             json.dump(costs, f, indent=2)
@@ -1100,12 +1115,18 @@ class DoctorPipeline:
             lines.append(f"  {stage.capitalize()}:")
             for release, rel_data in sorted(data["releases"].items()):
                 n = len(rel_data["jobs"])
-                cost = rel_data["cost_usd"]
-                avg = cost / n if n else 0
-                lines.append(f"    {release}: {n} jobs, ${cost:.2f} (avg ${avg:.3f}/job)")
+                estimate = _format_cost(rel_data)
+                if rel_data.get("cost_status") == "reported":
+                    avg = rel_data["cost_usd"] / n if n else 0
+                    estimate += f" (avg ${avg:.3f}/job)"
+                duration = rel_data["duration_ms"] / 1000
+                lines.append(
+                    f"    {release}: {n} jobs, {estimate}, "
+                    f"{duration:.1f}s summed session duration")
             total_jobs = sum(len(r["jobs"]) for r in data["releases"].values())
-            lines.append(f"    Total: {total_jobs} jobs, ${data['total_cost_usd']:.2f}")
-        lines.append(f"  Grand Total: ${costs['total_cost_usd']:.2f}")
+            lines.append(
+                f"    Total: {total_jobs} jobs, {_format_cost(data, 'total_cost_usd')}")
+        lines.append(f"  Grand Total: {_format_cost(costs, 'total_cost_usd')}")
         return lines
 
     def _print_cost_summary(self, costs):
@@ -1198,11 +1219,7 @@ def _build_correction_message(errors):
 
 def _merge_session_stats(total, attempt):
     """Accumulate per-attempt harness stats into *total*."""
-    if attempt.get("cost_is_cumulative"):
-        total["cost_usd"] = max(total.get("cost_usd", 0),
-                               attempt.get("cost_usd") or 0)
-    else:
-        total["cost_usd"] = total.get("cost_usd", 0) + (attempt.get("cost_usd") or 0)
+    merge_cost_stats(total, attempt, cumulative=attempt.get("cost_is_cumulative", False))
     for key in ("duration_ms", "num_turns", "subagent_turns",
                 "permission_denials"):
         total[key] = total.get(key, 0) + (attempt.get(key) or 0)
@@ -1241,7 +1258,8 @@ def _analyze_single_job(job_info, harness, agent_system_prompt, logs_dir,
     output_path = Path(workdir) / "jobs" / job_info["output_name"]
     if output_path.exists():
         log.info("[REUSE] Reused acquired predecessor analysis %s", output_path)
-        return True, str(output_path), [], {"cost_usd": 0, "duration_ms": 0,
+        return True, str(output_path), [], {"cost_usd": 0, "cost_status": "reported",
+                                            "duration_ms": 0,
                                             "num_turns": 0,
                                             "correction_attempts": 0}
     limits = STAGE_LIMITS["analyze"]
@@ -1262,7 +1280,7 @@ def _analyze_single_job(job_info, harness, agent_system_prompt, logs_dir,
         add_dirs=add_dirs,
     )
 
-    stats = {"cost_usd": 0, "duration_ms": 0, "num_turns": 0,
+    stats = {"duration_ms": 0, "num_turns": 0,
              "subagent_turns": 0, "permission_denials": 0,
              "correction_attempts": 0}
     _merge_session_stats(stats, result.stats)

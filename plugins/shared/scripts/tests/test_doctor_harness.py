@@ -41,7 +41,7 @@ def claude_result_line(session_id="ses_1", cost=0.5, duration=1000, turns=7):
 
 
 def opencode_event(event_type, session_id, message_id, text=None, cost=None,
-                   ts=None):
+                   ts=None, tokens=None):
     part = {
         "id": "prt_%s" % message_id,
         "sessionID": session_id,
@@ -53,12 +53,70 @@ def opencode_event(event_type, session_id, message_id, text=None, cost=None,
     if cost is not None:
         part["cost"] = cost
         part["tokens"] = {"input": 1, "output": 1}
+    if tokens is not None:
+        part["tokens"] = tokens
     return json.dumps({
         "type": event_type,
         "timestamp": ts if ts is not None else 0,
         "sessionID": session_id,
         "part": part,
     })
+
+
+class CostStatsTests(unittest.TestCase):
+    def test_positive_reported_cost(self):
+        self.assertEqual(doctor_harness._cost_stats(0.25),
+                         {"cost_usd": 0.25, "cost_status": "reported"})
+
+    def test_missing_invalid_or_unpriced_cost_is_unavailable(self):
+        for cost in (None, 0, -1, True, "1.00", float("nan"), float("inf")):
+            with self.subTest(cost=cost):
+                self.assertEqual(
+                    doctor_harness._cost_stats(
+                        cost, {"input": 100, "cache": {"read": 10}}),
+                    {"cost_usd": None, "cost_status": "unavailable"})
+
+    def test_zero_without_usage_cannot_confirm_free_execution(self):
+        self.assertIsNone(doctor_harness._cost_stats(0)["cost_usd"])
+
+    def test_incomplete_zero_usage_cannot_confirm_free_execution(self):
+        self.assertIsNone(doctor_harness._cost_stats(0, {"output": 0})["cost_usd"])
+
+    def test_explicit_zero_usage_and_zero_cost_are_known(self):
+        self.assertEqual(
+            doctor_harness._cost_stats(
+                0, {"input": 0, "output": 0, "cache": {"read": 0, "write": 0}}),
+            {"cost_usd": 0, "cost_status": "reported"})
+
+    def test_cache_usage_is_not_assumed_free(self):
+        self.assertIsNone(doctor_harness._cost_stats(
+            0, {"input": 0, "output": 0, "cache": {"read": 100}})["cost_usd"])
+
+    def test_priced_and_unpriced_estimates_produce_partial_subtotal(self):
+        for estimates in ((0.5, None), (None, 0.5)):
+            with self.subTest(estimates=estimates):
+                total = {}
+                for cost in estimates:
+                    doctor_harness.merge_cost_stats(
+                        total, doctor_harness._cost_stats(cost))
+                self.assertEqual(total, {"cost_usd": 0.5, "cost_status": "partial"})
+
+    def test_all_unpriced_estimates_remain_unavailable(self):
+        total = {}
+        for _ in range(2):
+            doctor_harness.merge_cost_stats(total, doctor_harness._cost_stats(None))
+        self.assertEqual(total, {"cost_usd": None, "cost_status": "unavailable"})
+
+    def test_partial_status_is_preserved_when_adding_priced_estimates(self):
+        total = {"cost_usd": 0.5, "cost_status": "partial"}
+        doctor_harness.merge_cost_stats(total, doctor_harness._cost_stats(0.25))
+        self.assertEqual(total, {"cost_usd": 0.75, "cost_status": "partial"})
+
+    def test_cumulative_costs_are_not_added(self):
+        total = {"cost_usd": 0.5, "cost_status": "reported"}
+        doctor_harness.merge_cost_stats(
+            total, doctor_harness._cost_stats(0.75), cumulative=True)
+        self.assertEqual(total, {"cost_usd": 0.75, "cost_status": "reported"})
 
 
 class ProcessRunnerTests(unittest.TestCase):
@@ -327,8 +385,31 @@ class ClaudeHarnessTests(unittest.TestCase):
         _, final_text, stats = doctor_harness._parse_claude_log(
             Path("/nonexistent/session.log"))
         self.assertIsNone(final_text)
-        self.assertEqual(stats["cost_usd"], 0)
+        self.assertIsNone(stats["cost_usd"])
+        self.assertEqual(stats["cost_status"], "unavailable")
         self.assertEqual(stats["num_turns"], 0)
+
+    def test_missing_claude_cost_retains_duration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.log"
+            record = json.loads(claude_result_line(duration=1200))
+            record.pop("total_cost_usd")
+            record["usage"] = {"input_tokens": 100, "output_tokens": 10}
+            path.write_text(json.dumps(record) + "\n")
+            _, _, stats = doctor_harness._parse_claude_log(path)
+        self.assertIsNone(stats["cost_usd"])
+        self.assertEqual(stats["cost_status"], "unavailable")
+        self.assertEqual(stats["duration_ms"], 1200)
+
+    def test_zero_claude_cost_with_usage_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.log"
+            record = json.loads(claude_result_line(cost=0))
+            record["usage"] = {"input_tokens": 100, "output_tokens": 10}
+            path.write_text(json.dumps(record) + "\n")
+            _, _, stats = doctor_harness._parse_claude_log(path)
+        self.assertIsNone(stats["cost_usd"])
+        self.assertEqual(stats["cost_status"], "unavailable")
 
 
 class OpencodeHarnessTests(unittest.TestCase):
@@ -456,8 +537,51 @@ class OpencodeHarnessTests(unittest.TestCase):
         _, final_text, stats = doctor_harness._parse_opencode_log(
             Path("/nonexistent/session.log"))
         self.assertIsNone(final_text)
-        self.assertEqual(stats, {"cost_usd": 0, "duration_ms": 0,
+        self.assertEqual(stats, {"cost_usd": None, "cost_status": "unavailable",
+                                 "duration_ms": 0,
                                  "num_turns": 0})
+
+    def test_unpriced_opencode_usage_retains_steps_and_duration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.log"
+            path.write_text("\n".join([
+                opencode_event("step_start", "ses_1", "msg_a", ts=1000),
+                opencode_event("step_finish", "ses_1", "msg_a", cost=0, ts=2500),
+            ]) + "\n")
+            _, _, stats = doctor_harness._parse_opencode_log(path)
+        self.assertEqual(stats, {"cost_usd": None, "cost_status": "unavailable",
+                                 "duration_ms": 1500, "num_turns": 1})
+
+    def test_partially_priced_opencode_steps_keep_known_subtotal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.log"
+            path.write_text("\n".join([
+                opencode_event("step_finish", "ses_1", "msg_a", cost=0.5, ts=1000),
+                opencode_event("step_finish", "ses_1", "msg_b", cost=0, ts=2500),
+            ]) + "\n")
+            _, _, stats = doctor_harness._parse_opencode_log(path)
+        self.assertEqual(stats["cost_usd"], 0.5)
+        self.assertEqual(stats["cost_status"], "partial")
+        self.assertEqual(stats["duration_ms"], 1500)
+
+    def test_opencode_missing_cost_with_usage_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.log"
+            path.write_text(opencode_event(
+                "step_finish", "ses_1", "msg_a", tokens={"input": 100}) + "\n")
+            _, _, stats = doctor_harness._parse_opencode_log(path)
+        self.assertIsNone(stats["cost_usd"])
+        self.assertEqual(stats["cost_status"], "unavailable")
+
+    def test_opencode_explicit_zero_cost_without_usage_is_retained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.log"
+            path.write_text(opencode_event(
+                "step_finish", "ses_1", "msg_a", cost=0,
+                tokens={"input": 0, "output": 0}) + "\n")
+            _, _, stats = doctor_harness._parse_opencode_log(path)
+        self.assertEqual(stats["cost_usd"], 0)
+        self.assertEqual(stats["cost_status"], "reported")
 
 
 class CreateHarnessTests(unittest.TestCase):
