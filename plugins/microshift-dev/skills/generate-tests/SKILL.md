@@ -140,9 +140,12 @@ implementation differs from their wording.
 search the current directory and the project workspace for an existing
 test-case or coverage document (glob for `test-cases*.md`,
 `test_cases*.md`, `test_plan*.md`, `COVERAGE.md`,
-`coverage*.md`). If one exists: **append new
-test cases to it** using its existing ID scheme and status vocabulary, and
-update its coverage summary — do not create a parallel document. Only create
+`coverage*.md`). If one exists, **verify it actually covers this feature/ticket first** —
+check its title, ticket references, or coverage scope; an unrelated
+`COVERAGE.md` anywhere in the workspace must not capture this run's
+output. Only then: **append new test cases to it** using its existing ID
+scheme and status vocabulary, and update its coverage summary — do not
+create a parallel document. Only create
 a new document (named `test_cases_<TICKET-ID>.md` in the current working
 directory) when none exists.
 
@@ -330,7 +333,11 @@ before reporting completion.
 - **Criteria check**: run `plugins/shared/scripts/check_tests.py` over the
   touched files — it mechanically checks intent, traceability markers,
   topology naming, and duplicate suspects (criteria C1/C2/C3/C7 of the edge
-  test criteria), and prints the AC->test map
+  test criteria), and prints the AC->test map. **The check only counts as
+  passed when the report shows the expected files were parsed and every
+  test carries a traceability marker** — "0 tests checked" or a run of
+  missing-marker warnings is a failure (wrong paths or unmarked tests),
+  not a green result
 - **Expression-type smoke**: execute every `Evaluate` / `Should Be True`
   expression and any non-trivial keyword logic with representative argument
   types before finishing. Dry-run and lint cannot catch these — write a
