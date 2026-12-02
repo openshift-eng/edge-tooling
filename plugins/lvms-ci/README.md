@@ -5,12 +5,24 @@ Claude Code plugin for LVMS (Logical Volume Manager Storage) CI triage and autom
 ## CI Doctor Pipeline
 
 The full CI doctor pipeline is driven by `run-doctor.py`, which runs the
-`prepare → analyze → bugs → finalize` stages for the `lvm-operator` component:
+`prepare → analyze → bugs → finalize` stages for the `lvm-operator` component.
+The `analyze` stage requires an AI harness and model: `--harness`
+selects `claude` (Claude Code CLI) or `opencode` (OpenCode CLI), and
+`--model` names the model in the harness's own format. Both flags are required
+only when running `analyze`; deterministic-only stages need neither. Analyzer
+output is validated in Python against the RCA schema; invalid output is corrected by
+resuming the same session with the validation errors (up to 3 retries within
+the stage timeout) and only validated output is saved.
 
 ```bash
 python3 plugins/lvms-ci/scripts/run-doctor.py \
+    --harness claude --model claude-opus-4-6 \
     --releases main --workdir /tmp/workdir
 ```
+
+When using the `opencode` harness, pass a `provider/model` id (for example
+`anthropic/claude-opus-4-6`) and prefer a lower `--parallel` value (for example
+4–8): each analyzer session starts its own standalone OpenCode server.
 
 ### Bug correlation
 

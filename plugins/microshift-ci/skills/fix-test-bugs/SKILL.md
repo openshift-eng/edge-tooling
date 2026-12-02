@@ -71,7 +71,7 @@ Evaluated in order per **group** (a group is one merged candidate and all its JI
 
    ```text
    Error: no merged candidates file found in <WORKDIR>/bugs/
-   Run the full doctor pipeline first: python3 plugins/microshift-ci/scripts/run-doctor.py --releases <releases> --workdir <WORKDIR>
+   Run the full doctor pipeline first: python3 plugins/microshift-ci/scripts/run-doctor.py --harness <claude|opencode> --model <model> --releases <releases> --workdir <WORKDIR>
    ```
 
    If multiple files exist, read ALL of them and combine their candidates arrays.
