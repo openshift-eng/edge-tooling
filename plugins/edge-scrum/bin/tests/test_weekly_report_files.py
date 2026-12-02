@@ -10,7 +10,6 @@ must end with the same "not posted" line.
 
 import json
 import os
-import re
 import sys
 import tempfile
 import unittest
@@ -126,6 +125,9 @@ def answer_round(requests, answer):
     return {"compact_obj": compact or None, "pages": pages, "loaded": loaded}
 
 
+LAST_REPORT = []
+
+
 def run_script(today, active, change=None, max_rounds=40):
     """The script's outcome and its rounds, answered by the fake coordinator."""
     w = ch.world(active)
@@ -136,7 +138,7 @@ def run_script(today, active, change=None, max_rounds=40):
         ref = Recording(w, today, ch.Sandbox(ref_dir))
         report = ref(active)
         expected = ({"status": "incomplete", "text": ref.status} if report is None
-                    else {"status": "report", "text": wr.thread_marked(ref.posted[0], ref.posted[1:])})
+                    else {"status": "report", "text": wr.weekly_post(report)})
         w2 = ch.world(active)
         if change:
             change(w2)
@@ -151,6 +153,7 @@ def run_script(today, active, change=None, max_rounds=40):
             rounds.append(out["requests"])
             assert not out["loads"], "the synthetic pages shorten no value"
             out = wr.step(state, queries=queries(w2), **answer_round(out["requests"], fake.answer))
+        LAST_REPORT[:] = [report]  # the reference report, for the sweep's HTML check
         return expected, out, rounds
 
 
@@ -199,12 +202,16 @@ def compare_every_chain_scenario():
                 if expected != got:
                     mismatches.append((today, active, getattr(change, "__name__", repr(change)), expected, got))
                 elif got["status"] == "report":
-                    # The HTML report goes with every report and lists every issue the Slack text names.
-                    absent = [k for k in re.findall(r"browse/([A-Z][A-Z0-9_]*-\d+)\|", got["text"])
-                              if not page or f'"{k}"' not in page]
+                    # The HTML report goes with every report and lists every finding, everyone's; the
+                    # Slack post's CC line names everyone with items.
+                    report = LAST_REPORT[0]
+                    absent = sorted({f["key"] for f in report["findings"] if not page or f'"{f["key"]}"' not in page})
                     if absent:
                         mismatches.append((today, active, getattr(change, "__name__", repr(change)),
                                            "HTML report misses", absent))
+                    if report["people"] and "\nCC: " not in got["text"]:
+                        mismatches.append((today, active, getattr(change, "__name__", repr(change)),
+                                           "no CC line", got["text"][:200]))
             except Exception as exc:  # noqa: BLE001 - reported as a mismatch
                 mismatches.append((today, active, getattr(change, "__name__", repr(change)), "error", repr(exc)))
         return run, report
@@ -550,6 +557,14 @@ class CheckinTest(unittest.TestCase):
     def test_counts(self):
         self.assertEqual(["1 look done", "1 not started", "5 carrying over", "1 in progress with no sprint",
                           "1 unassigned"], self.out["first_message_parts"])
+
+    def test_a_long_reply_stays_within_slacks_message_limit(self):
+        cw = checkin_world()
+        for n in range(100, 900):
+            cw["not_started"]["OCPEDGE"][f"OCPEDGE-{n}"] = B(f"OCPEDGE-{n}", status="To Do", summary="y" * 90)
+        text = next(r["text"] for r in run_checkin(cw, max_rounds=40)[0]["replies"] if r["kind"] == "not_started")
+        self.assertLessEqual(len(text), wr.cr.REPLY_CHARS)
+        self.assertTrue(text.endswith("… (cut here at Slack's message limit: the rest is on the sprint board)"))
 
     def test_long_summaries_are_cut_on_one_line(self):
         cw = checkin_world()

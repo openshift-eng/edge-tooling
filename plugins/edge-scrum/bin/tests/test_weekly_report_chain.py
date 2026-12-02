@@ -1369,7 +1369,7 @@ NORMAL_WEEK_2 = (
     (
         '🔴 *Edge weekly health · Test Sprint 14, week 2 · 9.2 development*\n'
         '*Biggest risk:* 1 sprint issue(s) blocked\n'
-        "2 people have items: <@U000TEST1>, <@U000TEST3> · everyone's items, filterable by name, in the thread"
+        "2 people have items · everyone's items, filterable by name, in the thread"
     ),
     (
         '*:dart: Sprint health · Test Sprint 14, week 2*\n'
@@ -1404,7 +1404,7 @@ SECTION_FAILED_WEEK_2 = (
     (
         '🔴 *Edge weekly health · Test Sprint 14, week 2*\n'
         '*Biggest risk:* 1 sprint issue(s) blocked\n'
-        "2 people have items: <@U000TEST3>, <@U000TEST1> · everyone's items, filterable by name, in the thread"
+        "2 people have items · everyone's items, filterable by name, in the thread"
     ),
     NORMAL_WEEK_2[1],
     (EPIC_REPLY +

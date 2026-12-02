@@ -964,7 +964,9 @@ OWNER_LINE_LIMIT = 6  # owners per reply; the HTML report lists everyone
 ISSUE_LINES = 8  # issue lines under one owner, then "+N more issue(s) in the attached file"
 LINE_KEYS = 8  # keys on one issue line, then "+N more in the attached file" (Slack caps a message at 40,000 characters)
 SME_KEYS = 10  # feature keys on the "assign SMEs" line
-PEOPLE_NAMES = 8  # names on the top post's third line
+REST_NAMES = 10  # names on the "+N more people" line
+LEFT_OUT_CHARS = 2000  # the "Left out" line; the HTML report lists everything left out
+REPLY_CHARS = 39000  # one Slack message (Slack's limit is 40,000 characters)
 JIRA_BROWSE = "https://redhat.atlassian.net/browse/"
 IN_FILE = "in the attached file"
 SPRINT_ICON, REFINEMENT_ICON, RELEASE_ICON, EPIC_ICON = ":dart:", ":clipboard:", ":rocket:", ":books:"
@@ -1050,7 +1052,9 @@ def _owner_block(groups, mentions, limit=OWNER_LINE_LIMIT):
     rest = owners[limit:]
     if rest:
         who = "person" if len(rest) == 1 else "people"
-        lines.append(f"+ {len(rest)} more {who} {IN_FILE}: " + ", ".join(o or "no owner set" for o in rest))
+        names = ", ".join(o or "no owner set" for o in rest[:REST_NAMES])
+        more = f", +{len(rest) - REST_NAMES} more" if len(rest) > REST_NAMES else ""
+        lines.append(f"+ {len(rest)} more {who} {IN_FILE}: {names}{more}")
     return lines, owners
 
 
@@ -1192,7 +1196,29 @@ def _epic_lines(sec):
 
 
 def _left_out_line(entries):
-    return "_Left out:_ " + "; ".join(f"{x['what']}: {x['why']}" for x in entries)
+    """``_Left out:_ what: why; …``, at most ``LEFT_OUT_CHARS``: the rest is counted and is in the
+    HTML report."""
+    parts = [f"{x['what']}: {x['why']}" for x in entries]
+    line = "_Left out:_ " + "; ".join(parts)
+    if len(line) <= LEFT_OUT_CHARS:
+        return line
+    shown = []
+    for part in parts:
+        if len("_Left out:_ " + "; ".join(shown + [part])) > LEFT_OUT_CHARS - 60:
+            break
+        shown.append(part)
+    if not shown:  # one very long reason
+        shown = [parts[0][:LEFT_OUT_CHARS - 80].rstrip() + "…"]
+    rest = len(parts) - len(shown)
+    return "_Left out:_ " + "; ".join(shown) + (f"; +{rest} more {IN_FILE}" if rest else "")
+
+
+def _bounded(text, note=f"… (cut here: the rest is {IN_FILE})"):
+    """One reply within Slack's message limit: cut at a line, ending with ``note``."""
+    if len(text) <= REPLY_CHARS:
+        return text
+    cut = text[:REPLY_CHARS - len(note) - 1]
+    return cut[:cut.rfind("\n")] + "\n" + note if "\n" in cut else cut + note
 
 
 def _group(title, lines):
@@ -1231,14 +1257,18 @@ def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, e
     is attached in the thread (the top post says so).
 
     Top post: status and where we are; the biggest risk (or "No risks this
-    week"); "N people have items: …" (at most 8 names). Replies, in order:
+    week"); "N people have items" (no names). ``cc``: "CC: " and a mention of
+    everyone with items, the weekly report's thread reply. Replies, in order:
     sprint health; release or refinement health (all sections in one reply;
     none when no release is in progress); epic fields. Each reply is a title
     line, its figures in a quote, then "Team action" and the owners: at most 6
     owners (``• owner`` with ``◦ KEY: label`` lines below, every key a Jira
     link), the rest named on one line. What could not be computed goes on ONE
-    "Left out" line at the end of the last reply. Returns ``{"top_post",
-    "top_post_text", "replies", "action_count", "people", "findings",
+    "Left out" line at the end of the last reply. The weekly report posts the
+    top post with the ``cc`` reply and attaches the HTML report, which carries
+    every section's detail (:func:`weekly_report_files.weekly_post`); the
+    replies are each section's Slack text. Returns ``{"top_post",
+    "top_post_text", "replies", "action_count", "people", "cc", "findings",
     "team_actions", "left_out"}``: ``findings`` (``{"section", "owner", "key",
     "labels"}``, everyone) and ``team_actions`` (``{"section", "text", "owner",
     "keys"}``) feed the HTML report.
@@ -1353,16 +1383,18 @@ def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, e
     else:
         top.append("No risks this week" + (f": {_sprint_figures(sprint)}" if sprint else ""))
     ranked = sorted(people, key=lambda p: (-people[p], p.casefold()))
-    names = ", ".join(mention(p, mentions) for p in ranked[:PEOPLE_NAMES])
-    more = f", +{len(ranked) - PEOPLE_NAMES} more" if len(ranked) > PEOPLE_NAMES else ""
-    third = (f"{len(ranked)} {'person has' if len(ranked) == 1 else 'people have'} items"
-             + (f": {names}{more}" if ranked else ""))
+    third = f"{len(ranked)} {'person has' if len(ranked) == 1 else 'people have'} items"
     if attached and ranked:
         third += " · everyone's items, filterable by name, in the thread"
-    top.append(third)
+    top.append(third)  # no names here: everyone with items is mentioned on the CC line
+    cc = None
+    if ranked:
+        cc = "CC: " + ", ".join(mention(p, mentions) for p in ranked)
+        if attached:
+            cc += " · your items are in the attached report: pick your name"
     action_count = sum(len(p.get("items", [])) + len(p.get("team_items", [])) for p in parts)
-    return {"top_post": top, "top_post_text": "\n".join(top), "replies": ["\n".join(r) for r in replies],
-            "action_count": action_count, "people": ranked, "findings": findings,
+    return {"top_post": top, "top_post_text": "\n".join(top), "replies": [_bounded("\n".join(r)) for r in replies],
+            "action_count": action_count, "people": ranked, "cc": cc, "findings": findings,
             "team_actions": team_actions, "left_out": all_left_out}
 
 

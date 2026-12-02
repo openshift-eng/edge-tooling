@@ -184,9 +184,9 @@ once.
 
 ## 4. The result
 
-- `"status": "report"` (weekly): `out["text"]` is the whole report: the top post, then
-  `---THREAD_DETAILS---` and the thread replies separated by `---THREAD_BREAK---`, with
-  the owners' mentions already in it. Post it **exactly as returned**: no edits, no
+- `"status": "report"` (weekly): `out["text"]` is the whole Slack post: the top post, then
+  `---THREAD_DETAILS---` and its thread reply, the CC line naming everyone with items (their
+  mentions already in it). Each section's detail is in the HTML report. Post it **exactly as returned**: no edits, no
   reformatting, nothing added or left out. In a scheduled run, register it as the one
   response element and call `send_response(mode="report", result_ids=[])`; in a DM, reply
   with it. Read it from the step's stored result with `result_head`. The printed line's `html`

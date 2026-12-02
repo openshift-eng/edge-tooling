@@ -548,10 +548,11 @@ class FormatTest(unittest.TestCase):
 
     def test_people_line(self):
         r = render_case(*CASES["development"])
-        self.assertTrue(r["top_post"][2].endswith("have items: " + ", ".join(cr.mention(p, MENTIONS)
-                                                                            for p in r["people"])))
-        many = render_worst(*CASES["development"])["top_post"][2]
-        self.assertRegex(many, r"^2\d people have items: (.+, ){7}.+, \+\d+ more$")
+        self.assertEqual(r["top_post"][2], f"{len(r['people'])} people have items")  # no names in the top post
+        self.assertEqual(r["cc"], "CC: " + ", ".join(cr.mention(p, MENTIONS) for p in r["people"]))
+        worst = render_worst(*CASES["development"])
+        self.assertRegex(worst["top_post"][2], r"^2\d people have items$")
+        self.assertEqual(worst["cc"].count(", ") + 1, len(worst["people"]))  # the CC line names everyone
 
     def test_issues_with_the_same_problems_share_a_line(self):
         entries = [{"key": f"OCPSTRAT-{n}", "labels": ["test plan spike missing"], "new": False}
@@ -563,6 +564,26 @@ class FormatTest(unittest.TestCase):
                  {"key": "B-3", "labels": ["x", "z"], "new": False}]
         self.assertEqual(cr._issue_lines(mixed), ["    ◦ <https://redhat.atlassian.net/browse/A-1|A-1>: x, y", "    ◦ <https://redhat.atlassian.net/browse/B-3|B-3>: x, z",
                                                   "    ◦ 🆕 <https://redhat.atlassian.net/browse/A-2|A-2>: x"])
+
+    def test_a_reply_stays_within_slacks_message_limit(self):
+        many = [{"key": f"FEAT-{n}", "owner": f"Owner {n:03d}", "label": "no epics", "check": "x"} for n in range(300)]
+        left_out = [{"what": f"links of FEAT-{n}", "why": "get_jira_issue failed: " + "x" * 200} for n in range(400)]
+        sec = {"kind": cr.REFINEMENT, "release": "9.2", "phase": "refinement", "refinement_sprint": 12, "checked": 300,
+               "clean": 0, "risks": [], "left_out": left_out, "spike_needed": 0, "items": many}
+        report = cr.build_report(None, [sec])
+        reply = report["replies"][-1]
+        self.assertLessEqual(len(reply), cr.REPLY_CHARS)
+        rest = next(ln for ln in reply.splitlines() if ln.startswith("+ "))
+        self.assertTrue(rest.startswith("+ 294 more people in the attached file: Owner 006, ") and rest.endswith(", +284 more"))
+        left = reply.splitlines()[-1]
+        self.assertTrue(left.startswith("_Left out:_ ") and left.endswith("more in the attached file"), left[-80:])
+        self.assertLessEqual(len(left), cr.LEFT_OUT_CHARS)
+        self.assertEqual(len(report["findings"]), 300)  # everyone stays in the HTML report
+        self.assertEqual(len(report["left_out"]), 400)
+        huge = "\n".join("• line " + "y" * 100 for _ in range(1000))
+        cut = cr._bounded(huge)
+        self.assertLessEqual(len(cut), cr.REPLY_CHARS)
+        self.assertTrue(cut.endswith("… (cut here: the rest is in the attached file)"))
 
     def test_keys_on_one_line_are_capped(self):
         entries = [{"key": f"USHIFT-{n}", "labels": ["unpointed"], "new": False} for n in range(1, 21)]
@@ -692,7 +713,7 @@ class NoiseBudgetTest(unittest.TestCase):
         for reply in report["replies"]:  # sprint, release, epic fields: the rest named in each reply
             rest = [ln for ln in reply.splitlines() if ln.startswith("+ ")]
             self.assertEqual(len(rest), 1, reply[:80])
-            self.assertRegex(rest[0], r"^\+ \d+ more people in the attached file: Owner \d\d(, Owner \d\d)*$")
+            self.assertRegex(rest[0], r"^\+ \d+ more people in the attached file: Owner \d\d(, Owner \d\d)*(, \+\d+ more)?$")
         self.assertFalse(any("more owner(s)" in r for r in report["replies"]))  # no keys-only Left out note
         for section in ("Sprint health", "9.2 release health", "Epic fields"):
             owners = {f["owner"] for f in report["findings"] if f["section"] == section}

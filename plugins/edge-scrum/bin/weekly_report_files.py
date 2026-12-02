@@ -1232,7 +1232,7 @@ class Engine:
         report = cr.build_report(sprint, computed, self.missing, mentions, team_owner=scrum_master, epic_gaps=gaps,
                                  attached=True)
         page = html_report.render(report, sprint, computed, gaps, self.issue_index, self.today)
-        return {"status": "report", "text": thread_marked(report["top_post_text"], report["replies"]), "html": page}
+        return {"status": "report", "text": weekly_post(report), "html": page}
 
     def mentions(self, sprint, computed, gaps, scrum_master):
         """Slack mentions for the report's owners who are on the roster: one
@@ -1273,6 +1273,12 @@ def report_owners(sprint, computed, gaps, scrum_master=None):
 
 
 THREAD_DETAILS, THREAD_BREAK = "---THREAD_DETAILS---", "---THREAD_BREAK---"
+
+
+def weekly_post(report):
+    """What the weekly report posts in Slack: the top post, and in its thread the CC line naming
+    everyone with items. Each section's detail is in the HTML report attached after it."""
+    return thread_marked(report["top_post_text"], [report["cc"]] if report.get("cc") else [])
 
 
 def thread_marked(top_post, replies):
@@ -1662,6 +1668,8 @@ class CheckinEngine(Engine):
                 f":bust_in_silhouette: *Unassigned ({len(unassigned)})*: for a manager to assign or move "
                 "(nothing was changed)",
                 *(f"• {link(i['key'])} {short(i)} ({status(i)})" for i in unassigned)])})
+        for r in replies:  # each reply is one Slack message (40,000 characters at most)
+            r["text"] = cr._bounded(r["text"], "… (cut here at Slack's message limit: the rest is on the sprint board)")
         counts = {"look done": len(looks_done), "not started": len(not_started), "carrying over": len(carrying),
                   "in progress with no sprint": len(no_sprint), "unassigned": len(unassigned)}
         candidates = {

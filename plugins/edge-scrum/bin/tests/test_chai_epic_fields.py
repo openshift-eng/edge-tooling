@@ -448,7 +448,7 @@ class InformationalTest(unittest.TestCase):
         _, _, gaps = _mix()
         report = cr.build_report(None, [], epic_gaps=gaps)
         self.assertTrue(report["top_post"][0].startswith("🟢"))
-        self.assertEqual(report["top_post"][1:], ["No risks this week", "2 people have items: Alex Example, Morgan Manager"])
+        self.assertEqual(report["top_post"][1:], ["No risks this week", "2 people have items"])
         self.assertTrue(any(r.startswith("*:books: Epic fields*") for r in report["replies"]))
 
     def test_malformed_epic_section_does_not_change_the_colour(self):

@@ -9,7 +9,7 @@
 | Field | Custom Field ID | Type | Usage |
 |---|---|---|---|
 | Story Points | `customfield_10028` | Numeric | SP value for Stories, Tasks, Spikes, Bugs (edge-context decision 0003) |
-| Parent | `parent` (native) | Issue link | Story/Spike/Task/Bug → Epic on Jira Cloud; Epic Link `customfield_10014` is the legacy fallback |
+| Parent | `parent` (native) | Issue link | Story/Spike/Task → Epic on Jira Cloud (bugs have no parent epic, law 02); Epic Link `customfield_10014` is the legacy fallback |
 | Epic Link | `customfield_10014` | Issue link | Legacy Story → Epic relationship (fallback for the native Parent field) |
 | Parent Link | `customfield_10018` | Issue link | Epic → Feature/Initiative relationship |
 | QA Contact | `customfield_10470` | User picker | QA owner for an issue |

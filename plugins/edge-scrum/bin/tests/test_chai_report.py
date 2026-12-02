@@ -418,7 +418,8 @@ class TeamLevelOutputTest(unittest.TestCase):
         self.assertTrue(top[0].startswith("🔴 *Edge weekly health · Test Sprint 11, week 1"))
         self.assertIn("9.1 pencils-down sprint", top[0])
         self.assertTrue(top[1].startswith("*Biggest risk:* Sprint committed 30 SP vs capacity 21.6 SP"))
-        self.assertEqual(top[2], "2 people have items: Alex Example, Quinn Quality")
+        self.assertEqual(top[2], "2 people have items")  # names are on the CC line
+        self.assertEqual(report["cc"], "CC: Alex Example, Quinn Quality")
         self.assertEqual(release["below_cut_line"], ["FEAT-2", "FEAT-3"])
 
     def test_owner_mentions_and_fallbacks(self):
