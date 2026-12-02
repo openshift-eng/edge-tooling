@@ -97,6 +97,19 @@ def block(key, type_="Story", status="In Progress", assignee="Alex Example", sum
                       "    Created: 2030-01-02 | Updated: 2030-02-01"] + [f"    {f}" for f in fields])
 
 
+def in_sprint(items, n, state):
+    """As Jira answers ``sprint = <id>``: every issue's Sprint value names that sprint. An item
+    without a customfield_10020 line gets one (query_jira prints it when it is requested)."""
+    line = f"    customfield_10020: {sprint_value(n, state)}"
+    return {k: v if re.search(r"^    customfield_10020:", v, re.M) else f"{v}\n{line}" for k, v in items.items()}
+
+
+def with_project(items):
+    """As query_jira prints a requested ``project``: every issue's project name."""
+    return {k: v if re.search(r"^    project:", v, re.M) else f"{v}\n    project: Synthetic {k.split('-')[0]}"
+            for k, v in items.items()}
+
+
 def _num(key):
     return int(key.rsplit("-", 1)[1])
 
@@ -603,7 +616,7 @@ class LegacyRun:
             try:
                 adapted = self.complete(f"velocity sprint {n}", self.fetch(
                     f"velocity_{n}", f"project in ({self.w['projects']['sprint']}) AND sprint = {_sprint_id(n)}",
-                    self.w["velocity"][n]))
+                    in_sprint(self.w["velocity"][n], n, "closed")))
             except Incomplete as exc:
                 return None, str(exc)
             meta = self.box.write(f"meta_{n}.json", {"sprint_id": _sprint_id(n), "sprint_name": f"Test Sprint {n}",
@@ -623,7 +636,7 @@ class LegacyRun:
         try:
             adapted = self.complete("sprint issue", self.fetch(
                 "sprint_issues", f"project in ({self.w['projects']['sprint']}) AND sprint = {cur['id']}",
-                self.w["sprint"]))
+                with_project(self.w["sprint"])))
         except Incomplete as exc:
             self.missing.append({"what": cr.SPRINT_HEALTH, "why": str(exc)})
             return None
@@ -1172,10 +1185,11 @@ class WeeklyRun(LegacyRun):
         # Wave B: velocity (only the sprints the store lacks), sprint issues and blocked
         # candidates, each release's rank-ordered features page and bugs, refinement spikes.
         specs = [{"name": f"velocity_{s['number']}", "jql": f"project in ({P['sprint']}) AND sprint = {s['id']}",
-                  "items": field_view(self.w["velocity"].get(s["number"], {}), X["velocity"])} for s in to_fetch]
+                  "items": field_view(in_sprint(self.w["velocity"].get(s["number"], {}), s["number"], "closed"),
+                                      X["velocity"])} for s in to_fetch]
         if has_sprint:
             specs.append({"name": "sprint_issues", "jql": f"project in ({P['sprint']}) AND sprint = {cur['id']}",
-                          "items": field_view(self.w["sprint"], X["sprint_issues"])})
+                          "items": field_view(with_project(self.w["sprint"]), X["sprint_issues"])})
         if mode == "mid-sprint":
             specs.append({"name": "sprint_blocked",
                           "jql": f"(project in ({P['sprint']}) AND sprint = {cur['id']}) "

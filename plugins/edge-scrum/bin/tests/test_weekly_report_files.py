@@ -45,12 +45,17 @@ class FakeCoordinator:
         self.run = ch.WeeklyRun(w, today, sandbox)  # its simulated tools, with their own call counts
         self.run.active = None
         self.answerers, self.reads = {}, {}
+        self.drop_fields = {}  # fetch name: how many of its pages come back without custom fields
 
     def query_jira(self, args):
         predicate = ad._page_query(args["jql"])[0]
         name, items = self.specs[predicate]
         answer = self.answerers.setdefault(name, self.run.answerer(name, items))
-        return answer(args["jql"])
+        text = answer(args["jql"])
+        if self.drop_fields.get(name):  # the call made without its extra_fields
+            self.drop_fields[name] -= 1
+            text = re.sub(r"(?m)^    (?:customfield_\d+|project): .*\n?", "", text)
+        return text
 
     def get_jira_issue(self, args):
         key = args["issue_key"]
@@ -110,11 +115,15 @@ def queries(w):
 _SEQ = [0]
 
 
-def answer_round(requests, answer):
+_ALL_HANDLES = []
+
+
+def answer_round(requests, answer, legacy=False):
     """A round answered as chai-bot answers it: each query_jira page by the result_id its call
     returned, mapped to its request id (CHAI-1450), the other calls packed by compact. The
     result numbers run backwards, as when calls are made in parallel and finish out of order:
-    the mapping, not the order, files each page."""
+    the mapping, not the order, files each page. ``legacy`` answers as a skill copy from before
+    the mapping: numbers rise in call order and every stored handle so far goes as a list."""
     compact, pages, loaded, found = {}, {}, {}, []
     for r in requests:
         text = answer(r)
@@ -124,16 +133,19 @@ def answer_round(requests, answer):
             compact[f"T{len(compact) + 1}"] = {"tool": r["tool"], "result": text}
     _SEQ[0] += len(found) + 1
     for n, (r, text) in enumerate(found):
-        handle = f"[buffer:jira_query#f{_SEQ[0] - n}]"
+        handle = f"[buffer:jira_query#f{_SEQ[0] - len(found) + 1 + n if legacy else _SEQ[0] - n}]"
         pages[r["id"]] = handle
         loaded[handle] = text
+    if legacy:
+        _ALL_HANDLES.extend(pages.values())
+        return {"compact_obj": compact or None, "pages": list(_ALL_HANDLES), "loaded": loaded}
     return {"compact_obj": compact or None, "pages": pages, "loaded": loaded}
 
 
 LAST_REPORT = []
 
 
-def run_script(today, active, change=None, max_rounds=40):
+def run_script(today, active, change=None, max_rounds=40, legacy=False, drop_fields=None):
     """The script's outcome and its rounds, answered by the fake coordinator."""
     w = ch.world(active)
     if change:
@@ -150,6 +162,7 @@ def run_script(today, active, change=None, max_rounds=40):
         fake = FakeCoordinator(w2, today, {ad._page_query(ad.page_jql(j))[0]: v for j, v in ref.specs.items()},
                                ch.Sandbox(fake_dir))
         fake.run.active = active
+        fake.drop_fields = dict(drop_fields or {})
         inputs = {"today": today, "engineer_count": 3, "absences": [], "scrum_master": ch.SCRUM_MASTER}
         out, rounds = wr.step(state, inputs=inputs, queries=queries(w2)), []
         while out["status"] == "fetch":
@@ -157,9 +170,89 @@ def run_script(today, active, change=None, max_rounds=40):
                 raise AssertionError(f"more than {max_rounds} rounds")
             rounds.append(out["requests"])
             assert not out["loads"], "the synthetic pages shorten no value"
-            out = wr.step(state, queries=queries(w2), **answer_round(out["requests"], fake.answer))
+            out = wr.step(state, queries=queries(w2), **answer_round(out["requests"], fake.answer, legacy))
         LAST_REPORT[:] = [report]  # the reference report, for the sweep's HTML check
         return expected, out, rounds
+
+
+class SprintPageCheckTest(unittest.TestCase):
+    """A live run once posted 90 SP for 109: one sprint page came back without its story points
+    (the call made without its extra_fields) and nothing noticed. The sprint fetch also asks for
+    ``project``, set on every issue, so a page without it is not used; velocity pages carry the
+    Sprint field, which must name their sprint."""
+
+    JQL = "(project = USHIFT AND sprint = 4242) ORDER BY key DESC"
+    ARGS = {"jql": JQL, "extra_fields": "customfield_10028, customfield_10014, customfield_10470, project"}
+    VELOCITY = {"jql": JQL, "extra_fields": "resolutiondate, customfield_10028, customfield_10470, customfield_10020"}
+    SPRINT = "customfield_10020: Edge Sprint 7 (id 4242, active, board 1, start 2030-01-01, end 2030-01-21)"
+
+    def page(self, *fields):
+        return "Found 1 issues (showing 1):\n  [USHIFT-1] x\n    Type: Task | Status: To Do\n" + "".join(
+            f"    {f}\n" for f in fields)
+
+    def test_the_sprint_fetch_asks_for_the_marker(self):
+        self.assertIn(wr.MARKER_FIELD, ad.EXTRA_FIELDS["sprint_issues"])
+        self.assertIn(wr.MARKER_FIELD, ad.IGNORED_FIELDS)  # never read as data, never a warning
+
+    def test_a_page_without_the_marker_or_of_another_sprint_is_named(self):
+        gap = wr.sprint_page_gap
+        self.assertEqual("", gap(self.ARGS, self.page("customfield_10028: 3.0", "project: MicroShift")))
+        self.assertEqual("USHIFT-1 has no project field: the call was made without its extra_fields",
+                         gap(self.ARGS, self.page()))
+        self.assertEqual("", gap(self.VELOCITY, self.page(self.SPRINT)))
+        self.assertEqual("USHIFT-1 has no customfield_10020 field: the call was made without its extra_fields",
+                         gap(self.VELOCITY, self.page()))
+        self.assertEqual("USHIFT-1's Sprint field does not name sprint 4242: it is another call's page",
+                         gap(self.VELOCITY, self.page(self.SPRINT.replace("4242", "4241"))))
+        cut = (self.SPRINT[:40] + "; +3 more (continues: 40 of 900 characters; the full value is "
+               "[buffer:jira_extra#3]; read the rest with result_page or result_tail)")
+        self.assertEqual("", gap(self.VELOCITY, self.page(cut)))  # a value not shown whole is not judged
+        rejected = "Invalid extra_fields entries: project. Use Jira field IDs.\n" + self.page()
+        self.assertEqual("", gap(self.ARGS, rejected))  # the adapter makes the fetch incomplete
+        self.assertEqual("", gap({"jql": self.JQL}, self.page()))  # no marker asked for
+        self.assertEqual("", gap(dict(self.ARGS, jql="project = USHIFT AND sprint is EMPTY"), self.page()))
+
+    def test_a_page_dropped_once_is_asked_again_and_the_report_is_the_same(self):
+        expected, got, _ = run_script(ch.day(14, 2), 14, drop_fields={"sprint_issues": 1})
+        got.pop("html", None)
+        self.assertEqual("report", expected["status"])
+        self.assertEqual(expected, got)
+
+    def test_a_page_dropped_every_time_is_not_posted_with_the_reason(self):
+        expected, got, _ = run_script(ch.day(14, 2), 14, drop_fields={"sprint_issues": 9})
+        self.assertEqual("incomplete", got["status"])
+        self.assertRegex(got["text"], r"^Weekly health report not posted: round \d+: the page given for request "
+                                      r"r\d+\.\d+ is not its answer \(TEST-\d+ has no project field")
+
+    def test_a_velocity_page_without_its_fields_is_caught_too(self):
+        expected, got, _ = run_script(ch.day(14, 2), 14, drop_fields={"velocity_13": 1})
+        got.pop("html", None)
+        self.assertEqual(expected, got)
+
+
+class LegacyPageListTest(unittest.TestCase):
+    """For up to 30 minutes after a merge chai-bot may still run the cached skill from before the
+    request-ID mapping against the new scripts: its page list is filed as before."""
+
+    def test_a_pre_mapping_skill_copy_still_posts_the_same_report(self):
+        for today, active in ((ch.day(14, 2), 14), (ch.day(15, 2), 15)):
+            with self.subTest(today=today):
+                expected, got, _ = run_script(today, active, legacy=True)
+                got.pop("html", None)
+                self.assertEqual("report", expected["status"])
+                self.assertEqual(expected, got)
+
+    def test_a_list_with_a_page_left_out_asks_for_the_round_again(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d))
+        wr.new_round(d, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1)])
+        with self.assertRaises(wr.StateError) as err:
+            wr.load_round(d, None, {"[buffer:jira_query#f3]": "x"}, ["[buffer:jira_query#f3]", "[object:compact#0]"])
+        self.assertIn("1 new query_jira page(s) were loaded, 2 were requested", str(err.exception))
+        wr.load_round(d, None, {"[buffer:jira_query#f5]": "A", "[buffer:jira_query#f6]": "B"},
+                      ["[buffer:jira_query#f3]", "[buffer:jira_query#f6]", "[buffer:jira_query#f5]"])
+        answers = wr.Answers(d)
+        self.assertEqual(["A", "B"], [answers.get(wr.request_key("query_jira", {"jql": j}, 1)) for j in "ab"])
 
 
 class SameReportTest(unittest.TestCase):

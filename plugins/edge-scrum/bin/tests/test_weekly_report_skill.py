@@ -130,8 +130,8 @@ class SkillCodeTest(unittest.TestCase):
         self.assertEqual({"status", "round", "redo", "requests", "loads", "stored", "next"}, set(printed[-1]))
         pages = sum(r["tool"] == "query_jira" for r in out["requests"])
         self.assertEqual(f"make the {len(out['requests'])} call(s) in order, one at a time, then compact, then "
-                         f"sandbox_exec; PAGES needs the result_id of each of the {pages} query_jira call(s) that "
-                         "found issues", printed[-1]["next"])
+                         f"sandbox_exec; PAGES maps each of the {pages} query_jira request(s) to its result_id "
+                         "(leave out a request whose call returned no result_id)", printed[-1]["next"])
         self.assertEqual(labels, [printed[-1]["stored"]])
 
     def test_each_step_is_stored_under_its_own_label(self):

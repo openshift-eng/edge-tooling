@@ -190,10 +190,51 @@ def _compact_dict(rnd, compact_obj):
     return compact_obj
 
 
+_SPRINT_EQ = re.compile(r"\bsprint\s*=\s*(\d+)\b", re.I)
+SPRINT_FIELD = "customfield_10020"
+MARKER_FIELD = "project"
+
+
+def sprint_page_gap(args, text):
+    """Why a query_jira page cannot be the answer to a ``sprint = <id>`` request ("" when it
+    can, or when the request is not one). The request's extra_fields name a field Jira sets on
+    every issue: ``project`` (short, never stored) or, failing that, the Sprint field. An issue
+    without that field's line means the call was made without the request's extra_fields (so
+    its story points are missing too), or the page is another call's. A Sprint value shown whole
+    must also name the sprint. A field query_jira rejected is the adapter's (the fetch is then
+    incomplete)."""
+    m = _SPRINT_EQ.search(str(args.get("jql") or ""))
+    asked = [f.strip() for f in str(args.get("extra_fields") or "").split(",")]
+    marker = MARKER_FIELD if MARKER_FIELD in asked else SPRINT_FIELD if SPRINT_FIELD in asked else None
+    if not m or not marker:
+        return ""
+    lines = str(text or "").splitlines()
+    if any(marker in ln for ln in lines if ln.strip().startswith("Invalid extra_fields entries")):
+        return ""
+    sprint_id, key, seen = m.group(1), None, True
+    for line in lines + ["  [END-0] "]:
+        block = _BLOCK_KEY.match(line)
+        if block:
+            if key and not seen:
+                return f"{key} has no {marker} field: the call was made without its extra_fields"
+            key, seen = block.group(1), False
+            continue
+        field = _FIELD_LINE.match(line)
+        if not (key and field and field.group(2) == marker and field.group(3).strip()):
+            continue
+        seen = True
+        value = field.group(3)
+        if marker == SPRINT_FIELD and not (re.search(rf"\bid {sprint_id}\b", value) or _STORED_NOTE.search(value)
+                                           or _POINTER_NOTE.search(value)):
+            return f"{key}'s Sprint field does not name sprint {sprint_id}: it is another call's page"
+    return ""
+
+
 def _file_pages(state_dir, state, rnd, pages, loaded, answers, packed=()):
     """File each query_jira page under its request. ``pages`` maps each query_jira request's id to
     the result_id its call returned (the coordinator writes it from its own calls, so call order
-    and timing do not matter). Every request that found issues needs one result_id, all different
+    and timing do not matter). A list (a skill copy from before the mapping) is filed as before:
+    the handles numbered above every earlier round's, in call order. Every request that found issues needs one result_id, all different
     and newer than every earlier round's (and than a failed attempt of this round). Anything else
     is a call left out, added or mismatched: :class:`StateError`, and the round is asked again,
     never guessed. (A page that does not honor its ``key <`` bound is caught by the paging check,
@@ -213,8 +254,18 @@ def _file_pages(state_dir, state, rnd, pages, loaded, answers, packed=()):
         with open(os.path.join(answers, name), "w", encoding="utf-8") as fh:
             fh.write(text)
         state["answers"][req["key"]] = name
-    mapping = {str(k).strip(): str(v or "").strip() for k, v in (pages or {}).items()} if isinstance(pages, dict) else {}
     floor = max(state.get("last_page_seq", -1), rnd.get("page_floor", -1))
+    if not (isinstance(pages, (list, tuple)) and pages):
+        mapping = {str(k).strip(): str(v or "").strip() for k, v in pages.items()} if isinstance(pages, dict) else {}
+    else:
+        # A skill copy from before the request-ID mapping (chai-bot caches a skill for up to 30
+        # minutes, the scripts are fetched fresh) passes every stored result ID as a list: its
+        # pages are the handles numbered above every earlier round's, in call order.
+        new = [h for h in page_handles(pages) if int(_PAGE_HANDLE.match(h).group(1)) > floor]
+        if len(new) != len(reqs):
+            raise StateError(f"round {rnd['round']}: {len(new)} new query_jira page(s) were loaded, "
+                             f"{len(reqs)} were requested")
+        mapping = {req["id"]: handle for req, handle in zip(reqs, new, strict=True)}
     chosen, seqs = [], {}
     for req in reqs:
         handle = mapping.get(req["id"], "")
@@ -232,6 +283,10 @@ def _file_pages(state_dir, state, rnd, pages, loaded, answers, packed=()):
     for req, handle in chosen:
         got = json.loads(_loaded_answer(loaded, handle))
         if "value" in got:
+            why = sprint_page_gap(req["args"], got["value"])
+            if why:  # load_round records this attempt's pages as the floor: a redo takes only newer ones
+                raise StateError(f"round {rnd['round']}: the page given for request {req['id']} is not its "
+                                 f"answer ({why})")
             texts[req["id"]] = got["value"]
         else:
             texts[req["id"]] = json.dumps({"error": f"query_jira result {handle} could not be loaded: {got.get('error')}"})

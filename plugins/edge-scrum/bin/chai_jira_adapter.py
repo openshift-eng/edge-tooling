@@ -131,8 +131,9 @@ CUSTOM_FIELDS = {
     "customfield_10018",  # Parent Link
     "customfield_10021",  # Flagged (no line when unset; skipped signal when rejected)
 }
-# issuelinks: query_jira prints "(set, but ... cannot render ...)"; url: the issue's browse link.
-IGNORED_FIELDS = {"issuelinks", "url"}
+# issuelinks: query_jira prints "(set, but ... cannot render ...)"; url: the issue's browse link;
+# project: the sprint fetch's marker that its extra_fields were applied (weekly_report_files).
+IGNORED_FIELDS = {"issuelinks", "url", "project"}
 LIST_FIELDS = {"components": "components", "labels": "labels", "fix versions": "fixVersions",
                "fixversions": "fixVersions", "fix version": "fixVersions"}
 # Labels that may share a line with others (`` | ``-separated); see _segments.
@@ -1293,7 +1294,9 @@ EXTRA_FIELDS = {
     "epic_issue_counts": (),
     "bugs": (),
     "spikes": (),
-    "sprint_issues": ("customfield_10028", "customfield_10014", "customfield_10470"),
+    # "project" is always set and short: the script checks every issue of each page has it, so a
+    # page made without these fields (no story points either) is never used. Not read as data.
+    "sprint_issues": ("customfield_10028", "customfield_10014", "customfield_10470", "project"),
     "sprint_blocked": (),
     "blocks": (),
     "velocity": ("resolutiondate", "customfield_10028", "customfield_10470", "customfield_10020"),

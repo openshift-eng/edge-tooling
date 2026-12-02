@@ -92,7 +92,8 @@ def save(out):
         summary["next"] = (f"make the {n} call(s) in order, one at a time, then compact, then sandbox_exec"
                            if n else "no calls and no compact: sandbox_exec with the loads")
         if out.get("pages"):
-            summary["next"] += f"; PAGES needs the result_id of each of the {out['pages']} query_jira call(s) that found issues"
+            summary["next"] += (f"; PAGES maps each of the {out['pages']} query_jira request(s) to its result_id "
+                                "(leave out a request whose call returned no result_id)")
     if out.get("redo"):
         summary["why"] = str(out["redo"])[:300]
     if page:
@@ -191,9 +192,11 @@ or, when it has no requests, only `sandbox_exec` with the loads.
 
 If the printed line says `"redo": true`, the round's results did not match its requests (a
 call was left out, added or made for another tool, a `query_jira` request has no `result_id`
-in `PAGES`, or a failed `query_jira` call cannot be matched); the printed `why` says which. Fix
-that, then make **all** of the round's calls again, in order, then `compact` and the
-`sandbox_exec` above. The script asks for a round again at most twice.
+in `PAGES`, a page is not its request's answer (made without the request's `extra_fields`, or
+another call's page), or a failed `query_jira` call cannot be matched); the printed `why` says
+which. Fix that, then make **all** of the round's calls again, in order, with exactly their
+arguments, then `compact` and the `sandbox_exec` above. The script asks for a round again at
+most twice.
 
 ## 4. The result
 
