@@ -587,9 +587,31 @@ class CheckinTest(unittest.TestCase):
         text = next(r["text"] for r in run_checkin(cw, max_rounds=40)[0]["replies"] if r["kind"] == "not_started")
         self.assertLessEqual(len(text), wr.cr.REPLY_CHARS)
         shown = sum(1 for line in text.splitlines() if line.startswith("    ◦ "))
-        omitted = int(re.search(r"… \+(\d+) more not shown", text).group(1))
+        omitted = int(re.search(r"… \+(\d+) more issues not shown", text).group(1))
         self.assertEqual(801, shown + omitted)  # every not-started issue is shown or counted
         self.assertTrue(text.endswith(f"see the <{wr.CHECKIN_BOARD}|OpenShift Edge board>"))
+
+    def test_a_cut_counts_issues_not_owner_lines(self):
+        line = "x" * 1000
+        rows = []
+        for n in range(30):  # 30 owners with 2 issues each: 60 issues on 90 lines
+            rows += [(f"• Owner {n}", 0), (f"    ◦ A-{n} {line}", 1), (f"    ◦ B-{n} {line}", 1)]
+        text = wr.checkin_bounded("*Title*", rows)
+        self.assertLessEqual(len(text), wr.cr.REPLY_CHARS)
+        body = text.splitlines()[1:-1]
+        self.assertTrue(body[-1].startswith("    ◦ "))  # never ends on an owner's name with no issues
+        shown = sum(1 for ln in body if ln.startswith("    ◦ "))
+        omitted = int(re.search(r"… \+(\d+) more issues not shown", text).group(1))
+        self.assertEqual(60, shown + omitted)
+
+    def test_a_cut_line_counts_every_issue_it_names(self):
+        rows = [(f"• Owner {n}: {'k' * 3000} ({n + 1})", n + 1) for n in range(20)]  # carrying over: 210 issues
+        text = wr.checkin_bounded("*Carrying over*", rows)
+        kept = len(text.splitlines()) - 2
+        self.assertEqual(f"… +{sum(range(kept + 1, 21))} more issues not shown",
+                         text.splitlines()[-1].split(" (Slack")[0])
+        self.assertEqual("*T*\n• a", wr.checkin_bounded("*T*", [("• a", 1)]))  # short: unchanged
+        self.assertIn("… +1 more issue not shown", wr.checkin_bounded("*T*", [("x" * 40000, 1)]))
 
     def test_long_summaries_are_cut_on_one_line(self):
         cw = checkin_world()

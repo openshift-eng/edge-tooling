@@ -1393,20 +1393,26 @@ def create_meta_components(text):
     return names or None
 
 
-def checkin_bounded(text):
-    """A check-in reply within Slack's message limit: cut at a line, ending with how many issue lines
-    were left out and a link to the board where they are."""
+def checkin_bounded(title, rows):
+    """A check-in reply within Slack's message limit. ``rows`` are ``(line, issues)`` pairs: each
+    line below the title and how many issues it names (0 for an owner's name line). When the reply
+    is too long it is cut at a line, an owner's name left with none of their issues is dropped, and
+    it ends with how many issues were left out and a link to the board where they are."""
+    text = "\n".join([title] + [line for line, _ in rows])
     if len(text) <= cr.REPLY_CHARS:
         return text
-    lines, kept, size = text.splitlines(), [], 0
-    for line in lines:
+    kept, size = [], len(title) + 1
+    for line, issues in rows:
         if size + len(line) + 1 > cr.REPLY_CHARS - 200:
             break
-        kept.append(line)
+        kept.append((line, issues))
         size += len(line) + 1
-    omitted = sum(1 for line in lines[len(kept):] if line.startswith(("• ", "    ◦ ")))
-    return "\n".join(kept + [f"… +{omitted} more not shown (Slack's message limit): see the "
-                              f"<{CHECKIN_BOARD}|OpenShift Edge board>"])
+    while kept and not kept[-1][1]:  # an owner's name with none of their issues under it
+        kept.pop()
+    omitted = sum(issues for _, issues in rows) - sum(issues for _, issues in kept)
+    return "\n".join([title] + [line for line, _ in kept]
+                     + [f"… +{omitted} more {'issue' if omitted == 1 else 'issues'} not shown (Slack's message "
+                        f"limit): see the <{CHECKIN_BOARD}|OpenShift Edge board>"])
 
 
 def link(key):
@@ -1648,14 +1654,14 @@ class CheckinEngine(Engine):
             text = " ".join(str(i.get("summary") or "").split())
             return slack_text(text if len(text) <= SUMMARY_CHARS else text[:SUMMARY_CHARS - 1].rstrip() + "…")
 
-        def by_owner(items, line):  # • owner, then their issues below; most issues first
+        def by_owner(items, line):  # • owner, then their issues below; most issues first: (line, issues) rows
             groups = {}
             for i in items:
                 groups.setdefault(owner(i), []).append(i)
             out = []
             for who, its in sorted(groups.items(), key=lambda kv: (-len(kv[1]), str(kv[0]).casefold())):
-                out.append(f"• {who}")
-                out += [f"    ◦ {line(i)}" for i in its]
+                out.append((f"• {who}", 0))
+                out += [(f"    ◦ {line(i)}", 1) for i in its]
             return out
 
         # The replies that need a click come first, one message each (a click replaces all of a
@@ -1667,20 +1673,21 @@ class CheckinEngine(Engine):
                             "text": f":white_check_mark: *Looks done: confirm to close* · {link(i['key'])} {short(i)}, "
                                     f"{owner(i)}\n{n} linked code pull request{'s' if n != 1 else ''} merged · child "
                                     "issues done · no open blockers · if nobody clicks, it stays open"})
+        # Every reply below is one Slack message (40,000 characters at most): checkin_bounded.
         if not_started:  # one reply, no buttons: no click already means carry over
-            replies.append({"kind": "not_started", "buttons": [], "text": "\n".join([
+            replies.append({"kind": "not_started", "buttons": [], "text": checkin_bounded(
                 f":hourglass_flowing_sand: *Not started ({len(not_started)})*: they carry over to the next sprint; "
                 "to move one to the backlog, change it in Jira (nothing was changed)",
-                *by_owner(not_started, lambda i: f"{link(i['key'])} {short(i)}")])})
+                by_owner(not_started, lambda i: f"{link(i['key'])} {short(i)}"))})
         if not_checked:
-            replies.append({"kind": "not_checked", "buttons": [], "text": "\n".join(
-                [f":grey_question: *Not checked ({len(not_checked)})*: their status could not be verified",
-                 ", ".join(link(i["key"]) for i in not_checked)])})
+            replies.append({"kind": "not_checked", "buttons": [], "text": checkin_bounded(
+                f":grey_question: *Not checked ({len(not_checked)})*: their status could not be verified",
+                [(", ".join(link(i["key"]) for i in not_checked), len(not_checked))])})
         if no_sprint:
-            replies.append({"kind": "no_open_sprint", "buttons": [], "text": "\n".join([
+            replies.append({"kind": "no_open_sprint", "buttons": [], "text": checkin_bounded(
                 f":warning: *In progress but in no open sprint ({len(no_sprint)})*: add each to the next sprint, "
                 "move it back, or close it (nothing was changed)",
-                *by_owner(no_sprint, lambda i: f"{link(i['key'])} {short(i)} ({status(i)})")])})
+                by_owner(no_sprint, lambda i: f"{link(i['key'])} {short(i)} ({status(i)})"))})
         if carrying:
             groups = {}
             for i in carrying:
@@ -1689,16 +1696,14 @@ class CheckinEngine(Engine):
             for who, keys in sorted(groups.items(), key=lambda kv: (-len(kv[1]), str(kv[0]).casefold())):
                 shown = ", ".join(link(k) for k in keys[:CARRY_KEYS])
                 more = f", +{len(keys) - CARRY_KEYS} more" if len(keys) > CARRY_KEYS else ""
-                lines.append(f"• {who}: {shown}{more} ({len(keys)})")
-            replies.append({"kind": "carrying_over", "buttons": [], "text": "\n".join(
-                [f":repeat: *Carrying over ({len(carrying)})*: re-point the remaining work and comment why", *lines])})
+                lines.append((f"• {who}: {shown}{more} ({len(keys)})", len(keys)))
+            replies.append({"kind": "carrying_over", "buttons": [], "text": checkin_bounded(
+                f":repeat: *Carrying over ({len(carrying)})*: re-point the remaining work and comment why", lines)})
         if unassigned:
-            replies.append({"kind": "unassigned", "buttons": [], "text": "\n".join([
+            replies.append({"kind": "unassigned", "buttons": [], "text": checkin_bounded(
                 f":bust_in_silhouette: *Unassigned ({len(unassigned)})*: for a manager to assign or move "
                 "(nothing was changed)",
-                *(f"• {link(i['key'])} {short(i)} ({status(i)})" for i in unassigned)])})
-        for r in replies:  # each reply is one Slack message (40,000 characters at most)
-            r["text"] = checkin_bounded(r["text"])
+                [(f"• {link(i['key'])} {short(i)} ({status(i)})", 1) for i in unassigned])})
         counts = {"look done": len(looks_done), "not started": len(not_started), "carrying over": len(carrying),
                   "in progress with no sprint": len(no_sprint), "unassigned": len(unassigned)}
         candidates = {
