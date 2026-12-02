@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Tests for the analyze-stage validation and correction loop.
+
+Zero-dependency (stdlib unittest + importlib + tempfile). Run with:
+
+    python3 plugins/microshift-ci/scripts/tests/test_run_doctor_analysis.py
+
+Covers _analyze_single_job with a fake harness: only validated RCA output
+may be saved, invalid output is corrected by resuming the same session, and
+corrections are bounded by MAX_CORRECTION_ATTEMPTS and the stage timeout.
+"""
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPT = Path(__file__).resolve().parents[3] / "shared" / "scripts" / "run-doctor.py"
+SPEC = importlib.util.spec_from_file_location("run_doctor_under_test", SCRIPT)
+run_doctor = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(run_doctor)
+
+
+class FakeResult:
+    def __init__(self, status="completed", final_text=None,
+                 session_id="ses_fake", stats=None, error=None):
+        self.status = status
+        self.final_text = final_text
+        self.session_id = session_id
+        self.stats = stats or {}
+        self.error = error
+
+
+class FakeHarness:
+    name = "fake"
+    executable = "fake"
+
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.resumes = []
+        self.starts = 0
+        self.start_arguments = None
+
+    def available(self):
+        return True
+
+    def start(self, prompt, system_prompt, log_path, max_turns, timeout,
+              add_dirs=None):
+        self.starts += 1
+        self.start_arguments = {"prompt": prompt, "add_dirs": add_dirs}
+        return self.responses.pop(0)
+
+    def resume(self, session_id, message, log_path, max_turns, timeout,
+               add_dirs=None, system_prompt=None):
+        self.resumes.append(
+            {"session_id": session_id, "message": message, "timeout": timeout,
+             "system_prompt": system_prompt})
+        return self.responses.pop(0)
+
+
+def valid_rca_text(evidence_path):
+    """JSON text of a one-entry RCA array that passes validate_message."""
+    entry = {
+        "severity": 3,
+        "stack_layer": "deploy phase",
+        "step_name": "ipi-install",
+        "error_signature": "install timed out",
+        "root_cause": "cluster operators never went available",
+        "raw_error": "timed out waiting for the condition",
+        "infrastructure_failure": False,
+        "job_url": "https://prow.example/job/123",
+        "job_name": "periodic-ci-example",
+        "release": "4.20",
+        "remediation": "retry the install",
+        "finished": "2026-08-13T00:00:00Z",
+        "confidence": "high",
+        "analysis_gaps": [],
+        "scenarios": [],
+        "causal_chain": [
+            {
+                "cause": "install timed out",
+                "evidence": "{}:1".format(evidence_path),
+                "quote": "timed out waiting for the condition",
+            }
+        ],
+    }
+    return json.dumps([entry], indent=2)
+
+
+INVALID_RCA_TEXT = json.dumps([{"foo": "bar"}])
+
+
+class AnalyzeSingleJobTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(self._tmp.name)
+        self.logs_dir = tmp / "logs"
+        self.logs_dir.mkdir()
+        self.workdir = tmp / "workdir"
+        (self.workdir / "jobs").mkdir(parents=True)
+        evidence = tmp / "build-log.txt"
+        evidence.write_text("timed out waiting for the condition\n")
+        self.valid_text = valid_rca_text(evidence)
+        self.job_info = {
+            "label": "4.20/123",
+            "release": "4.20",
+            "artifacts_dir": str(tmp / "artifacts" / "123"),
+            "job_url": "https://prow.example/job/123",
+            "job_name": "periodic-ci-example-4.20",
+            "build_id": "123",
+            "log_name": "prow-job-analyzer-4.20-123.log",
+            "output_name": "release-4.20-job-0-123.json",
+            "graphs_dir": None,
+            "source_dir": None,
+            "is_pr": False,
+        }
+        self.output_path = self.workdir / "jobs" / self.job_info["output_name"]
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_analysis(self, harness):
+        return run_doctor._analyze_single_job(
+            job_info=self.job_info,
+            harness=harness,
+            agent_system_prompt="analyzer system prompt",
+            logs_dir=str(self.logs_dir),
+            workdir=str(self.workdir),
+        )
+
+    def test_valid_output_saved_without_corrections(self):
+        harness = FakeHarness([
+            FakeResult(final_text=self.valid_text,
+                       stats={"cost_usd": 0.4, "duration_ms": 500,
+                              "num_turns": 6}),
+        ])
+        saved, output_path, errors, stats = self.run_analysis(harness)
+        self.assertTrue(saved)
+        self.assertEqual(output_path, str(self.output_path))
+        self.assertEqual(errors, [])
+        self.assertEqual(harness.starts, 1)
+        self.assertEqual(harness.resumes, [])
+        self.assertEqual(stats["correction_attempts"], 0)
+        self.assertEqual(stats["cost_usd"], 0.4)
+        self.assertEqual(stats["num_turns"], 6)
+        saved_data = json.loads(self.output_path.read_text())
+        self.assertEqual(saved_data[0]["error_signature"], "install timed out")
+
+    def test_invalid_output_corrected_via_session_resume(self):
+        harness = FakeHarness([
+            FakeResult(final_text=INVALID_RCA_TEXT,
+                       stats={"cost_usd": 0.1, "num_turns": 4}),
+            FakeResult(final_text=self.valid_text,
+                       stats={"cost_usd": 0.2, "num_turns": 3}),
+        ])
+        saved, output_path, errors, stats = self.run_analysis(harness)
+        self.assertTrue(saved)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(harness.resumes), 1)
+        resume = harness.resumes[0]
+        self.assertEqual(resume["session_id"], "ses_fake")
+        self.assertIn("RCA output validation failed", resume["message"])
+        self.assertIn("missing required fields", resume["message"])
+        self.assertEqual(resume["system_prompt"], "analyzer system prompt")
+        self.assertEqual(stats["correction_attempts"], 1)
+        self.assertAlmostEqual(stats["cost_usd"], 0.3)
+        self.assertEqual(stats["num_turns"], 7)
+
+    def test_claude_cumulative_correction_cost_is_not_added_twice(self):
+        harness = FakeHarness([
+            FakeResult(final_text=INVALID_RCA_TEXT,
+                       stats={"cost_usd": 0.5, "cost_is_cumulative": True}),
+            FakeResult(final_text=self.valid_text,
+                       stats={"cost_usd": 0.75, "cost_is_cumulative": True}),
+        ])
+        saved, _, errors, stats = self.run_analysis(harness)
+        self.assertTrue(saved)
+        self.assertEqual(errors, [])
+        self.assertEqual(stats["cost_usd"], 0.75)
+
+    def test_cumulative_cost_survives_zeroed_timeout_counters(self):
+        stats = {"cost_usd": 0.5}
+        run_doctor._merge_session_stats(
+            stats, {"cost_usd": 0, "cost_is_cumulative": True})
+        self.assertEqual(stats["cost_usd"], 0.5)
+
+    def test_relative_investigation_paths_are_resolved_before_launch(self):
+        harness = FakeHarness([FakeResult(final_text=self.valid_text)])
+        for key in ("artifacts_dir", "graphs_dir", "source_dir"):
+            self.job_info[key] = "work/" + key
+        saved, _, _, _ = self.run_analysis(harness)
+        self.assertTrue(saved)
+        expected = [str(Path("work", key).resolve())
+                    for key in ("artifacts_dir", "graphs_dir", "source_dir")]
+        self.assertEqual(harness.start_arguments["add_dirs"], expected)
+        for path in expected:
+            self.assertIn(path, harness.start_arguments["prompt"])
+        self.assertEqual(self.job_info["artifacts_dir"], "work/artifacts_dir")
+
+    def test_correction_exhaustion_does_not_save(self):
+        harness = FakeHarness(
+            [FakeResult(final_text=INVALID_RCA_TEXT)]
+            + [FakeResult(final_text=INVALID_RCA_TEXT)
+               for _ in range(run_doctor.MAX_CORRECTION_ATTEMPTS)])
+        saved, output_path, errors, stats = self.run_analysis(harness)
+        self.assertFalse(saved)
+        self.assertIsNone(output_path)
+        self.assertFalse(self.output_path.exists())
+        self.assertEqual(len(harness.resumes), run_doctor.MAX_CORRECTION_ATTEMPTS)
+        self.assertEqual(stats["correction_attempts"],
+                         run_doctor.MAX_CORRECTION_ATTEMPTS)
+        joined = "\n".join(errors)
+        self.assertIn("validation still failing after", joined)
+        self.assertIn("missing required fields", joined)
+
+    def test_timeout_with_valid_text_saves_with_warning(self):
+        harness = FakeHarness([
+            FakeResult(status="timeout", final_text=self.valid_text),
+        ])
+        saved, _, errors, stats = self.run_analysis(harness)
+        self.assertTrue(saved)
+        self.assertEqual(errors, ["Timed out after 2700s"])
+        self.assertEqual(harness.resumes, [])
+        self.assertTrue(self.output_path.exists())
+
+    def test_timeout_with_invalid_text_does_not_save_or_resume(self):
+        harness = FakeHarness([
+            FakeResult(status="timeout", final_text=INVALID_RCA_TEXT),
+        ])
+        saved, _, errors, _ = self.run_analysis(harness)
+        self.assertFalse(saved)
+        self.assertFalse(self.output_path.exists())
+        self.assertEqual(harness.resumes, [])
+        joined = "\n".join(errors)
+        self.assertIn("Timed out after 2700s", joined)
+        self.assertIn("missing required fields", joined)
+
+    def test_missing_session_id_disables_corrections(self):
+        harness = FakeHarness([
+            FakeResult(final_text=INVALID_RCA_TEXT, session_id=None),
+        ])
+        saved, _, errors, _ = self.run_analysis(harness)
+        self.assertFalse(saved)
+        self.assertFalse(self.output_path.exists())
+        self.assertEqual(harness.resumes, [])
+        joined = "\n".join(errors)
+        self.assertIn("session could not be resumed for corrections", joined)
+        self.assertIn("missing required fields", joined)
+
+    def test_missing_text_triggers_resume_prompt(self):
+        harness = FakeHarness([
+            FakeResult(final_text=None),
+            FakeResult(final_text=self.valid_text),
+        ])
+        saved, _, errors, _ = self.run_analysis(harness)
+        self.assertTrue(saved)
+        self.assertEqual(len(harness.resumes), 1)
+        self.assertIn("No assistant response was captured",
+                      harness.resumes[0]["message"])
+
+    def test_failed_exit_with_valid_text_saves_with_note(self):
+        harness = FakeHarness([
+            FakeResult(status="failed", final_text=self.valid_text,
+                       stats={"exit_code": 3}, error=None),
+        ])
+        saved, _, errors, _ = self.run_analysis(harness)
+        self.assertTrue(saved)
+        self.assertEqual(errors, ["harness exited with code 3"])
+
+    def test_existing_output_is_reused_without_harness(self):
+        self.output_path.write_text("[]")
+        harness = FakeHarness([])
+        saved, output_path, errors, stats = self.run_analysis(harness)
+        self.assertTrue(saved)
+        self.assertEqual(output_path, str(self.output_path))
+        self.assertEqual(errors, [])
+        self.assertEqual(harness.starts, 0)
+        self.assertEqual(stats["correction_attempts"], 0)
+
+
+class ParseArgsTests(unittest.TestCase):
+    def run_script(self, *extra):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "--releases", "main",
+             "--workdir", "/tmp/unused"] + list(extra),
+            capture_output=True, text=True)
+
+    def test_harness_and_model_are_required(self):
+        proc = self.run_script()
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--harness", proc.stderr)
+        self.assertIn("--model", proc.stderr)
+
+    def test_harness_must_be_known(self):
+        proc = self.run_script("--harness", "bogus", "--model", "m")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("invalid choice", proc.stderr)
+
+    def test_deterministic_stages_do_not_require_harness_or_model(self):
+        with mock.patch.object(sys, "argv", [
+            str(SCRIPT), "--releases", "main", "--workdir", "work",
+            "--stages", "prepare,graphs,bugs,finalize",
+        ]):
+            args = run_doctor.parse_args()
+        self.assertIsNone(args.harness)
+        self.assertIsNone(args.model)
+
+    def test_explicit_analyze_stage_requires_harness_and_model(self):
+        proc = self.run_script("--stages", "analyze,finalize")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--harness", proc.stderr)
+        self.assertIn("--model", proc.stderr)
+
+    def test_pipeline_resolves_workdir_without_creating_unused_harness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            relative = os.path.relpath(tmp)
+            with mock.patch.object(sys, "argv", [
+                str(SCRIPT), "--releases", "main", "--workdir", str(relative),
+                "--stages", "finalize",
+            ]):
+                args = run_doctor.parse_args()
+            with mock.patch.object(run_doctor, "detect_component",
+                                   return_value="microshift"), \
+                    mock.patch.object(run_doctor, "detect_plugin_dir",
+                                      return_value=str(SCRIPT.parent)), \
+                    mock.patch.object(run_doctor, "create_harness") as create:
+                pipeline = run_doctor.DoctorPipeline(args)
+            self.assertEqual(pipeline.workdir, Path(tmp))
+            self.assertIsNone(pipeline.harness)
+            create.assert_not_called()
+
+
+class CostRecoveryTests(unittest.TestCase):
+    def test_log_recovery_matches_cumulative_claude_cost(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "claude.log"
+            path.write_text("\n".join(
+                json.dumps({"type": "result", "total_cost_usd": cost})
+                for cost in (0.5, 0.75, 0)) + "\n")
+            pipeline = run_doctor.DoctorPipeline.__new__(run_doctor.DoctorPipeline)
+            self.assertEqual(pipeline.extract_cost(path)["cost_usd"], 0.75)
+
+    def test_older_claude_log_recovery_adds_per_invocation_costs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "claude.log"
+            records = []
+            for cost in (0.5, 0.25):
+                records.extend([
+                    {"type": "system", "subtype": "init",
+                     "claude_code_version": "2.1.276"},
+                    {"type": "result", "total_cost_usd": cost},
+                ])
+            path.write_text("\n".join(map(json.dumps, records)) + "\n")
+            pipeline = run_doctor.DoctorPipeline.__new__(run_doctor.DoctorPipeline)
+            self.assertEqual(pipeline.extract_cost(path)["cost_usd"], 0.75)
+
+    def test_opencode_step_costs_remain_additive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "opencode.log"
+            path.write_text("\n".join(
+                json.dumps({"type": "step_finish", "part": {"cost": cost}})
+                for cost in (0.5, 0.25)) + "\n")
+            pipeline = run_doctor.DoctorPipeline.__new__(run_doctor.DoctorPipeline)
+            self.assertEqual(pipeline.extract_cost(path)["cost_usd"], 0.75)
+
+
+if __name__ == "__main__":
+    unittest.main()
