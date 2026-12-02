@@ -12,6 +12,21 @@ validated on HPE ProLiant e920t, OCP 4.22.0-rc.3), TNA project experience
 (arbiter backup work, TNFNodeOffline timing). Items marked **unverified**
 need confirmation against the current repos before use.
 
+## Traceability Convention (ADR 0025 draft)
+
+- **Ginkgo**: `Label("<TICKET>", "ac-<n>")` on the `It()` spec —
+  `g.It("should recover API after peer fencing [sig-node]", Label("ocpedge-3272", "ac-1"), func() {...})`.
+  Labels are machine-readable and `--label-filter=<ticket>` gives targeted
+  runs. Titles carry intent BDD-style ("should ...") or "Verify that ...".
+  Titles must NOT carry Fulfills text — tags are already crowded
+- **Shell verification scripts**: checks are the quoted names passed to
+  `pass`/`fail`; each script gets a sibling manifest
+  `<script>.trace.json` (`{"checks": {"<name>": {"ticket": ..., "ac": ...}}}`)
+  validated bidirectionally by `check_tests.py` — a manifest entry with no
+  script check fails, a script check with no manifest entry warns. The
+  script's leading comment block states what the script verifies (C1)
+- **Robot** (for reference): `Fulfills <TICKET> AC #n` in `[Documentation]`
+
 ## Framework (per feature domain — corrected 2026-12-01, first run)
 
 The test vehicle depends on the feature domain within TNF/TNA:

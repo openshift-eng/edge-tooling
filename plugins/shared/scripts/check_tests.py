@@ -43,13 +43,14 @@ JIRA_KEY = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
 class Test:
     """Framework-neutral representation of one test case."""
 
-    def __init__(self, name, doc, tags, markers, file, line):
+    def __init__(self, name, doc, tags, markers, file, line, kind="robot"):
         self.name = name          # test title
         self.doc = doc            # documentation text ('' if none)
         self.tags = tags          # list of tags
         self.markers = markers    # list of (ticket, ac_number) traceability markers
         self.file = file
         self.line = line
+        self.kind = kind          # robot | ginkgo | shell
 
     @property
     def location(self):
@@ -142,6 +143,7 @@ def extract_ginkgo(path):
     tests = []
     with open(path, encoding="utf-8") as fh:
         lines = fh.readlines()
+    joined = "\n".join(re.sub(r"//.*", "", l) for l in lines)
     for lineno, line in enumerate(lines):
         # Strip line comments before matching, so commented-out It()
         # declarations are not counted as tests
@@ -149,15 +151,80 @@ def extract_ginkgo(path):
         for m in GINKGO_IT.finditer(code):
             title = m.group(1).encode().decode("unicode_escape")
             tags = re.findall(r"\[([^\]]+)\]", title)
-            # Item 12: markers may live in the comment line directly above
-            # the It() call — extract from that text, don't strip it
-            preceding = lines[lineno - 1] if lineno > 0 else ""
-            markers = _markers_from_text(title) or _markers_from_text(preceding)
-            tests.append(Test(title, "", tags, markers, path, lineno + 1))
+            # Traceability convention (ADR 0025): Label("<ticket>", "ac-<n>")
+            # on the It() spec. Labels may sit on continuation lines, so
+            # scan from the It( to the start of its function body.
+            start = m.start()
+            # take the text from this It( up to 'func(' in the joined code
+            it_at = joined.find(code[start:start+len(title)+8])
+            func_at = joined.find("func(", it_at)
+            call_text = joined[it_at:func_at] if it_at >= 0 and func_at > it_at else code
+            markers = _markers_from_labels(call_text)
+            if not markers:
+                # fallback: markers in the comment line directly above
+                preceding = lines[lineno - 1] if lineno > 0 else ""
+                markers = _markers_from_text(title) or _markers_from_text(preceding)
+            tests.append(Test(title, "", tags, markers, path, lineno + 1, kind="ginkgo"))
     return tests
 
 
-EXTRACTORS = {".robot": extract_robot, ".go": extract_ginkgo}
+LABEL_CALL = re.compile(r'Label\(\s*("[^"]*"(?:\s*,\s*"[^"]*")*)\s*\)')
+AC_LABEL = re.compile(r'^ac-(\d+)$', re.IGNORECASE)
+
+
+def _markers_from_labels(call_text):
+    """Parse Label("OCPEDGE-3272", "ac-1") style traceability labels."""
+    markers = []
+    for args_m in LABEL_CALL.finditer(call_text):
+        labels = re.findall(r'"([^"]*)"', args_m.group(1))
+        ticket = next((l for l in labels if JIRA_KEY.fullmatch(l.upper())), None)
+        acs = [int(AC_LABEL.match(l).group(1)) for l in labels if AC_LABEL.match(l)]
+        if ticket and acs:
+            markers.extend((ticket.upper(), ac) for ac in acs)
+    return markers
+
+
+SHELL_CHECK = re.compile(r'\b(pass|fail)\s+"([^"]+)"')
+
+
+def extract_shell(path):
+    """Shell verification-script extractor (the two-node-toolbox
+    verify_prNNNN.sh pattern): checks are the quoted names passed to the
+    pass/fail helpers. Traceability comes from a sibling manifest,
+    <script>.trace.json: {"checks": {"<name>": {"ticket": ..., "ac": ...}}}
+    — validated bidirectionally (a manifest entry with no matching script
+    check is reported; a script check with no manifest entry warns)."""
+    tests = []
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.readlines()
+    # The script's leading comment block carries the intent (what the
+    # script verifies and why); individual check names are sub-assertions
+    header = []
+    for line in lines:
+        if line.startswith("#"):
+            header.append(line.lstrip("# ").rstrip())
+        elif line.strip():
+            break
+    header_doc = " ".join(header)
+    for lineno, line in enumerate(lines):
+        for m in SHELL_CHECK.finditer(line):
+            tests.append(Test(m.group(2), header_doc, [], [], path, lineno + 1, kind="shell"))
+    manifest_path = os.path.splitext(path)[0] + ".trace.json"
+    if os.path.exists(manifest_path):
+        import json
+        with open(manifest_path, encoding="utf-8") as mf:
+            manifest = json.load(mf)
+        by_name = {t.name: t for t in tests}
+        for name, entry in manifest.get("checks", {}).items():
+            if name in by_name:
+                by_name[name].markers = [(str(entry["ticket"]).upper(), int(entry["ac"]))]
+            else:
+                # manifest names a check the script does not contain
+                tests.append(Test(name, "", [], [], manifest_path, 1, kind="shell-phantom"))
+    return tests
+
+
+EXTRACTORS = {".robot": extract_robot, ".go": extract_ginkgo, ".sh": extract_shell}
 
 
 # ------------------------------------------------------------------- checks
@@ -181,7 +248,19 @@ class Report:
         self.lines.append(f"pass  [{criterion}] {test.location} {test.name!r}")
 
 
+GINKGO_INTENT = re.compile(r"^(should|verify|it\b|when\b)", re.IGNORECASE)
+
+
 def check_c1(report, test):
+    if test.kind == "ginkgo":
+        # Convention (ADR 0025): the Ginkgo title IS the documentation —
+        # BDD style ("should ...") or an explicit "Verify that ..."
+        if VERIFY_SENTENCE.search(test.name) or GINKGO_INTENT.match(test.name.strip()):
+            report.ok(test, "C1")
+            return
+        report.fail(test, "C1",
+                    'Ginkgo title states no intent — use BDD "should ..." or "Verify that ..."')
+        return
     if not test.doc and not test.name_has_intent():
         report.fail(test, "C1", "no documentation and the title states no intent")
         return
@@ -306,6 +385,9 @@ def main():
         all_tests.extend(tests)
 
     for t in all_tests:
+        if t.kind == "shell-phantom":
+            report.fail(t, "C2", "manifest names a check that does not exist in the script")
+            continue
         check_c1(report, t)
         check_c3(report, t, topologies)
     by_marker = check_c2_c7(report, all_tests)

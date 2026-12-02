@@ -196,6 +196,11 @@ runtime cost estimate per scenario using the profile's cost units, and warn
 when a suite approaches the profile's CI scenario window. One scenario per
 AC by default produces too many tests and too much runtime.
 
+**Emit traceability markers with the tests** (convention per the profile):
+Ginkgo specs get `Label("<TICKET>", "ac-<n>")`; shell verification scripts
+get a sibling `.trace.json` manifest; Robot tests get `Fulfills` lines in
+`[Documentation]`. The checker computes the AC map from these.
+
 **Traceability table**: build an acceptance-criterion → test case(s) → owner
 map (owner = existing PR test, generated test, or none) — citing **specific
 test names**, not suite-level generalities: "AC #6 →
