@@ -419,8 +419,26 @@ class TeamLevelOutputTest(unittest.TestCase):
         self.assertIn("9.1 pencils-down sprint", top[0])
         self.assertTrue(top[1].startswith("*Biggest risk:* Sprint committed 30 SP vs capacity 21.6 SP"))
         self.assertEqual(top[2], "2 people have items")  # names are on the CC line
-        self.assertEqual(report["cc"], "CC: Alex Example, Quinn Quality")
+        self.assertEqual(report["cc"], ["CC: Alex Example, Quinn Quality"])
         self.assertEqual(release["below_cut_line"], ["FEAT-2", "FEAT-3"])
+
+    def test_one_very_long_left_out_reason_points_to_the_html_report(self):
+        line = cr._left_out_line([{"what": "blocked-by links", "why": "get_jira_issue failed for " + "TEST-1, " * 600},
+                                  {"what": "flagged signal", "why": "rejected"}])
+        self.assertLessEqual(len(line), cr.LEFT_OUT_CHARS)
+        self.assertIn("… (the full reason is in the attached file)", line)
+        self.assertTrue(line.endswith("; +1 more in the attached file"), line[-60:])
+
+    def test_a_long_cc_line_is_split_and_keeps_every_name(self):
+        names = [f"Person {n:03d} " + "x" * 90 for n in range(400)]
+        replies = cr.cc_replies(names, attached=True)
+        self.assertGreater(len(replies), 1)
+        self.assertTrue(all(len(r) <= cr.REPLY_CHARS for r in replies))
+        self.assertTrue(replies[0].startswith("CC: Person 000"))
+        self.assertTrue(replies[1].startswith("CC (continued): "))
+        self.assertTrue(replies[-1].endswith(" · your items are in the attached report: pick your name"))
+        self.assertEqual(sum(r.count("Person ") for r in replies), 400)
+        self.assertEqual(cr.cc_replies([]), [])
 
     def test_owner_mentions_and_fallbacks(self):
         _, _, report = self._report(mentions={"Alex Example": "<@U000TEST1>"})

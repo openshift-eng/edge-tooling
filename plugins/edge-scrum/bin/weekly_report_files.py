@@ -1278,7 +1278,7 @@ THREAD_DETAILS, THREAD_BREAK = "---THREAD_DETAILS---", "---THREAD_BREAK---"
 def weekly_post(report):
     """What the weekly report posts in Slack: the top post, and in its thread the CC line naming
     everyone with items. Each section's detail is in the HTML report attached after it."""
-    return thread_marked(report["top_post_text"], [report["cc"]] if report.get("cc") else [])
+    return thread_marked(report["top_post_text"], list(report.get("cc") or []))
 
 
 def thread_marked(top_post, replies):

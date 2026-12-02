@@ -549,10 +549,10 @@ class FormatTest(unittest.TestCase):
     def test_people_line(self):
         r = render_case(*CASES["development"])
         self.assertEqual(r["top_post"][2], f"{len(r['people'])} people have items")  # no names in the top post
-        self.assertEqual(r["cc"], "CC: " + ", ".join(cr.mention(p, MENTIONS) for p in r["people"]))
+        self.assertEqual(r["cc"], ["CC: " + ", ".join(cr.mention(p, MENTIONS) for p in r["people"])])
         worst = render_worst(*CASES["development"])
         self.assertRegex(worst["top_post"][2], r"^2\d people have items$")
-        self.assertEqual(worst["cc"].count(", ") + 1, len(worst["people"]))  # the CC line names everyone
+        self.assertEqual(worst["cc"][0].count(", ") + 1, len(worst["people"]))  # the CC line names everyone
 
     def test_issues_with_the_same_problems_share_a_line(self):
         entries = [{"key": f"OCPSTRAT-{n}", "labels": ["test plan spike missing"], "new": False}

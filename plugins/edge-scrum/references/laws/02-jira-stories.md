@@ -7,9 +7,11 @@
 ## Issue Hierarchy
 
 ```text
-Stories / Spikes / Bugs / Tasks
+Stories / Spikes / Tasks
   └── Epics  (linked via the Parent field)
         └── Features / Initiatives  (linked via the Parent field)
+
+Bugs  (standalone: no parent epic)
 ```
 
 - Stories, Spikes and Tasks **MUST** link to an Epic via the **Parent** field before entering a sprint (edge-context story readiness checklist: "Parent (epic) is set"; Tasks: the spike checklist's "same as any Story/Task; a spike still needs to roll up to an epic", and the epic checklist sizes Stories/Spikes/Tasks "per the Story checklist"). (Jira Cloud replaced **Epic Link** with Parent; some skills still read the legacy `customfield_10014`.)

@@ -1207,10 +1207,26 @@ def _left_out_line(entries):
         if len("_Left out:_ " + "; ".join(shown + [part])) > LEFT_OUT_CHARS - 60:
             break
         shown.append(part)
-    if not shown:  # one very long reason
-        shown = [parts[0][:LEFT_OUT_CHARS - 80].rstrip() + "…"]
+    if not shown:  # one very long reason: cut, and say where it is whole
+        shown = [parts[0][:LEFT_OUT_CHARS - 120].rstrip() + f"… (the full reason is {IN_FILE})"]
     rest = len(parts) - len(shown)
     return "_Left out:_ " + "; ".join(shown) + (f"; +{rest} more {IN_FILE}" if rest else "")
+
+
+def cc_replies(names, attached=False):
+    """The CC line: "CC: " and every name, in as many replies as Slack's message limit needs
+    (none when nobody has items). Every name is kept; a short line is one reply."""
+    if not names:
+        return []
+    tail = " · your items are in the attached report: pick your name" if attached else ""
+    out, line = [], "CC: "
+    for name in names:
+        piece = name if line in ("CC: ", "CC (continued): ") else ", " + name
+        if len(line) + len(piece) + len(tail) > REPLY_CHARS:
+            out.append(line)
+            line, piece = "CC (continued): ", name
+        line += piece
+    return out + [line + tail]
 
 
 def _bounded(text, note=f"… (cut here: the rest is {IN_FILE})"):
@@ -1257,8 +1273,9 @@ def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, e
     is attached in the thread (the top post says so).
 
     Top post: status and where we are; the biggest risk (or "No risks this
-    week"); "N people have items" (no names). ``cc``: "CC: " and a mention of
-    everyone with items, the weekly report's thread reply. Replies, in order:
+    week"); "N people have items" (no names). ``cc``: the CC line mentioning
+    everyone with items, the weekly report's thread reply (:func:`cc_replies`:
+    several replies when one would pass Slack's limit). Replies, in order:
     sprint health; release or refinement health (all sections in one reply;
     none when no release is in progress); epic fields. Each reply is a title
     line, its figures in a quote, then "Team action" and the owners: at most 6
@@ -1387,11 +1404,7 @@ def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, e
     if attached and ranked:
         third += " · everyone's items, filterable by name, in the thread"
     top.append(third)  # no names here: everyone with items is mentioned on the CC line
-    cc = None
-    if ranked:
-        cc = "CC: " + ", ".join(mention(p, mentions) for p in ranked)
-        if attached:
-            cc += " · your items are in the attached report: pick your name"
+    cc = cc_replies([mention(p, mentions) for p in ranked], attached)
     action_count = sum(len(p.get("items", [])) + len(p.get("team_items", [])) for p in parts)
     return {"top_post": top, "top_post_text": "\n".join(top), "replies": [_bounded("\n".join(r)) for r in replies],
             "action_count": action_count, "people": ranked, "cc": cc, "findings": findings,
