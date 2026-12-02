@@ -11,6 +11,7 @@ All keys, names, sprints and dates are synthetic (public repository).
 """
 
 import datetime as dt
+import importlib
 import os
 import sys
 import unittest
@@ -18,7 +19,10 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import chai_report as cr  # noqa: E402
 import scrum_context as sc  # noqa: E402
+import _scrum_rules as rules  # noqa: E402
 from _jira_transforms import DONE_STATUSES_SPRINT, extract_blocked_by  # noqa: E402
+
+transform_sprint_issues = importlib.import_module("transform-sprint-issues")
 
 START = dt.date(2030, 1, 7)  # Test Sprint 10 starts; 3-week sprints
 
@@ -144,10 +148,31 @@ class SprintChangeMondayTest(unittest.TestCase):
         self.assertEqual("Test Sprint 15", self.ctx(day(15), ending_first=False)["name"])
 
 
-class OverflowDedupeTest(unittest.TestCase):
-    def test_an_issue_left_out_under_two_owners_is_named_once(self):
-        import inspect
-        self.assertEqual(3, inspect.getsource(cr).count('", ".join(dict.fromkeys(overflow))'))
+class NoEpicForBugsTest(unittest.TestCase):
+    """Law 02: Stories, Spikes and Tasks need a parent epic; a bug never does, in any project, and CVE
+    trackers (Vulnerability, Weakness) count as bugs (2026-12-02)."""
+
+    def issue(self, key, type_, raw=None):
+        return {"key": key, "type": type_, "issue_type_name": raw or type_, "sp": 1, "epic_key": "No Epic",
+                "assignee_display": "Alex Example"}
+
+    def test_only_work_items_need_an_epic(self):
+        issues = [self.issue("OCPBUGS-1", "Bug"), self.issue("OCPEDGE-2", "Bug"), self.issue("USHIFT-3", "Bug"),
+                  self.issue("OCPBUGS-4", "Task", "Vulnerability"), self.issue("OCPBUGS-5", "Task", "Weakness"),
+                  self.issue("OCPEDGE-6", "Story"), self.issue("OCPEDGE-7", "Spike"), self.issue("USHIFT-8", "Task")]
+        flagged = [f["key"] for f in rules.sprint_findings(issues, "capacity") if f["check"] == "no_epic"]
+        self.assertEqual(["OCPEDGE-6", "OCPEDGE-7", "USHIFT-8"], flagged)
+
+    def test_bugs_are_still_checked_for_points(self):
+        bug = dict(self.issue("OCPBUGS-1", "Bug"), sp=0)
+        self.assertEqual(["unpointed"], [f["check"] for f in rules.sprint_findings([bug], "capacity")])
+
+    def test_the_transform_keeps_the_jira_type_name(self):
+        raw = {"key": "OCPBUGS-4", "summary": "CVE tracker", "issue_type": {"name": "Vulnerability"},
+               "status": {"name": "New"}, "created": "2030-01-01", "updated": "2030-01-02"}
+        out = transform_sprint_issues.transform_issue(raw, "2030-01-08")
+        self.assertEqual(("Task", "Vulnerability"), (out["type"], out["issue_type_name"]))
+        self.assertTrue(rules.needs_no_epic(out))
 
 
 if __name__ == "__main__":

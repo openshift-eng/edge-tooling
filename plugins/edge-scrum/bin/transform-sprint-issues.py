@@ -50,6 +50,9 @@ def transform_issue(raw, today):
         "key": raw.get("key", ""),
         "summary": raw.get("summary", ""),
         "type": issue_type,
+        # The Jira type name before normalizing (Vulnerability and Weakness become "Task").
+        "issue_type_name": (get_nested(raw, "issue_type", "name") or get_nested(raw, "issuetype", "name")
+                            or issue_type),
         "status": status,
         "assignee": extract_assignee_username(raw),
         "assignee_display": extract_display_name(raw.get("assignee"), fallback="Unassigned"),

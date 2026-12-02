@@ -10,6 +10,7 @@ must end with the same "not posted" line.
 
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -194,8 +195,16 @@ def compare_every_chain_scenario():
             compared[0] += 1
             try:
                 expected, got, _ = run_script(today, active, change)
+                page = got.pop("html", None)
                 if expected != got:
                     mismatches.append((today, active, getattr(change, "__name__", repr(change)), expected, got))
+                elif got["status"] == "report":
+                    # The HTML report goes with every report and lists every issue the Slack text names.
+                    absent = [k for k in re.findall(r"browse/([A-Z][A-Z0-9_]*-\d+)\|", got["text"])
+                              if not page or f'"{k}"' not in page]
+                    if absent:
+                        mismatches.append((today, active, getattr(change, "__name__", repr(change)),
+                                           "HTML report misses", absent))
             except Exception as exc:  # noqa: BLE001 - reported as a mismatch
                 mismatches.append((today, active, getattr(change, "__name__", repr(change)), "error", repr(exc)))
         return run, report
@@ -516,8 +525,16 @@ class CheckinTest(unittest.TestCase):
                       "<https://redhat.atlassian.net/browse/USHIFT-20|USHIFT-20>", text)
 
     def test_not_started_and_unassigned_and_no_sprint(self):
-        self.assertEqual("<https://redhat.atlassian.net/browse/OCPEDGE-1|OCPEDGE-1> Write the plan, <@U000TEST1>: "
-                         "not started. If nobody clicks, it carries over.", self.by_kind["not_started"][0]["text"])
+        # Option A: one reply for every not-started issue, no buttons (no click already means carry over).
+        [not_started] = self.by_kind["not_started"]
+        self.assertEqual(([], None), (not_started["buttons"], not_started.get("key")))
+        lines = not_started["text"].splitlines()
+        self.assertEqual("Not started: these carry over to the next sprint. To move one to the backlog instead, "
+                         "change it in Jira (nothing was changed):", lines[0])
+        self.assertIn("<https://redhat.atlassian.net/browse/OCPEDGE-1|OCPEDGE-1> Write the plan, <@U000TEST1>", lines[1:])
+        self.assertEqual(self.out["counts"]["not started"], len(lines) - 1)
+        for r in self.out["replies"]:  # buttons only on looks-done replies
+            self.assertEqual(r["buttons"], ["Close it", "Keep open"] if r["kind"] == "looks_done" else [], r["kind"])
         self.assertIn("OCPBUGS-30|OCPBUGS-30> Nobody's bug (New)", self.by_kind["unassigned"][0]["text"])
         no_sprint = self.by_kind["no_open_sprint"][0]["text"]
         self.assertIn("|OCPEDGE-40> Fell out (In Progress), <@U000TEST1>", no_sprint)
@@ -783,9 +800,10 @@ class CheckinHardeningTest(unittest.TestCase):
         cw = checkin_world()
         cw["not_started"]["OCPEDGE"]["OCPEDGE-1"] = B("OCPEDGE-1", status="To Do", summary="Ping <!channel> & <x|y>")
         out, _ = run_checkin(cw)
-        text = next(r["text"] for r in out["replies"] if r.get("key") == "OCPEDGE-1")
-        self.assertIn("Ping &lt;!channel&gt; &amp; &lt;x|y&gt;", text)
-        self.assertTrue(text.startswith("<https://redhat.atlassian.net/browse/OCPEDGE-1|OCPEDGE-1> "))
+        text = next(r["text"] for r in out["replies"] if r["kind"] == "not_started")
+        line = next(ln for ln in text.splitlines() if "OCPEDGE-1|" in ln)
+        self.assertIn("Ping &lt;!channel&gt; &amp; &lt;x|y&gt;", line)
+        self.assertTrue(line.startswith("<https://redhat.atlassian.net/browse/OCPEDGE-1|OCPEDGE-1> "))
 
     def test_an_issue_in_two_states_is_listed_once_as_not_checked(self):
         cw = checkin_world()

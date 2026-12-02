@@ -12,7 +12,7 @@ Stories / Spikes / Bugs / Tasks
         └── Features / Initiatives  (linked via the Parent field)
 ```
 
-- Stories and Spikes **MUST** link to an Epic via the **Parent** field before entering a sprint (edge-context story readiness checklist: "Parent (epic) is set"). (Jira Cloud replaced **Epic Link** with Parent; some skills still read the legacy `customfield_10014`.)
+- Stories, Spikes and Tasks **MUST** link to an Epic via the **Parent** field before entering a sprint; a bug never needs one, in any project (OCPBUGS, OCPEDGE, USHIFT), nor does a CVE tracker (Vulnerability, Weakness) (edge-context story readiness checklist: "Parent (epic) is set"). (Jira Cloud replaced **Epic Link** with Parent; some skills still read the legacy `customfield_10014`.)
 - Bugs **SHOULD** link to an Epic via the **Parent** field *when applicable* (edge-context bug checklist: "Parent (epic) set if applicable"). A bug triaged before a suitable epic exists is not non-compliant for lacking a parent.
 - Epics link to a Feature or Initiative via the **Parent** field (RECOMMENDED, not REQUIRED; standalone epics may omit this).
 - Stories without a parent epic are non-compliant.

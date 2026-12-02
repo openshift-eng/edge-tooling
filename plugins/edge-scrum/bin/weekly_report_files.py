@@ -17,7 +17,8 @@ report. They take turns, one *round* at a time:
 3. ``step(state_dir, compact_obj, loaded={handle: value})`` (the object and the values
    loaded with ``load_result_ids``) files each result under its request, then returns the
    next round, or
-   ``{"status": "report", "text": ...}`` (the report with the scheduler's thread markers),
+   ``{"status": "report", "text": ..., "html": ...}`` (the report with the scheduler's thread markers, and
+   the HTML report for its thread),
    or ``{"status": "incomplete", "text": "Weekly health report not posted: ..."}``.
 
 Every round replays the report from the start with the answers received so far
@@ -592,6 +593,7 @@ class Incomplete(Exception):
 # ---------------------------------------------------------------- the engine
 
 import velocity_cache as vc  # noqa: E402
+import weekly_report_html as html_report  # noqa: E402
 
 
 def _empty_fetch(name):
@@ -623,6 +625,7 @@ class Engine:
         os.makedirs(self.work, exist_ok=True)
         self.missing, self.left, self.read_cache = [], {}, {}
         self.read_tries = {}
+        self.issue_index = {}  # key -> {"summary", "type"}, for the HTML report
 
     # -- rounds
     def ask(self, calls):
@@ -794,6 +797,12 @@ class Engine:
             adapted.update(ad.adapt_fetches(finished, self.roster) if finished else {})
         for lname, out in adapted.items():
             self.left[lname] = out["left_out"]
+            for issue in out.get("issues") or []:
+                if isinstance(issue, dict) and issue.get("key"):
+                    self.issue_index[issue["key"]] = {
+                        "summary": issue.get("summary") or "",
+                        "type": ((issue.get("issue_type") or {}).get("name") or "") if isinstance(
+                            issue.get("issue_type"), dict) else str(issue.get("issue_type") or "")}
         return adapted
 
     # -- inputs read once: board listing, roster, Product Pages
@@ -1220,8 +1229,10 @@ class Engine:
         failure = cr.sprint_health_failure(sprint, self.missing)
         if failure is not None:
             return {"status": "incomplete", "text": failure}
-        report = cr.build_report(sprint, computed, self.missing, mentions, team_owner=scrum_master, epic_gaps=gaps)
-        return {"status": "report", "text": thread_marked(report["top_post_text"], report["replies"])}
+        report = cr.build_report(sprint, computed, self.missing, mentions, team_owner=scrum_master, epic_gaps=gaps,
+                                 attached=True)
+        page = html_report.render(report, sprint, computed, gaps, self.issue_index, self.today)
+        return {"status": "report", "text": thread_marked(report["top_post_text"], report["replies"]), "html": page}
 
     def mentions(self, sprint, computed, gaps, scrum_master):
         """Slack mentions for the report's owners who are on the roster: one
@@ -1595,10 +1606,11 @@ class CheckinEngine(Engine):
         def status(i):
             return (i.get("status") or {}).get("name") or ""
         replies = []
-        for i in not_started:
-            replies.append({"kind": "not_started", "key": i["key"], "buttons": ["Move to backlog", "Carry over"],
-                            "text": f"{link(i['key'])} {slack_text(i['summary'])}, {owner(i)}: not started. "
-                                    "If nobody clicks, it carries over."})
+        if not_started:  # one reply, no buttons: no click already means carry over
+            replies.append({"kind": "not_started", "buttons": [], "text": "\n".join(
+                ["Not started: these carry over to the next sprint. To move one to the backlog instead, "
+                 "change it in Jira (nothing was changed):"]
+                + [f"{link(i['key'])} {slack_text(i['summary'])}, {owner(i)}" for i in not_started])})
         for i in looks_done:
             n = why[i["key"]]
             replies.append({"kind": "looks_done", "key": i["key"], "buttons": ["Close it", "Keep open"],

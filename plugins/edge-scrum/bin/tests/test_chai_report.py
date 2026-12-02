@@ -119,21 +119,21 @@ class ReleaseInputsTest(unittest.TestCase):
                                 epics={"feature_to_epics": {}, "epics": []}, spikes={"spike_map": {}},
                                 stories={"stories": []}, links={})
         self.assertEqual(out["not_checked"], ["schedule"])
-        header = cr.build_report(None, [out])["replies"][0].splitlines()[0]
-        self.assertTrue(header.endswith("; schedule not checked"), header)
+        header = cr.build_report(None, [out])["replies"][0].split("\n\n")[0]
+        self.assertTrue(header.endswith("\n> Schedule not checked"), header)
         self.assertNotIn("on track", header)  # no on-track count, not even a qualified one
         known = cr.release_health(self.CHECKS, self.SECTION, features=self.FEATURES,
                                   epics={"feature_to_epics": {}, "epics": []}, spikes={"spike_map": {}},
                                   stories={"stories": []}, links={}, current_sprint_number=14)
-        self.assertIn("; ✓ 1 of 1 feature(s) on track", cr.build_report(None, [known])["replies"][0])
+        self.assertIn("> 1 of 1 feature on track", cr.build_report(None, [known])["replies"][0])
 
     def test_checks_whose_input_is_missing_are_named_not_counted_on_track(self):
         out = cr.release_health(self.CHECKS, self.SECTION, features=self.FEATURES, epics=None, spikes=None,
                                 stories=None, links={}, current_sprint_number=14)
         self.assertEqual([x["what"] for x in out["left_out"]],
                          ["9.2 epic checks (epic owner, epic blocks, schedule)", "9.2 refinement-overdue check"])
-        header = cr.build_report(None, [out])["replies"][0].splitlines()[0]
-        self.assertTrue(header.endswith("; schedule not checked (epics, refinement spikes not checked)"), header)
+        header = cr.build_report(None, [out])["replies"][0].split("\n\n")[0]
+        self.assertTrue(header.endswith("\n> Schedule not checked (epics, refinement spikes not checked)"), header)
         self.assertNotIn("on track", header)  # no epics: the schedule check could not run
         out = cr.release_health(self.CHECKS, self.SECTION, features=self.FEATURES,
                                 epics={"feature_to_epics": {}, "epics": []}, spikes={"spike_map": {}}, stories=None,
@@ -406,7 +406,7 @@ class TeamLevelOutputTest(unittest.TestCase):
         for name in ("Alex Example", "Quinn Quality"):  # names only as owners or in the people line
             for line in text.splitlines():
                 if name in line:
-                    self.assertTrue(line.startswith(f"• {name}: ") or line.endswith("have items: " + ", ".join(report["people"]))
+                    self.assertTrue(line == f"• {name}" or line.endswith("have items: " + ", ".join(report["people"]))
                                     or "people have items" in line, line)
         self.assertNotIn("capacity", release)  # no per-person rows carried through
         self.assertEqual(release["roster_drift"], {"people": 1, "sp": 12})
@@ -415,25 +415,25 @@ class TeamLevelOutputTest(unittest.TestCase):
         _, release, report = self._report()
         top = report["top_post"]
         self.assertEqual(len(top), 3)
-        self.assertTrue(top[0].startswith("🔴 Edge weekly health: Test Sprint 11 (week 1, capacity)"))
+        self.assertTrue(top[0].startswith("🔴 *Edge weekly health · Test Sprint 11, week 1"))
         self.assertIn("9.1 pencils-down sprint", top[0])
-        self.assertTrue(top[1].startswith("Biggest risk: Sprint committed 30 SP vs capacity 21.6 SP"))
+        self.assertTrue(top[1].startswith("*Biggest risk:* Sprint committed 30 SP vs capacity 21.6 SP"))
         self.assertEqual(top[2], "2 people have items: Alex Example, Quinn Quality")
         self.assertEqual(release["below_cut_line"], ["FEAT-2", "FEAT-3"])
 
     def test_owner_mentions_and_fallbacks(self):
         _, _, report = self._report(mentions={"Alex Example": "<@U000TEST1>"})
         sprint_reply, release_reply = report["replies"][:2]
-        self.assertIn("• Quinn Quality: TEST-3 (unpointed)", sprint_reply)
-        self.assertIn("• <@U000TEST1>: TEST-2 (no epic)", sprint_reply)
-        self.assertIn("• no owner set: re-plan the sprint (8.4 SP over capacity)", sprint_reply)
-        self.assertIn("• <@U000TEST1>: FEAT-2 (below the cut line)", release_reply)
-        self.assertIn("• no owner set: FEAT-3 (below the cut line)", release_reply)
+        self.assertIn("• Quinn Quality\n    ◦ <https://redhat.atlassian.net/browse/TEST-3|TEST-3>: unpointed", sprint_reply)
+        self.assertIn("• <@U000TEST1>\n    ◦ <https://redhat.atlassian.net/browse/TEST-2|TEST-2>: no epic", sprint_reply)
+        self.assertIn("*Team action*\n• Re-plan the sprint (8.4 SP over capacity) (no owner set)", sprint_reply)
+        self.assertIn("• <@U000TEST1>\n    ◦ <https://redhat.atlassian.net/browse/FEAT-2|FEAT-2>: below the cut line", release_reply)
+        self.assertIn("• no owner set\n    ◦ <https://redhat.atlassian.net/browse/FEAT-3|FEAT-3>: below the cut line", release_reply)
 
     def test_left_out_lists_missing_sections_and_signals(self):
         _, _, report = self._report()
         left = report["replies"][-1].splitlines()[-1]
-        self.assertTrue(left.startswith("Left out: "))
+        self.assertTrue(left.startswith("_Left out:_ "))
         self.assertIn("9.2 release section: no Product Pages schedule yet", left)
         self.assertIn("flagged signal: query_jira rejected customfield_10021", left)
         self.assertIn("capacity from 1 assignee(s) not on the roster", left)
@@ -450,7 +450,7 @@ class TeamLevelOutputTest(unittest.TestCase):
         self.assertIsNone(release["capacity_sp"])
         self.assertEqual((release["below_cut_line"], release["items"], release["risks"]), ([], [], []))
         self.assertEqual(release["left_out"][0]["why"], "velocity not available")
-        self.assertIn("capacity not available", cr._section_header(release))
+        self.assertIn("capacity not available", "\n".join(cr._section_lines(release)))
 
     def test_nothing_to_flag(self):
         clean = {"total_sp": 20, "total_issues": 1, "issues": [
@@ -660,8 +660,8 @@ class FinalWeekTest(unittest.TestCase):
                          "1 other status (1 SP)")
         self.assertEqual([(f["key"], f["label"]) for f in out["items"]],
                          [("TEST-4", "blocked by TEST-9")])  # no carry-over
-        header = cr._sprint_header(out, [])
-        self.assertTrue(header.startswith("*Sprint health: Test Sprint 11* (final week): "))
+        header = "\n".join(cr._sprint_lines(out))
+        self.assertTrue(header.startswith("*:dart: Sprint health · Test Sprint 11, final week*\n> "))
         self.assertNotIn("delivered", header)
         self.assertNotIn("carry-over", header)
 
@@ -692,7 +692,7 @@ class FinalWeekTest(unittest.TestCase):
         self.assertNotIn("final_week", out)  # no final-week view, label or still-open line
         self.assertNotIn("still_open", out)
         self.assertIn("capacity", out)  # the capacity view: sprint SP vs capacity
-        self.assertTrue(cr.build_report(out, [])["top_post"][0].endswith("Test Sprint 11 (week 1, capacity)"))
+        self.assertTrue(cr.build_report(out, [])["top_post"][0].endswith("Test Sprint 11, week 1*"))
 
     def test_a_two_week_sprint_takes_the_final_week_view_in_week_2(self):
         two = {"name": "Test Sprint 11", "start": "2030-01-28", "end": "2030-02-11"}
@@ -702,8 +702,8 @@ class FinalWeekTest(unittest.TestCase):
         self.assertEqual(out["team_items"], [])
         self.assertEqual(out["risks"][0]["text"], "Burndown behind: 4 of 30 SP done, 22 expected")
         report = cr.build_report(out, [])
-        self.assertTrue(report["top_post"][0].endswith("Test Sprint 11 (final week)"))
-        self.assertTrue(report["replies"][0].startswith("*Sprint health: Test Sprint 11* (final week): "))
+        self.assertTrue(report["top_post"][0].endswith("Test Sprint 11, final week*"))
+        self.assertTrue(report["replies"][0].startswith("*:dart: Sprint health · Test Sprint 11, final week*\n> "))
         self.assertNotIn("mid-sprint", report["top_post_text"] + report["replies"][0])
 
     def test_status_names_match_in_any_case(self):
@@ -713,7 +713,7 @@ class FinalWeekTest(unittest.TestCase):
     def test_an_on_track_final_week_says_so_without_a_projection(self):
         out = self._final([self._issue("TEST-1", "Closed", 8), self._issue("TEST-2", "Review", 1)])
         report = cr.build_report(out, [])
-        self.assertEqual(report["top_post"][0], "🟢 Edge weekly health: Test Sprint 11 (final week)")
+        self.assertEqual(report["top_post"][0], "🟢 *Edge weekly health · Test Sprint 11, final week*")
         self.assertEqual(report["top_post"][1], "No risks this week: 8 of 9 SP done, 7.4 expected (On Track)")
         self.assertNotIn("projected", report["top_post_text"] + "".join(report["replies"]))
 
@@ -747,7 +747,7 @@ class CodeRabbitFixesTest(unittest.TestCase):
         checks = dict(CHECKS, meta=dict(CHECKS["meta"], capacity_basis="roster_fallback"))
         release = cr.release_health(checks, {"release": "9.1", "phase": "development"},
                                     velocity_reason="only 2 closed sprint(s) measured, 3 needed")
-        header = cr._section_header(release)
+        header = "\n".join(cr._section_lines(release))
         self.assertIn("capacity not available (only 2 closed sprint(s) measured, 3 needed)", header)
         self.assertNotIn("velocity not measured", header)
 
@@ -782,10 +782,10 @@ class CodeRabbitFixesTest(unittest.TestCase):
         sprint = cr.sprint_health(ISSUES, dict(SPRINT, week=2), "2030-02-07", "mid-sprint",
                                   goal={"rating": "🟡", "note": "goal work stalled on TEST-2"})
         reply = cr.build_report(sprint, [])["replies"][0]
-        self.assertIn("goal: 🟡 goal work stalled on TEST-2", reply.splitlines()[0])
+        self.assertIn("> Goal: 🟡 goal work stalled on TEST-2", reply.split("\n\n")[0])
         none = cr.sprint_health(ISSUES, dict(SPRINT, week=2), "2030-02-07", "mid-sprint",
                                 goal={"rating": None, "note": "no sprint goal set"})
-        self.assertIn("goal: no sprint goal set", cr.build_report(none, [])["replies"][0].splitlines()[0])
+        self.assertIn("> Goal: no sprint goal set", cr.build_report(none, [])["replies"][0].split("\n\n")[0])
 
     def test_goal_is_not_green_without_blocked_signals(self):
         green = {"rating": "🟢", "note": "goal work on track"}
@@ -1071,10 +1071,10 @@ class UnknownSprintModeTest(unittest.TestCase):
             self.assertEqual((out["risks"], out["items"]), ([], []))
             report = cr.build_report(out, [])
             text = "\n".join(report["top_post"] + report["replies"])
-            self.assertIn("Left out: Sprint health: sprint week unknown", text)
+            self.assertIn("_Left out:_ Sprint health: sprint week unknown", text)
             self.assertNotIn("None mode", text)
             self.assertNotIn("Sprint health: Test Sprint", text)
-            self.assertTrue(report["top_post"][0].endswith("sprint data not available"))
+            self.assertTrue(report["top_post"][0].endswith("sprint data not available*"))
             # The weekly report posts none of it.
             self.assertEqual(cr.sprint_health_failure(out),
                              "Weekly health report not posted: Sprint health incomplete: sprint week unknown")
@@ -1135,12 +1135,12 @@ class TeamOwnerTest(unittest.TestCase):
         with_owner = cr.build_report(sprint, [], team_owner="Sam Scrum")
         reply = with_owner["replies"][0]
         # The team item goes to the Scrum Master; issues keep their assignees.
-        self.assertIn("• Sam Scrum: re-plan the sprint (8.4 SP over capacity)", reply)
-        self.assertIn("• Quinn Quality: TEST-3 (unpointed)", reply)  # issue owners unchanged
-        self.assertIn("• Alex Example: TEST-2 (no epic)", reply)
+        self.assertIn("• Re-plan the sprint (8.4 SP over capacity) (Sam Scrum)", reply)
+        self.assertIn("• Quinn Quality\n    ◦ <https://redhat.atlassian.net/browse/TEST-3|TEST-3>: unpointed", reply)  # issue owners unchanged
+        self.assertIn("• Alex Example\n    ◦ <https://redhat.atlassian.net/browse/TEST-2|TEST-2>: no epic", reply)
         self.assertIn("Sam Scrum", with_owner["people"])
         without = cr.build_report(sprint, [])["replies"][0]
-        self.assertIn("• no owner set: re-plan the sprint (8.4 SP over capacity)", without)
+        self.assertIn("• Re-plan the sprint (8.4 SP over capacity) (no owner set)", without)
 
     def test_find_scrum_master(self):
         self.assertIsNone(ad.find_scrum_master(ROSTER_MD, self.ROLE_DOC))  # edge-context names no one today

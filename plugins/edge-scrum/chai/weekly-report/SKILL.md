@@ -79,12 +79,17 @@ def blob_sha(text):
 
 
 def save(out):
-    # Each step's whole JSON under its own label; only this summary goes to stdout.
+    # Each step's whole JSON under its own label, and the HTML report under its own; only this
+    # summary goes to stdout.
     global STEP
     STEP += 1
+    page = out.pop("html", None)
     label = results.store(json.dumps(out), label=f"weekly-report-{RUN}-{STEP}", kind="text")
-    print(json.dumps({"status": out["status"], "round": out.get("round"), "redo": bool(out.get("redo")),
-                      "requests": len(out.get("requests", [])), "loads": out.get("loads", []), "stored": label}))
+    summary = {"status": out["status"], "round": out.get("round"), "redo": bool(out.get("redo")),
+               "requests": len(out.get("requests", [])), "loads": out.get("loads", []), "stored": label}
+    if page:
+        summary["html"] = results.store(page, label=f"weekly-report-{RUN}-{STEP}-html", kind="text")
+    print(json.dumps(summary))
 
 
 listing = results.get(LISTING)
@@ -184,9 +189,15 @@ once.
   the owners' mentions already in it. Post it **exactly as returned**: no edits, no
   reformatting, nothing added or left out. In a scheduled run, register it as the one
   response element and call `send_response(mode="report", result_ids=[])`; in a DM, reply
-  with it. Read it from the step's stored result with `result_head`.
+  with it. Read it from the step's stored result with `result_head`. The printed line's `html`
+  label is the **HTML report** (everyone's items, filterable by name): its result ID is in the
+  `sandbox_exec` result's `stored` map under that label. Attach it in the report's thread with
+  `send_html_to_thread(result_id=<that result ID>, title="edge-weekly-health-<today>",
+  comment="Everyone's items, filter by your name")`, after the report's replies, as the
+  task's instructions say.
 - `"status": "checkin"`: the sprint-end check-in's data: `sprint`, `counts`,
-  `first_message_parts`, `replies` (each with `kind`, `key`, `buttons` and its `text`) and
+  `first_message_parts`, `replies` (each with `kind`, `buttons` and its `text`; a looks-done
+  reply also has its issue's `key`; the not-started issues share one reply without buttons) and
   `component_candidates`. Follow the `sprint_end_checkin` task's instructions for the
   planning-day check, the records, the component choices and posting; use each reply's
   `text` exactly as returned.
