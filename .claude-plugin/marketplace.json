@@ -9,13 +9,13 @@
     {
       "name": "challenge",
       "source": "./plugins/challenge",
-      "description": "Adversarial hypothesis reviewer — systematically attacks theories and root cause analyses to find weaknesses before they find you",
+      "description": "Adversarial hypothesis reviewer \u2014 systematically attacks theories and root cause analyses to find weaknesses before they find you",
       "version": "1.0.0"
     },
     {
       "name": "edge-contribution",
       "source": "./plugins/edge-contribution",
-      "description": "Cross-workstream contribution reporting for OpenShift Edge managers — team allocation heatmap, executive summary, and CSV export — reporting workstreams touched per person and people per workstream, derived from Jira and GitHub activity",
+      "description": "Cross-workstream contribution reporting for OpenShift Edge managers \u2014 team allocation heatmap, executive summary, and CSV export \u2014 reporting workstreams touched per person and people per workstream, derived from Jira and GitHub activity",
       "version": "0.5.0"
     },
     {
@@ -27,7 +27,7 @@
     {
       "name": "edge-ocp-ci",
       "source": "./plugins/edge-ocp-ci",
-      "description": "Edge OCP Payload Monitor — monitor OpenShift nightly payloads for edge topology (SNO/TNA/TNF) failures with AI-enriched analysis",
+      "description": "Edge OCP Payload Monitor \u2014 monitor OpenShift nightly payloads for edge topology (SNO/TNA/TNF) failures with AI-enriched analysis",
       "version": "1.2.3"
     },
     {
@@ -39,13 +39,13 @@
     {
       "name": "git-commits",
       "source": "./plugins/git-commits",
-      "description": "Structured commit workflow — small, logical commits that tell a coherent implementation story",
+      "description": "Structured commit workflow \u2014 small, logical commits that tell a coherent implementation story",
       "version": "1.0.0"
     },
     {
       "name": "github",
       "source": "./plugins/github",
-      "description": "GitHub workflow skills — PR automation, labeling, and queue management",
+      "description": "GitHub workflow skills \u2014 PR automation, labeling, and queue management",
       "version": "1.1.0"
     },
     {
@@ -69,7 +69,7 @@
     {
       "name": "mcp-atlassian",
       "source": "./plugins/mcp-atlassian",
-      "description": "Atlassian Jira MCP server for Claude Code — provides Jira tools via the mcp-atlassian container image",
+      "description": "Atlassian Jira MCP server for Claude Code \u2014 provides Jira tools via the mcp-atlassian container image",
       "version": "1.0.0"
     },
     {
@@ -82,7 +82,7 @@
       "name": "microshift-dev",
       "source": "./plugins/microshift-dev",
       "description": "Microshift dev tools collection",
-      "version": "1.0.0"
+      "version": "1.1.0"
     },
     {
       "name": "microshift-release",
@@ -99,8 +99,14 @@
     {
       "name": "pr-review",
       "source": "./plugins/pr-review",
-      "description": "PR lifecycle toolkit — vet findings, triage CodeRabbit reviews, filter noise, and autonomous yolo-agent for CI monitoring and auto-fixes",
+      "description": "PR lifecycle toolkit \u2014 vet findings, triage CodeRabbit reviews, filter noise, and autonomous yolo-agent for CI monitoring and auto-fixes",
       "version": "2.0.1"
+    },
+    {
+      "name": "sno",
+      "source": "./plugins/sno",
+      "description": "Single-node OpenShift (SNO) workflow automation \u2014 test generation with quorum-of-one constraints",
+      "version": "1.0.0"
     },
     {
       "name": "skills-review",
@@ -117,8 +123,8 @@
     {
       "name": "two-node",
       "source": "./plugins/two-node",
-      "description": "Two-node topology (TNA/TNF) workflow automation — RHEL verification, Jira integration, and more",
-      "version": "1.1.0"
+      "description": "Two-node topology (TNA/TNF) workflow automation \u2014 RHEL verification, Jira integration, and more",
+      "version": "1.2.0"
     },
     {
       "name": "workspace",
