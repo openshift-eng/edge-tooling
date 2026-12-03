@@ -289,7 +289,8 @@ Ask user for confirmation:
 
 1. Ask user for the target repository path on their system
 2. Navigate to the target repository
-3. Check current git status — if any target test file already has
+3. Check current git status — if any file the run will modify (test
+   files *and* the helper/resource files Step 4 may extend) already has
    unstaged edits, stop and ask the user how to handle them before
    editing or staging (a later `git add` would sweep them into the
    commit)
@@ -402,7 +403,10 @@ Provide:
 - **Runtime cost estimate** per generated scenario, with a warning if the
   suite approaches the CI scenario window
 
-**Write results back into the coverage document**: update each generated test
+**Write results back into the coverage document** (and if it lives in the
+target repository, restage it — `git add <coverage-document>` — because
+the Step 5.3 staging happened before these writes and the index would
+otherwise hold the pre-update version): update each generated test
 case's status there (e.g., "Written (not run)") and record, per test: file,
 line, verification done (dry-run/lint/format check/behavioral repro), and
 verification still needed (real-host run). The coverage document is the

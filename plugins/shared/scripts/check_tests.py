@@ -122,7 +122,17 @@ AC_MENTION = re.compile(r"AC\s*#?(\d+)")
 
 
 def _markers_from_text(text):
-    markers = [(t.upper(), int(a)) for t, a in FULFILLS.findall(text)]
+    markers = []
+    # Line-based so a multi-AC claim ("Fulfills X AC #1 and AC #2")
+    # records every AC, not just the first; multiple Fulfills matches
+    # on one line each own only the ACs up to the next match
+    for line in text.splitlines():
+        matches = list(FULFILLS.finditer(line))
+        for i, m in enumerate(matches):
+            ticket = m.group(1).upper()
+            seg_end = matches[i + 1].start() if i + 1 < len(matches) else len(line)
+            acs = AC_MENTION.findall(line[m.start():seg_end]) or [m.group(2)]
+            markers.extend((ticket, int(a)) for a in acs)
     if markers:
         return markers
     # Ginkgo-style titles sometimes carry "OCPEDGE-1234" + "AC 3" separately

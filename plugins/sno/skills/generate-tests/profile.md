@@ -83,6 +83,11 @@ Same as the two-node Ginkgo domain (**unverified against current
 repos**): `go build ./test/extended/...`, `make update-bindata`,
 `make verify` — plus `check_tests.py` for the criteria, unchanged.
 
+**No dry-run exists in this domain**: Go compilation is the
+keyword/argument resolution check — Step 5.3's dry-run item is
+satisfied by a successful `go build`. Behavioral verification is the
+logic smoke (focused `go test` with synthetic inputs) and the real run.
+
 ## What SNO does NOT need from the pipeline
 
 No Pacemaker/fencing KB (that is TNF-only), no multi-node topology
