@@ -1,0 +1,88 @@
+# SNO Profile (draft)
+
+Target-specific facts for the generate-tests pipeline — the third
+instance. Wired 2026-12-03 as `plugins/sno/skills/generate-tests/`
+(not yet pushed/PR'd). **Structure note**: this is the third copy of
+the pipeline SKILL.md (the two-node pattern), not a true stub — a
+literal stub requires the shared-pipeline promotion (phase 2d in the
+encode-qe-reviewer roadmap), which will absorb this instance. When the
+promotion lands, this SKILL.md collapses to a stub and only profile.md
+remains.
+
+Sources: the two-node instance's conventions (validated 2026-12-01), the
+toolbox's SNO deploy (`config_sno.sh`, and SNO as the `from` end of
+`sno-to-3node`), local SNO deployment material (`agent-based-install`,
+`ai-powered-edge-deployments`). Items marked **unverified** need
+confirmation before first real use.
+
+## Framework
+
+- **Ginkgo e2e in Go** — openshift-tests / origin `test/extended/` and
+  openshift-tests-private, same as the TNF workload/API domain
+- **Traceability convention (ADR 0025 draft)**: `Label("<ticket>",
+  "ac-<n>")` on specs; titles BDD-style; the checker's Ginkgo extractor
+  applies unchanged
+- **Deployment**: two-node-toolbox `config_sno.sh` for QE hosts;
+  clusterbot with a SNO topology for CI (**unverified**: current
+  clusterbot SNO provisioning path)
+
+## Topology
+
+| Topology | Description | Notes |
+|---|---|---|
+| **SNO** | single node: full control plane + workloads on one host | quorum-of-one (single etcd member) |
+| (transitions) | SNO → 3-node via `mutable-topology/sno-to-3node` | see the two-node profile's transitions contract — applies here |
+
+A scenario must name the topology; **SNO scenarios must not assert HA
+behaviors** — that is the defining testability constraint of this
+profile (below).
+
+## Constraints KB
+
+### Harness facts (shared with the Ginkgo/TNF domain)
+
+- Tests require a provisioned cluster; fast-loop options are a
+  long-lived shared SNO cluster, clusterbot, or the toolbox flow
+- Results land in CI junit artifacts; triage junit, not job color
+
+### Domain facts: single-node semantics
+
+- **No quorum tolerance**: etcd is a single member — node loss is
+  cluster loss, with no fencing or recovery path. Any scenario that
+  kills the node and asserts recovery is untestable by design; the
+  correct SNO assertion after node loss is *clean recovery on restart*,
+  never *continued service during loss*
+- **Reboot = full outage and full recovery cycle**: the apiserver is
+  unavailable for the whole reboot; recovery time (to serving traffic)
+  is itself the well-known SNO concern — timing scenarios measure
+  time-to-ready after reboot, with the same statistics fields as any
+  measurement scenario (C9)
+- **Drain/evacuation semantics collapse**: draining the only node
+  drains the cluster; PDBs cannot be honored during single-node
+  maintenance — tests must not assert zero-disruption maintenance
+- **Resource contention is real**: control plane and workloads
+  co-locate; performance/scenario timeouts tuned for multi-node
+  clusters may be too tight on SNO (**unverified**: current SNO CI
+  timeout defaults)
+
+## Runtime Cost Model
+
+- Cluster provisioning dominates, as TNF — but the SNO node is
+  cheaper to provision than HA (one node, no fence cycles)
+- **Reboot cycles** are the SNO cost unit: each reboot costs the full
+  outage window plus time-to-ready; a scenario's estimate prices every
+  reboot it induces
+- CI: same Prow/release-CI shape as the Ginkgo domain
+
+## Validation Commands
+
+Same as the two-node Ginkgo domain (**unverified against current
+repos**): `go build ./test/extended/...`, `make update-bindata`,
+`make verify` — plus `check_tests.py` for the criteria, unchanged.
+
+## What SNO does NOT need from the pipeline
+
+No Pacemaker/fencing KB (that is TNF-only), no multi-node topology
+table beyond SNO itself and the outbound transition, no arbiter
+semantics. The profile is deliberately smaller than TNF's — the
+pipeline/profile split working as intended.
