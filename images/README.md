@@ -7,7 +7,11 @@ Quick rundown of the container image definitions in this directory.
 - Base image: `pipeline:claude-ai-helpers` (Injected during building in prow)
 - Purpose: CI runtime image for edge-tooling workflows.
 - Adds:
+  - `skopeo` (via `dnf`)
   - `gh-token` binary (injected during CI build)
+  - Google Cloud CLI (`gcloud`)
+  - Python tools (`uv`, `matplotlib`)
+  - OpenCode V2 CLI (`opencode`)
   - full repository contents at `/opt/app-root/src/edge-tooling`
 - Sets `WORKDIR` to the copied repo path.
 
@@ -37,6 +41,8 @@ Shared install functions used by the containerfiles:
 
 - `install_gh_token`
 - `install_google_cloud_cli`
+- `install_python_tools`
+- `install_opencode`
 - `install_markdown_tools`
 - `cleanup_install_artifacts`
 
@@ -50,3 +56,13 @@ Key env vars:
 | `GOOGLE_CLOUD_REPO_URL` | Yum repository URL used to install Google Cloud CLI packages. |
 | `MARKDOWNLINT_VERSION` | Version of the `markdownlint` npm package installed in the markdownlint image. |
 | `MARKDOWNLINT_CLI2_VERSION` | Version of the `markdownlint-cli2` npm package installed in the markdownlint image. |
+| `OPENCODE_VERSION` | Version of the OpenCode V2 CLI to install. |
+| `OPENCODE_SHA256` | Expected SHA256 checksum used to verify the downloaded OpenCode archive. |
+| `OPENCODE_RETRY_COUNT` | Number of retry attempts for downloading OpenCode when the request fails. |
+
+Updating the OpenCode pin:
+
+1. Find the latest version from <https://opencode.ai/update/api/latest/cli/npm>.
+2. Download the tarball and compute its checksum:
+   `curl -fsSL https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-<VERSION>.tgz | sha256sum`
+3. Update `OPENCODE_VERSION` and `OPENCODE_SHA256` in `images/install_tools.sh`.
