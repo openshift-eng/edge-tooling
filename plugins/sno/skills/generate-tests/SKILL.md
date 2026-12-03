@@ -134,7 +134,7 @@ undocumented policies that change what an assertion should expect (per-cert
 rotation thresholds that make status colors predictable), and ACs whose
 implementation differs from their wording.
 
-### Step 3: Generate Top 10 Most Impactful Missing Tests
+### Step 3: Identify the Missing Test Scenarios
 
 **Merge into an existing coverage document when one exists.** Before writing,
 search the current directory and the project workspace for an existing
@@ -149,22 +149,24 @@ create a parallel document. Only create
 a new document (named `test_cases_<TICKET-ID>.md` in the current working
 directory) when none exists.
 
-Focus ONLY on the **10 most impactful test scenarios NOT already covered**:
+Generate the scenarios the gap analysis finds **missing** — there is no
+quota. A small number is often the correct answer: the count emerges from
+the difference between what the ticket requires and what the deep-read
+found covered, filtered by the testability check. Never pad the list to
+look productive; a padded test is a review round and CI minutes spent on
+nothing.
 
 **Dedupe rule**: if an existing test (open PR or merged) already verifies a
 scenario, record it as covered in the test-case document; do not generate a
 parallel test for it.
 
-1. **Core Functionality** - Primary use cases not tested
-2. **Configuration Edge Cases** - Invalid/boundary configurations not covered
-3. **Dynamic Behavior** - Runtime changes, reloads not tested
-4. **Integration Gaps** - Component interactions not validated
-5. **Multi-tenant/Namespace** - Cross-namespace scenarios missing
-6. **Error Handling** - Failure modes not covered
-7. **Upgrade/Compatibility** - Version compatibility gaps
-8. **Performance** - Load/scale testing if missing
-9. **Security** - Permission/isolation tests not present
-10. **Real Customer Scenarios** - Use cases from RFE not tested
+**Gap lenses** — where missing scenarios hide (heuristics for the search,
+not a checklist to fill): core functionality not yet tested; configuration
+edge cases; dynamic behavior (runtime changes, reloads); component
+interactions; multi-tenant/namespace behavior; error and failure modes;
+upgrade/compatibility; performance and scale; security and isolation; real
+customer scenarios from the RFE. Scan all lenses, report what the
+difference shows — including nothing.
 
 For each test, provide:
 
