@@ -48,18 +48,21 @@ profile (below).
 ### Domain facts: single-node semantics
 
 - **No quorum tolerance**: etcd is a single member — node loss is
-  cluster loss, with no fencing or recovery path. Any scenario that
-  kills the node and asserts recovery is untestable by design; the
-  correct SNO assertion after node loss is *clean recovery on restart*,
-  never *continued service during loss*
+  cluster loss, with no fencing or recovery path. Untestable by design:
+  *continued service during node loss*, and *recovery without
+  restarting the node*. Testable and correct: stop the node, restart
+  it, and assert clean recovery (time-to-ready after reboot)
 - **Reboot = full outage and full recovery cycle**: the apiserver is
   unavailable for the whole reboot; recovery time (to serving traffic)
   is itself the well-known SNO concern — timing scenarios measure
   time-to-ready after reboot, with the same statistics fields as any
   measurement scenario (C9)
-- **Drain/evacuation semantics collapse**: draining the only node
-  drains the cluster; PDBs cannot be honored during single-node
-  maintenance — tests must not assert zero-disruption maintenance
+- **Drain/evacuation semantics**: draining the only node drains the
+  cluster. A normal eviction-based drain of a single-replica workload
+  (`minAvailable: 1`) is **blocked by the PDB** — that protection works
+  and is a valid test scenario. Only bypassing eviction (e.g. forced
+  deletion) overrides the PDB. Zero-disruption maintenance of the whole
+  node is not achievable — never assert it
 - **Resource contention is real**: control plane and workloads
   co-locate; performance/scenario timeouts tuned for multi-node
   clusters may be too tight on SNO (**unverified**: current SNO CI

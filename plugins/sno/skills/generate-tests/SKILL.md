@@ -128,7 +128,10 @@ code in the target repo. Acceptance criteria and design docs describe
 *intent*; the code defines *behavior*, and tests must assert behavior.
 Discrepancies between ACs/docs and code are recorded as findings in the
 test-case document (and reported upstream) — never encoded as test
-assumptions. Grounding is what catches: inventory undercounts (doc claims 10
+assumptions. Expected results always derive from the requirement: if
+the code implements behavior other than an AC requires, that criterion
+stays a gap (marked unimplemented or blocked) — never write a test that
+passes for the current behavior while the requirement is unmet. Grounding is what catches: inventory undercounts (doc claims 10
 client certs, code issues 11 via two `.WithClientCertificates()` calls),
 undocumented policies that change what an assertion should expect (per-cert
 rotation thresholds that make status colors predictable), and ACs whose
@@ -217,6 +220,13 @@ story under a *different* epic than the one walked — before declaring an AC
 a gap, search Jira for the AC's topic (e.g. its metric, command, or config
 key) to find cross-epic implementing stories and PRs.
 
+**No-scenarios completion**: if the gap analysis finds no missing
+scenarios — existing coverage is complete — the run is a **success**.
+Skip Steps 4 and 5 entirely (no branch, no test files, no validation)
+and complete the Step 6 summary with the coverage map and flagged gaps.
+Zero generated tests is a correct outcome, not a failure; only
+"files that should have parsed didn't" is a failure.
+
 ### Step 4: Create Test Files (framework and conventions per the profile)
 
 **BEFORE writing any tests:**
@@ -282,7 +292,10 @@ Ask user for confirmation:
 
 1. Ask user for the target repository path on their system
 2. Navigate to the target repository
-3. Check current git status
+3. Check current git status — if any target test file already has
+   unstaged edits, stop and ask the user how to handle them before
+   editing or staging (a later `git add` would sweep them into the
+   commit)
 4. Create new branch: `test-<TICKET-ID>-$(date +%Y%m%d)`
 5. Confirm branch creation and provide branch name
 
@@ -295,8 +308,10 @@ Ask user for confirmation:
 # commands in the previous directory
 cd "<user-provided-target-repo-path>" || exit 1
 git status
-git checkout -b test-<TICKET-ID>-$(date +%Y%m%d)
-git branch --show-current
+# checkout -b fails if the branch already exists — stop rather than
+# writing test files on whatever branch happens to be checked out
+git checkout -b "test-<TICKET-ID>-$(date +%Y%m%d)" || exit 1
+[ "$(git branch --show-current)" = "test-<TICKET-ID>-$(date +%Y%m%d)" ] || exit 1
 ```
 
 #### 5.2: Create Test Files in the New Branch
@@ -343,9 +358,11 @@ before reporting completion.
   topology naming, and duplicate suspects (criteria C1/C2/C3/C7 of the edge
   test criteria), and prints the AC->test map. **The check only counts as
   passed when the report shows the expected files were parsed and every
-  test carries a traceability marker** — "0 tests checked" or a run of
-  missing-marker warnings is a failure (wrong paths or unmarked tests),
-  not a green result
+  test carries a traceability marker** — when scenarios were generated,
+  "0 tests checked" or a run of missing-marker warnings is a failure
+  (wrong paths or unmarked tests), not a green result. (When the gap
+  analysis found no scenarios, validation is skipped entirely per the
+  no-scenarios completion path — that zero is a success.)
 - **Logic smoke**: execute any non-trivial generated logic with
   representative inputs before finishing — a focused `go test` / Ginkgo
   run with synthetic data, no cluster. Compilation and lint cannot catch
@@ -360,7 +377,9 @@ must land in the index, not just on disk:
 
 ```bash
 cd "<user-provided-target-repo-path>" || exit 1
-git add <every-touched-test-file-path(s)>
+# stage every modified file — helper/resource files extended in Step 4
+# must land with the tests that use them
+git add <every-modified-file-including-helpers-and-resources>
 git status
 ```
 
