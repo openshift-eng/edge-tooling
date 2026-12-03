@@ -960,9 +960,16 @@ def _key_number(key):
 
 # ---------------------------------------------------------------- report
 
-OWNER_LINE_LIMIT = 10  # owner lines per reply
-LINE_CHARS = 200  # longest owner line
-PEOPLE_NAMES = 8  # names on the top post's third line
+OWNER_LINE_LIMIT = 6  # owners per reply; the HTML report lists everyone
+ISSUE_LINES = 8  # issue lines under one owner, then "+N more issue(s) in the attached file"
+LINE_KEYS = 8  # keys on one issue line, then "+N more in the attached file" (Slack caps a message at 40,000 characters)
+SME_KEYS = 10  # feature keys on the "assign SMEs" line
+REST_NAMES = 10  # names on the "+N more people" line
+LEFT_OUT_CHARS = 2000  # the "Left out" line; the HTML report lists everything left out
+REPLY_CHARS = 39000  # one Slack message (Slack's limit is 40,000 characters)
+JIRA_BROWSE = "https://redhat.atlassian.net/browse/"
+IN_FILE = "in the attached file"
+SPRINT_ICON, REFINEMENT_ICON, RELEASE_ICON, EPIC_ICON = ":dart:", ":clipboard:", ":rocket:", ":books:"
 
 
 def mention(owner, mentions):
@@ -973,12 +980,25 @@ def mention(owner, mentions):
     return next((v for k, v in (mentions or {}).items() if normalize_name(k) == key), None) or owner
 
 
+def jira_link(key):
+    """A Jira key as a Slack link to the issue: ``<https://…/browse/KEY|KEY>``."""
+    return f"<{JIRA_BROWSE}{key}|{key}>"
+
+
+def plural(n, word):
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
+def _cap(text):
+    return text[:1].upper() + text[1:]
+
+
 def _entries(findings, team_owner, team_items=(), new_keys=None):
     """Findings → {owner: [entry]}, one entry per key with its labels in order.
 
     Owner None goes to the Scrum Master (``team_owner``), else stays None
     ("no owner set"). Team items (``team_items`` texts) are owned by the Scrum
-    Master and listed first on that line.
+    Master; they are entries without a key.
     """
     groups = {}
     for text in team_items:
@@ -998,112 +1018,67 @@ def _entries(findings, team_owner, team_items=(), new_keys=None):
     return groups
 
 
-SEGMENT_KEYS = 5  # keys shown for one shared label, then "(+N)"
-
-
-def _item_text(entry, labels=None):
-    labels = entry["labels"] if labels is None else labels
-    if entry["key"] is None:
-        return ", ".join(labels)
-    return f"{'🆕 ' if entry.get('new') else ''}{entry['key']} ({', '.join(labels)})"
-
-
-def _key_list(entries, limit=SEGMENT_KEYS):
-    """``OCPSTRAT-3331, 4055, 4057 (+2)``: a key repeating the previous key's
-    project is shortened to its number; keys past ``limit`` become "(+N)"."""
-    parts, prev = [], None
-    for e in entries[:limit]:
-        project, _, num = e["key"].rpartition("-")
-        parts.append(("🆕 " if e.get("new") else "") + (num if project and project == prev else e["key"]))
-        prev = project
-    more = len(entries) - limit
-    return ", ".join(parts) + (f" (+{more})" if more > 0 else "")
-
-
-def _segments(entries):
-    """An owner's entries as ``(kind, payload, problems)`` segments: team items
-    first; then each label shared by several keys as "label for KEY, KEY";
-    then each key's other labels as "KEY (label, label)". Returns
-    ``(segments, compressed)``."""
-    keyed = [e for e in entries if e["key"] is not None]
-    by_label = {}
-    for e in keyed:
-        for label in e["labels"]:
-            by_label.setdefault(label, []).append(e)
-    shared = sorted((label for label, es in by_label.items() if len(es) > 1), key=lambda label: -len(by_label[label]))
-    segs = [("text", ", ".join(e["labels"]), len(e["labels"])) for e in entries if e["key"] is None]
-    for label in shared:
-        es = sorted(by_label[label], key=lambda e: _key_number(e["key"]))
-        segs.append(("text", f"{label} for {_key_list(es)}", len(es)))
-    for e in keyed:
-        rest = [label for label in e["labels"] if label not in shared]
-        if rest:
-            segs.append(("item", dict(e, labels=rest), len(rest)))
-    return segs, bool(shared)
-
-
-def _owner_line(who, entries):
-    """``• who: KEY (label, label), KEY (label)``, at most ``LINE_CHARS`` long.
-
-    A label several of the owner's keys share is written once: "label for
-    KEY, KEY, KEY (+N)" (segments then separated by "; "). What does not fit
-    ends as "+N more problem(s)".
-    """
-    head = f"• {who}: "
-    segs, compressed = _segments(entries)
-    sep = "; " if compressed else ", "
-    texts = [_item_text(p) if kind == "item" else p for kind, p, _ in segs]
-    parts = []
-    for n, text in enumerate(texts):
-        rest = sum(c for _, _, c in segs[n + 1:])
-        tail = f" +{rest} more problem(s)" if rest else ""
-        if len(head + sep.join(parts + [text]) + tail) <= LINE_CHARS:
-            parts.append(text)
-            continue
-        dropped = sum(c for _, _, c in segs[n:])
-        if parts:
-            return head + sep.join(parts) + f" +{dropped} more problem(s)"
-        kind, payload, count = segs[0]
-        if kind == "item":  # one key with many labels: keep its first labels
-            for k in range(count - 1, 0, -1):
-                text = _item_text(payload, payload["labels"][:k])
-                more = f" +{dropped - k} more problem(s)"
-                if len(head + text + more) <= LINE_CHARS:
-                    return head + text + more
-        more = f" +{dropped - 1} more problem(s)" if dropped > 1 else ""
-        return (head + text)[:LINE_CHARS - len(more) - 1] + "…" + more
-    return head + sep.join(parts)
+def _issue_lines(entries):
+    """An owner's issues below their name: ``    ◦ KEY, KEY: label, label``, one line per set of
+    problems (issues with the same problems share a line), at most ``ISSUE_LINES`` lines."""
+    sets = {}
+    for e in entries:
+        if e["key"]:
+            sets.setdefault(tuple(e["labels"]), []).append(e)
+    order = sorted(sets.items(), key=lambda kv: (-len(kv[0]), min(_key_number(e["key"]) for e in kv[1])))
+    lines = []
+    for labels, es in order:
+        es = sorted(es, key=lambda e: _key_number(e["key"]))
+        keys = ", ".join(("🆕 " if e.get("new") else "") + jira_link(e["key"]) for e in es[:LINE_KEYS])
+        if len(es) > LINE_KEYS:
+            keys += f", +{len(es) - LINE_KEYS} more {IN_FILE}"
+        lines.append(f"    ◦ {keys}: {', '.join(labels)}")
+    if len(lines) > ISSUE_LINES:
+        more = sum(len(es) for _, es in order[ISSUE_LINES - 1:])
+        lines = lines[:ISSUE_LINES - 1] + [f"    ◦ +{plural(more, 'more issue')} {IN_FILE}"]
+    return lines
 
 
 def _owner_block(groups, mentions, limit=OWNER_LINE_LIMIT):
-    """``(lines, overflow keys, owners in order)``: the owner of team items
-    (re-plan / re-scope the sprint) first, then owners with the most items, at
-    most ``limit`` lines; the rest's keys overflow."""
-    owners = sorted(groups, key=lambda o: (not any(e["key"] is None for e in groups[o]), -len(groups[o]),
-                                           o is None, str(o or "").casefold()))
-    lines = [_owner_line(mention(o, mentions), groups[o]) for o in owners[:limit]]
-    overflow = [e["key"] for o in owners[limit:] for e in groups[o] if e["key"]]
-    return lines, overflow, owners
+    """``(lines, owners)``: the owners with the most issues first, at most ``limit`` of them,
+    each ``• owner`` with their issues below; one more line names the rest, whose items are in
+    the HTML report. Team items (entries without a key) are not owner lines (:func:`_team_lines`)."""
+    owners = sorted((o for o in groups if any(e["key"] for e in groups[o])),
+                    key=lambda o: (-sum(1 for e in groups[o] if e["key"]), o is None, str(o or "").casefold()))
+    lines = []
+    for o in owners[:limit]:
+        lines.append(f"• {mention(o, mentions)}")
+        lines += _issue_lines(groups[o])
+    rest = owners[limit:]
+    if rest:
+        who = "person" if len(rest) == 1 else "people"
+        names = ", ".join(o or "no owner set" for o in rest[:REST_NAMES])
+        more = f", +{len(rest) - REST_NAMES} more" if len(rest) > REST_NAMES else ""
+        lines.append(f"+ {len(rest)} more {who} {IN_FILE}: {names}{more}")
+    return lines, owners
 
 
-def _shown(owners, label, limit=OWNER_LINE_LIMIT):
-    return f"; {limit} of {len(owners)} {label} shown" if len(owners) > limit else ""
+def _team_lines(groups, team_owner, mentions):
+    """Team items (re-plan or re-scope the sprint), each with the Scrum Master."""
+    who = mention(team_owner, mentions)
+    return [f"• {_cap(label)} ({who})" for e in groups.get(team_owner, []) if e["key"] is None
+            for label in e["labels"]]
 
 
-def _no_sme_line(keys, who):
-    """``• Leads, assign SMEs (who): N feature(s) have no SME: KEY, KEY (+N)``, within ``LINE_CHARS``."""
-    head = f"• Leads, assign SMEs{f' ({who})' if who else ''}: {len(keys)} feature(s) have no SME: "
-    entries = [{"key": k} for k in keys]
-    for limit in range(len(entries), 0, -1):
-        line = head + _key_list(entries, limit)
-        if len(line) <= LINE_CHARS:
-            return line
-    return head + f"(+{len(keys)})"
+def _sme_line(keys, who):
+    """``• Assign SMEs to N features (who): KEY, KEY``, at most ``SME_KEYS`` keys."""
+    shown = ", ".join(jira_link(k) for k in keys[:SME_KEYS])
+    more = f", +{len(keys) - SME_KEYS} more {IN_FILE}" if len(keys) > SME_KEYS else ""
+    return f"• Assign SMEs to {plural(len(keys), 'feature')}{f' ({who})' if who else ''}: {shown}{more}"
+
+
+def _quote(lines):
+    return [f"> {line}" for line in lines if line]
 
 
 def _sprint_when(s):
-    """``week N, mode``; ``final week`` (in place of both) in the sprint's last week."""
-    return "final week" if s.get("final_week") else f"week {s['week']}, {s['mode']}"
+    """``week N``; ``final week`` in the sprint's last week."""
+    return "final week" if s.get("final_week") else f"week {s['week']}"
 
 
 def _still_open_text(end):
@@ -1119,28 +1094,38 @@ def _still_open_text(end):
     return f"{text}: {', '.join(parts)}"
 
 
-def _sprint_header(s, owners):
-    head = f"*Sprint health: {s['sprint']}* ({_sprint_when(s)}): "
+def _capacity_text(s):
+    cap = s.get("capacity") or {}
+    if cap.get("capacity_sp") is None:
+        return "capacity not available"
+    return f"capacity *{cap['capacity_sp']:g} SP* ({cap['label']})"
+
+
+def _sprint_lines(s):
+    """The sprint health reply's title and summary figures."""
+    lines = [f"*{SPRINT_ICON} Sprint health · {s['sprint']}, {_sprint_when(s)}*"]
+    figures = []
     if s["mode"] == "capacity":
-        cap = s.get("capacity") or {}
-        cap_txt = (f"{cap['capacity_sp']:g} SP ({cap['label']})" if cap.get("capacity_sp") is not None
-                   else "not available")
-        head += (f"committed {s['committed_sp']} SP in {s['issues']} issue{'s' if s['issues'] != 1 else ''}; "
-                 f"capacity {cap_txt}; ✓ {s.get('ready', 0)} ready")
+        line = f"Committed *{s['committed_sp']} SP* in {plural(s['issues'], 'issue')} · {_capacity_text(s)}"
+        cap = (s.get("capacity") or {}).get("capacity_sp")
+        if cap is not None and s["committed_sp"] > cap:
+            line += f" · *{round(s['committed_sp'] - cap, 1):g} SP over*"
+        figures += [line, f"{s.get('ready', 0)} of {plural(s['issues'], 'issue')} ready"]
     else:
         b = s.get("burndown", {})
-        head += (f"{b['done_sp']} of {b['total_sp']} SP done, {b['expected_done_sp']:g} expected ({b['status']})"
-                 if "expected_done_sp" in b else f"{s['committed_sp']} SP committed ({b.get('status', 'burndown not available')})")
+        figures.append(f"*{b['done_sp']} of {b['total_sp']} SP* done, {b['expected_done_sp']:g} expected ({b['status']})"
+                       if "expected_done_sp" in b
+                       else f"{s['committed_sp']} SP committed ({b.get('status', 'burndown not available')})")
         still_open = s.get("still_open")
         if still_open:
-            head += f"; {_still_open_text(still_open)}"
+            figures.append(_cap(_still_open_text(still_open)))
         else:
-            head += (f"; ✓ {s.get('ready', 0)} open issues not blocked" if s.get("links_complete", True)
-                     else "; blocked-by links not checked")
+            figures.append(f"{plural(s.get('ready', 0), 'open issue')} not blocked" if s.get("links_complete", True)
+                           else "Blocked-by links not checked")
     goal = s.get("goal")
     if goal:
-        head += f"; goal: {(goal.get('rating') + ' ') if goal.get('rating') else ''}{goal.get('note') or ''}".rstrip()
-    return head + _shown(owners, "owners")
+        figures.append(f"Goal: {(goal.get('rating') + ' ') if goal.get('rating') else ''}{goal.get('note') or ''}".rstrip())
+    return lines + _quote(figures)
 
 
 def _sprint_figures(s):
@@ -1149,57 +1134,111 @@ def _sprint_figures(s):
         cap = s.get("capacity") or {}
         cap_txt = (f"{cap['capacity_sp']:g} SP ({cap['label']})" if cap.get("capacity_sp") is not None
                    else "not available")
-        return f"committed {s['committed_sp']} SP in {s['issues']} issue{'s' if s['issues'] != 1 else ''}; capacity {cap_txt}"
+        return f"committed {s['committed_sp']} SP in {plural(s['issues'], 'issue')}; capacity {cap_txt}"
     b = s.get("burndown", {})
     if "expected_done_sp" in b:
         return f"{b['done_sp']} of {b['total_sp']} SP done, {b['expected_done_sp']:g} expected ({b['status']})"
     return f"{s['committed_sp']} SP committed ({b.get('status', 'burndown not available')})"
 
 
-def _section_header(sec):
-    """One section's header text (no owner lines)."""
+def section_name(sec):
+    """A release section's name: ``5.2 refinement`` or ``5.1 release health``."""
+    return f"{sec['release']} refinement" if sec.get("kind") == REFINEMENT else f"{sec['release']} release health"
+
+
+def _section_lines(sec):
+    """One release section's title and summary figures."""
     if sec.get("kind") == REFINEMENT:
         where = f"refinement sprint {sec['refinement_sprint']}" if sec.get("refinement_sprint") else "refinement"
-        return f"*{sec['release']} refinement* ({where}): {sec['checked']} feature(s) checked; ✓ {sec['clean']} ready"
+        parts = [f"{plural(sec['checked'], 'feature')} checked", f"{sec['clean']} ready"]
+        if sec.get("spike_needed"):
+            parts.append(f"{sec['spike_needed']} need a refinement spike this sprint")
+        return [f"*{REFINEMENT_ICON} {section_name(sec)} · {where}*"] + _quote([" · ".join(parts)])
     phase = "pencils-down sprint" if sec.get("pencils_down") else sec["phase"]
-    head = f"*{sec['release']} release health* ({phase}): "
     if sec.get("capacity_sp") is not None:
-        head += f"scope {sec['scope_sp']} SP vs capacity {sec['capacity_sp']} SP"
+        first = f"Scope *{sec['scope_sp']} SP* vs capacity *{sec['capacity_sp']} SP*"
     else:
-        head += f"scope {sec['scope_sp']} SP; capacity not available ({sec.get('velocity_reason') or 'velocity not measured'})"
+        first = (f"Scope *{sec['scope_sp']} SP* · capacity not available "
+                 f"({sec.get('velocity_reason') or 'velocity not measured'})")
     if sec.get("unpointed_items"):
-        head += f"; {sec['unpointed_items']} unpointed items not counted"
+        first += f" · {plural(sec['unpointed_items'], 'unpointed item')} not counted"
     if sec.get("expected_pct") is not None:
-        head += f"; {sec['expected_pct']}% of development expected done"
+        first += f" · {sec['expected_pct']}% of development expected done"
+    figures = [first]
     if sec.get("checked") is not None:
         not_checked = [c for c in sec.get("not_checked") or [] if c != "schedule"]
         if "schedule" in (sec.get("not_checked") or []):
-            head += "; schedule not checked"  # no on-track count without the schedule check
+            second = "Schedule not checked"  # no on-track count without the schedule check
         else:
-            head += f"; ✓ {sec['clean']} of {sec['checked']} feature(s) on track"
+            second = f"{sec['clean']} of {plural(sec['checked'], 'feature')} on track"
         unchecked = sec.get("blocks_unchecked")
         if unchecked:
-            head += " (blocks not checked)" if unchecked == "all" else f" (blocks not checked for {unchecked})"
+            second += " (blocks not checked)" if unchecked == "all" else f" (blocks not checked for {unchecked})"
         if not_checked:
-            head += f" ({', '.join(not_checked)} not checked)"
-    return head
+            second += f" ({', '.join(not_checked)} not checked)"
+        figures.append(second)
+    return [f"*{RELEASE_ICON} {section_name(sec)} · {phase}*"] + _quote(figures)
 
 
-def _epic_header(sec, owners):
+def _epic_lines(sec):
+    """The epic fields reply's title and summary figures; None when there is nothing to say."""
+    n = sec["flagged"]
+    title = f"*{EPIC_ICON} Epic fields*"
+    if not n:  # "all complete" only when epics were actually checked
+        return [title] + _quote([f"All {plural(sec['epics_checked'], 'active epic')} complete"]) \
+            if sec["epics_checked"] else None
     counts = [f"{len(sec['checks'][cid])} {label}" for cid, label in EPIC_CHECKS + (NO_ASSIGNEE,)
               if sec["checks"].get(cid)]
-    n = sec["flagged"]
-    if not n:  # "✓ all complete" only when epics were actually checked
-        return f"*Epic fields* ✓ all {sec['epics_checked']} active epics complete" if sec["epics_checked"] else None
-    head = (f"*Epic fields* ({n} epic{'s' if n != 1 else ''}: {', '.join(counts)}; "
-            f"✓ {sec.get('clean', sec['epics_checked'] - n)} complete{_shown(owners, 'owners')})")
+    figures = [f"{n} of {plural(sec['epics_checked'], 'epic')} need fixes: {' · '.join(counts)}"]
     if sec["checks"].get("target_version_differs"):
-        head += f'. Key: "{DRIFT_LABEL}" = {DRIFT_QUESTION}'
-    return head
+        figures.append(f'"{DRIFT_LABEL}": {DRIFT_QUESTION}')
+    return [title] + _quote(figures)
 
 
 def _left_out_line(entries):
-    return "Left out: " + "; ".join(f"{x['what']}: {x['why']}" for x in entries)
+    """``_Left out:_ what: why; …``, at most ``LEFT_OUT_CHARS``: the rest is counted and is in the
+    HTML report."""
+    parts = [f"{x['what']}: {x['why']}" for x in entries]
+    line = "_Left out:_ " + "; ".join(parts)
+    if len(line) <= LEFT_OUT_CHARS:
+        return line
+    shown = []
+    for part in parts:
+        if len("_Left out:_ " + "; ".join(shown + [part])) > LEFT_OUT_CHARS - 60:
+            break
+        shown.append(part)
+    if not shown:  # one very long reason: cut, and say where it is whole
+        shown = [parts[0][:LEFT_OUT_CHARS - 120].rstrip() + f"… (the full reason is {IN_FILE})"]
+    rest = len(parts) - len(shown)
+    return "_Left out:_ " + "; ".join(shown) + (f"; +{rest} more {IN_FILE}" if rest else "")
+
+
+def cc_replies(names, attached=False):
+    """The CC line: "CC: " and every name, in as many replies as Slack's message limit needs
+    (none when nobody has items). Every name is kept; a short line is one reply."""
+    if not names:
+        return []
+    tail = " · your items are in the attached report: pick your name" if attached else ""
+    out, line = [], "CC: "
+    for name in names:
+        piece = name if line in ("CC: ", "CC (continued): ") else ", " + name
+        if len(line) + len(piece) + len(tail) > REPLY_CHARS:
+            out.append(line)
+            line, piece = "CC (continued): ", name
+        line += piece
+    return out + [line + tail]
+
+
+def _bounded(text, note=f"… (cut here: the rest is {IN_FILE})"):
+    """One reply within Slack's message limit: cut at a line, ending with ``note``."""
+    if len(text) <= REPLY_CHARS:
+        return text
+    cut = text[:REPLY_CHARS - len(note) - 1]
+    return cut[:cut.rfind("\n")] + "\n" + note if "\n" in cut else cut + note
+
+
+def _group(title, lines):
+    return ["", f"*{title}*"] + lines if lines else []
 
 
 def sprint_health_failure(sprint, missing=()):
@@ -1221,27 +1260,35 @@ def sprint_health_failure(sprint, missing=()):
     return f"{NOT_POSTED}: {SPRINT_HEALTH} incomplete: " + ("; ".join(whys) or "no sprint health result")
 
 
-def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, epic_gaps=None):
-    """Assemble the Slack post: a 3-line top post and at most 3 thread replies.
+def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, epic_gaps=None, attached=False):
+    """Assemble the Slack post: a 3-line top post and at most 3 thread replies, plus every
+    finding for the HTML report.
 
     ``sprint`` is :func:`sprint_health` output (or None); ``sections`` are
     :func:`release_health` / :func:`refinement_gaps` outputs; ``missing`` lists
     ``{"what", "why"}`` left out; ``mentions`` maps a display name to a Slack
     mention; ``team_owner`` is the Scrum Master: owner of team items and of
     anything with no owner. ``epic_gaps`` is :func:`epic_field_gaps` output,
-    informational: it never changes the top post.
+    informational: it never changes the top post. ``attached``: the HTML report
+    is attached in the thread (the top post says so).
 
     Top post: status and where we are; the biggest risk (or "No risks this
-    week"); "N people have items: …" (sprint and release owners, at most 8
-    names). Replies, in order: sprint health; release or refinement health (all
-    sections in one reply; none when no release is in progress); epic fields.
-    Each reply is one header line and at most 10 owner lines
-    (``• owner: KEY (label, label)``, at most 200 characters); the keys of
-    further owners and everything left out go on ONE "Left out:" line at the
-    end of the last reply. Returns ``{"top_post", "top_post_text", "replies",
-    "action_count", "people"}``. ``top_post`` is the list of the three lines;
-    ``top_post_text`` (one string) and each entry of ``replies`` (one string per
-    thread reply) are the Slack message texts to post.
+    week"); "N people have items" (no names). ``cc``: the CC line mentioning
+    everyone with items, the weekly report's thread reply (:func:`cc_replies`:
+    several replies when one would pass Slack's limit). Replies, in order:
+    sprint health; release or refinement health (all sections in one reply;
+    none when no release is in progress); epic fields. Each reply is a title
+    line, its figures in a quote, then "Team action" and the owners: at most 6
+    owners (``• owner`` with ``◦ KEY: label`` lines below, every key a Jira
+    link), the rest named on one line. What could not be computed goes on ONE
+    "Left out" line at the end of the last reply. The weekly report posts the
+    top post with the ``cc`` reply and attaches the HTML report, which carries
+    every section's detail (:func:`weekly_report_files.weekly_post`); the
+    replies are each section's Slack text. Returns ``{"top_post",
+    "top_post_text", "replies", "action_count", "people", "cc", "findings",
+    "team_actions", "left_out"}``: ``findings`` (``{"section", "owner", "key",
+    "labels"}``, everyone) and ``team_actions`` (``{"section", "text", "owner",
+    "keys"}``) feed the HTML report.
     """
     left_out_sprint = []
     if sprint and sprint.get("skipped"):
@@ -1253,15 +1300,21 @@ def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, e
     risks = [r for p in parts for r in p["risks"]]
     left_out = list(missing) + left_out_sprint + [x for p in parts for x in p.get("left_out", [])]
     status = RED if any(r["severity"] == RED for r in risks) else YELLOW if risks or left_out else GREEN
-    replies, overflow_notes, people = [], [], {}
+    replies, people, findings, team_actions = [], {}, [], []
 
     def count_people(groups):
         for owner, entries in groups.items():
             if owner:
                 people[owner] = people.get(owner, 0) + len(entries)
 
+    def collect(section, groups):
+        for owner, entries in groups.items():
+            for e in entries:
+                if e["key"]:
+                    findings.append({"section": section, "owner": owner, "key": e["key"], "labels": list(e["labels"])})
+
     epic_no_owner = set()
-    epic_lines, epic_left_out, epic_ok, epic_overflow = [], [], None, []
+    epic_lines, epic_left_out, epic_ok = [], [], None
     if epic_gaps is not None:
         try:
             if epic_gaps.get("kind") != EPIC_FIELDS:
@@ -1269,88 +1322,93 @@ def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, e
             # Validate the whole section before it changes anything else in the report.
             omitted = [{"what": str(x["what"]), "why": str(x["why"])} for x in epic_gaps["left_out"]]
             no_owner = set()
-            lines, groups, overflow, owners, ok = [], {}, [], [], None
+            lines, groups, ok = [], {}, None
             if not epic_gaps["flagged"]:
-                if epic_gaps.get("complete"):  # "✓ all complete" only after a complete run
-                    ok = _epic_header(epic_gaps, [])  # shown only to carry the Left out line
+                if epic_gaps.get("complete"):  # "all complete" only after a complete run
+                    ok = _epic_lines(epic_gaps)  # shown only to carry the Left out line
             else:
-                findings = [{"key": e["key"], "owner": e["owner"], "label": label, "check": "epic"}
-                            for e in epic_gaps["epics"] for label in e["problems"]]
+                epic_findings = [{"key": e["key"], "owner": e["owner"], "label": label, "check": "epic"}
+                                 for e in epic_gaps["epics"] for label in e["problems"]]
                 new_keys = {e["key"] for e in epic_gaps["epics"] if e.get("new")}
-                groups = _entries(findings, team_owner, new_keys=new_keys)
-                lines, overflow, owners = _owner_block(groups, mentions)
-                # Shown means on an owner line within the cap (the label itself may still be cut).
-                no_owner = {e["key"] for o in owners[:OWNER_LINE_LIMIT] for e in groups[o]
-                            if NO_ASSIGNEE[1] in e["labels"]}
-                lines = [_epic_header(epic_gaps, owners)] + lines
+                groups = _entries(epic_findings, team_owner, new_keys=new_keys)
+                block, owners = _owner_block(groups, mentions)
+                # An epic's missing owner is shown here (any owner: everyone is in the HTML report).
+                no_owner = {e["key"] for o in owners for e in groups[o] if NO_ASSIGNEE[1] in e["labels"]}
+                lines = _epic_lines(epic_gaps) + _group("Owners", block)
         except (AttributeError, KeyError, TypeError, ValueError):
             epic_left_out = [{"what": _EPIC_SECTION, "why": "result not readable"}]
         else:
             epic_lines, epic_ok, epic_left_out, epic_no_owner = lines, ok, omitted, no_owner
             count_people(groups)  # everyone tagged counts, epic fields included
-            if overflow:
-                epic_overflow = [{"what": f"{len(owners) - OWNER_LINE_LIMIT} more owner(s) in epic fields",
-                                  "why": ", ".join(dict.fromkeys(overflow))}]
+            collect("Epic fields", groups)
 
     if sprint:
         groups = _entries(sprint["items"], team_owner, sprint.get("team_items", ()))
-        lines, overflow, owners = _owner_block(groups, mentions)
-        replies.append([_sprint_header(sprint, owners)] + lines)
+        block, _ = _owner_block(groups, mentions)
+        team = _team_lines(groups, team_owner, mentions)
+        heading = "Fix before the sprint gets going" if sprint["mode"] == "capacity" else "Owners"
+        replies.append(_sprint_lines(sprint) + _group("Team action", team) + _group(heading, block))
         count_people(groups)
-        if overflow:
-            overflow_notes.append({"what": f"{len(owners) - OWNER_LINE_LIMIT} more owner(s) in sprint health",
-                                   "why": ", ".join(dict.fromkeys(overflow))})
+        collect(SPRINT_HEALTH, groups)
+        team_actions += [{"section": SPRINT_HEALTH, "text": _cap(t), "owner": team_owner, "keys": []}
+                         for t in sprint.get("team_items", ())]
     if sections:
         # Not repeated across replies: an epic's missing owner is shown once, in epic fields.
-        findings = [f for sec in sections for f in sec["items"]
-                    if not (f["check"] == "epic_no_owner" and f.get("epic") in epic_no_owner)]
-        specials = []
-        no_sme = sorted({f["key"] for f in findings if f["check"] == "no_sme"}, key=_key_number)
+        section_findings = [(sec, f) for sec in sections for f in sec["items"]
+                            if not (f["check"] == "epic_no_owner" and f.get("epic") in epic_no_owner)]
+        no_sme = sorted({f["key"] for _, f in section_findings if f["check"] == "no_sme"}, key=_key_number)
+        team = []
         if no_sme:  # one line for the leads, tagging the Scrum Master
-            specials.append(_no_sme_line(no_sme, mention(team_owner, mentions) if team_owner else None))
+            team.append(_sme_line(no_sme, mention(team_owner, mentions) if team_owner else None))
             if team_owner:
                 people[team_owner] = people.get(team_owner, 0) + 1
-        needed = sum(sec.get("spike_needed") or 0 for sec in sections)
-        if needed:
-            specials.append(f"• {needed} feature(s) need a refinement spike this sprint")
-        groups = _entries([f for f in findings if f["check"] != "no_sme"], team_owner)
-        limit = OWNER_LINE_LIMIT - len(specials)
-        lines, overflow, owners = _owner_block(groups, mentions, limit)
-        replies.append([" · ".join(_section_header(sec) for sec in sections) + _shown(owners, "owners", limit)]
-                       + specials + lines)
+            team_actions.append({"section": " · ".join(section_name(s) for s in sections),
+                                 "text": f"Assign SMEs to {plural(len(no_sme), 'feature')}",
+                                 "owner": team_owner, "keys": no_sme})
+        for sec in sections:
+            if sec.get("spike_needed"):
+                team_actions.append({"section": section_name(sec), "owner": None, "keys": [],
+                                     "text": f"{plural(sec['spike_needed'], 'feature')} need a refinement spike this sprint"})
+        groups = _entries([f for _, f in section_findings if f["check"] != "no_sme"], team_owner)
+        block, _ = _owner_block(groups, mentions)
+        titles = []
+        for n, sec in enumerate(sections):
+            titles += ([""] if n else []) + _section_lines(sec)
+        replies.append(titles + _group("Team action", team) + _group("Owners", block))
         count_people(groups)
-        if overflow:
-            overflow_notes.append({"what": f"{len(owners) - limit} more owner(s) in release health",
-                                   "why": ", ".join(dict.fromkeys(overflow))})
-    all_left_out = left_out + overflow_notes + epic_overflow + epic_left_out
+        for sec in sections:  # the HTML report lists the no-SME features too, under their owners
+            collect(section_name(sec), _entries([f for s, f in section_findings if s is sec], team_owner))
+    all_left_out = left_out + epic_left_out
     if epic_lines:
         replies.append(epic_lines)
     elif epic_ok and all_left_out:
-        replies.append([epic_ok])
+        replies.append(epic_ok)
     if all_left_out:
         if replies:
-            replies[-1] = replies[-1] + [_left_out_line(all_left_out)]
+            replies[-1] = replies[-1] + ["", _left_out_line(all_left_out)]
         else:
             replies.append([_left_out_line(all_left_out)])
 
     where = []
     if sprint:
-        where.append(f"{sprint['sprint']} ({_sprint_when(sprint)})")
+        where.append(f"{sprint['sprint']}, {_sprint_when(sprint)}")
     where += [f"{s['release']} {s['phase']}" for s in sections]
-    top = [f"{status} Edge weekly health: " + ("; ".join(where) or "sprint data not available")]
+    top = [f"{status} *Edge weekly health · " + (" · ".join(where) or "sprint data not available") + "*"]
     if risks:
         biggest = next((r for r in risks if r["severity"] == RED), risks[0])
-        top.append(f"Biggest risk: {biggest['text']}")
+        top.append(f"*Biggest risk:* {biggest['text']}")
     else:
         top.append("No risks this week" + (f": {_sprint_figures(sprint)}" if sprint else ""))
     ranked = sorted(people, key=lambda p: (-people[p], p.casefold()))
-    names = ", ".join(mention(p, mentions) for p in ranked[:PEOPLE_NAMES])
-    more = f", +{len(ranked) - PEOPLE_NAMES} more" if len(ranked) > PEOPLE_NAMES else ""
-    top.append(f"{len(ranked)} {'person has' if len(ranked) == 1 else 'people have'} items"
-               + (f": {names}{more}" if ranked else ""))
+    third = f"{len(ranked)} {'person has' if len(ranked) == 1 else 'people have'} items"
+    if attached and ranked:
+        third += " · everyone's items, filterable by name, in the thread"
+    top.append(third)  # no names here: everyone with items is mentioned on the CC line
+    cc = cc_replies([mention(p, mentions) for p in ranked], attached)
     action_count = sum(len(p.get("items", [])) + len(p.get("team_items", [])) for p in parts)
-    return {"top_post": top, "top_post_text": "\n".join(top), "replies": ["\n".join(r) for r in replies],
-            "action_count": action_count, "people": ranked}
+    return {"top_post": top, "top_post_text": "\n".join(top), "replies": [_bounded("\n".join(r)) for r in replies],
+            "action_count": action_count, "people": ranked, "cc": cc, "findings": findings,
+            "team_actions": team_actions, "left_out": all_left_out}
 
 
 # ---------------------------------------------------------------- shared fetches (weekly report)

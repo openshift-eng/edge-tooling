@@ -10,6 +10,7 @@ must end with the same "not posted" line.
 
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -44,12 +45,17 @@ class FakeCoordinator:
         self.run = ch.WeeklyRun(w, today, sandbox)  # its simulated tools, with their own call counts
         self.run.active = None
         self.answerers, self.reads = {}, {}
+        self.drop_fields = {}  # fetch name: how many of its pages come back without custom fields
 
     def query_jira(self, args):
         predicate = ad._page_query(args["jql"])[0]
         name, items = self.specs[predicate]
         answer = self.answerers.setdefault(name, self.run.answerer(name, items))
-        return answer(args["jql"])
+        text = answer(args["jql"])
+        if self.drop_fields.get(name):  # the call made without its extra_fields
+            self.drop_fields[name] -= 1
+            text = re.sub(r"(?m)^    (?:customfield_\d+|project): .*\n?", "", text)
+        return text
 
     def get_jira_issue(self, args):
         key = args["issue_key"]
@@ -88,7 +94,9 @@ class FakeCoordinator:
 
     def resolve_identity(self, args):
         user = ch.SLACK.get(args["identifier"])
-        return {"status": "ok", "slack_mention": f"<@{user}>"} if user else {"status": "not_found"}
+        asked = {"kind": "email", "identifier": args["identifier"]}
+        return ({"status": "ok", "input": asked, "slack_mention": f"<@{user}>"} if user
+                else {"status": "not_found", "input": asked})
 
     def answer(self, request):
         result = getattr(self, request["tool"])(request["args"])
@@ -109,23 +117,55 @@ def queries(w):
 _SEQ = [0]
 
 
-def answer_round(requests, answer):
-    """A round answered as chai-bot answers it: query_jira pages by result_id (a handle per
-    call, numbered in call order, CHAI-1450), the other calls packed by compact."""
-    compact, pages, loaded = {}, [], {}
+_ALL_HANDLES = []
+
+
+def made_out_of_order(compact, misorder):
+    """The compact entries as when the coordinator makes a round's first call of a tool after
+    its other calls of that tool (live, 2026-12-02: r3.26 after r3.27–r3.34), for each tool
+    in ``misorder`` (tool: rounds left to do it in) with two or more calls in the round."""
+    entries = list(compact.values())
+    for tool, left in misorder.items():
+        spots = [n for n, e in enumerate(entries) if e["tool"] == tool]
+        if left and len(spots) > 1:
+            first = entries[spots[0]]
+            for a, b in zip(spots, spots[1:]):
+                entries[a] = entries[b]
+            entries[spots[-1]] = first
+            misorder[tool] = left - 1
+    return {f"T{n}": e for n, e in enumerate(entries, 1)}
+
+
+def answer_round(requests, answer, legacy=False, misorder=None):
+    """A round answered as chai-bot answers it: each query_jira page by the result_id its call
+    returned, mapped to its request id (CHAI-1450), the other calls packed by compact. The
+    result numbers run backwards, as when calls are made in parallel and finish out of order:
+    the mapping, not the order, files each page. ``legacy`` answers as a skill copy from before
+    the mapping: numbers rise in call order and every stored handle so far goes as a list."""
+    compact, pages, loaded, found = {}, {}, {}, []
     for r in requests:
         text = answer(r)
         if r["tool"] == "query_jira" and not str(text).startswith("No issues found"):
-            _SEQ[0] += 1
-            handle = f"[buffer:jira_query#{_SEQ[0]}]"
-            pages.append(handle)
-            loaded[handle] = text
+            found.append((r, text))
         else:  # no result_id: compact packs it
             compact[f"T{len(compact) + 1}"] = {"tool": r["tool"], "result": text}
+    if misorder:
+        compact = made_out_of_order(compact, misorder)
+    _SEQ[0] += len(found) + 1
+    for n, (r, text) in enumerate(found):
+        handle = f"[buffer:jira_query#f{_SEQ[0] - len(found) + 1 + n if legacy else _SEQ[0] - n}]"
+        pages[r["id"]] = handle
+        loaded[handle] = text
+    if legacy:
+        _ALL_HANDLES.extend(pages.values())
+        return {"compact_obj": compact or None, "pages": list(_ALL_HANDLES), "loaded": loaded}
     return {"compact_obj": compact or None, "pages": pages, "loaded": loaded}
 
 
-def run_script(today, active, change=None, max_rounds=40):
+LAST_REPORT = []
+
+
+def run_script(today, active, change=None, max_rounds=40, legacy=False, drop_fields=None, misorder=None):
     """The script's outcome and its rounds, answered by the fake coordinator."""
     w = ch.world(active)
     if change:
@@ -135,13 +175,14 @@ def run_script(today, active, change=None, max_rounds=40):
         ref = Recording(w, today, ch.Sandbox(ref_dir))
         report = ref(active)
         expected = ({"status": "incomplete", "text": ref.status} if report is None
-                    else {"status": "report", "text": wr.thread_marked(ref.posted[0], ref.posted[1:])})
+                    else {"status": "report", "text": wr.weekly_post(report)})
         w2 = ch.world(active)
         if change:
             change(w2)
         fake = FakeCoordinator(w2, today, {ad._page_query(ad.page_jql(j))[0]: v for j, v in ref.specs.items()},
                                ch.Sandbox(fake_dir))
         fake.run.active = active
+        fake.drop_fields = dict(drop_fields or {})
         inputs = {"today": today, "engineer_count": 3, "absences": [], "scrum_master": ch.SCRUM_MASTER}
         out, rounds = wr.step(state, inputs=inputs, queries=queries(w2)), []
         while out["status"] == "fetch":
@@ -149,8 +190,139 @@ def run_script(today, active, change=None, max_rounds=40):
                 raise AssertionError(f"more than {max_rounds} rounds")
             rounds.append(out["requests"])
             assert not out["loads"], "the synthetic pages shorten no value"
-            out = wr.step(state, queries=queries(w2), **answer_round(out["requests"], fake.answer))
+            out = wr.step(state, queries=queries(w2), **answer_round(out["requests"], fake.answer, legacy, misorder))
+        LAST_REPORT[:] = [report]  # the reference report, for the sweep's HTML check
         return expected, out, rounds
+
+
+class SprintPageCheckTest(unittest.TestCase):
+    """A live run once posted 90 SP for 109: one sprint page came back without its story points
+    (the call made without its extra_fields) and nothing noticed. The sprint fetch also asks for
+    ``project``, set on every issue, so a page without it is not used; velocity pages carry the
+    Sprint field, which must name their sprint."""
+
+    JQL = "(project = USHIFT AND sprint = 4242) ORDER BY key DESC"
+    ARGS = {"jql": JQL, "extra_fields": "customfield_10028, customfield_10014, customfield_10470, project"}
+    VELOCITY = {"jql": JQL, "extra_fields": "resolutiondate, customfield_10028, customfield_10470, customfield_10020"}
+    SPRINT = "customfield_10020: Edge Sprint 7 (id 4242, active, board 1, start 2030-01-01, end 2030-01-21)"
+
+    def page(self, *fields):
+        return "Found 1 issues (showing 1):\n  [USHIFT-1] x\n    Type: Task | Status: To Do\n" + "".join(
+            f"    {f}\n" for f in fields)
+
+    def test_the_sprint_fetch_asks_for_the_marker(self):
+        self.assertIn(wr.MARKER_FIELD, ad.EXTRA_FIELDS["sprint_issues"])
+        self.assertIn(wr.MARKER_FIELD, ad.IGNORED_FIELDS)  # never read as data, never a warning
+
+    def test_a_page_without_the_marker_or_of_another_sprint_is_named(self):
+        gap = wr.sprint_page_gap
+        self.assertEqual("", gap(self.ARGS, self.page("customfield_10028: 3.0", "project: MicroShift")))
+        self.assertEqual("USHIFT-1 has no project field: the call was made without its extra_fields",
+                         gap(self.ARGS, self.page()))
+        self.assertEqual("", gap(self.VELOCITY, self.page(self.SPRINT)))
+        self.assertEqual("USHIFT-1 has no customfield_10020 field: the call was made without its extra_fields",
+                         gap(self.VELOCITY, self.page()))
+        self.assertEqual("USHIFT-1's Sprint field does not name sprint 4242: it is another call's page",
+                         gap(self.VELOCITY, self.page(self.SPRINT.replace("4242", "4241"))))
+        cut = (self.SPRINT[:40] + "; +3 more (continues: 40 of 900 characters; the full value is "
+               "[buffer:jira_extra#3]; read the rest with result_page or result_tail)")
+        self.assertEqual("", gap(self.VELOCITY, self.page(cut)))  # a value not shown whole is not judged
+        rejected = "Invalid extra_fields entries: project. Use Jira field IDs.\n" + self.page()
+        self.assertEqual("", gap(self.ARGS, rejected))  # the adapter makes the fetch incomplete
+        self.assertEqual("", gap({"jql": self.JQL}, self.page()))  # no marker asked for
+        self.assertEqual("", gap(dict(self.ARGS, jql="project = USHIFT AND sprint is EMPTY"), self.page()))
+
+    def test_a_page_dropped_once_is_asked_again_and_the_report_is_the_same(self):
+        expected, got, _ = run_script(ch.day(14, 2), 14, drop_fields={"sprint_issues": 1})
+        got.pop("html", None)
+        self.assertEqual("report", expected["status"])
+        self.assertEqual(expected, got)
+
+    def test_a_page_dropped_every_time_is_not_posted_with_the_reason(self):
+        expected, got, _ = run_script(ch.day(14, 2), 14, drop_fields={"sprint_issues": 9})
+        self.assertEqual("incomplete", got["status"])
+        self.assertRegex(got["text"], r"^Weekly health report not posted: round \d+: the page given for request "
+                                      r"r\d+\.\d+ is not its answer \(TEST-\d+ has no project field")
+
+    def test_a_velocity_page_without_its_fields_is_caught_too(self):
+        expected, got, _ = run_script(ch.day(14, 2), 14, drop_fields={"velocity_13": 1})
+        got.pop("html", None)
+        self.assertEqual(expected, got)
+
+
+class OutOfOrderCallTest(unittest.TestCase):
+    """Answers are matched to calls by order. A call made out of order (live, 2026-12-02)
+    hands each answer of that tool to another request: an answer that does not name its
+    request is asked for again once, and one that still does not is never used."""
+
+    def test_identities_made_out_of_order_once_give_the_same_report(self):
+        expected, got, rounds = run_script(ch.day(14, 2), 14, misorder={"resolve_identity": 1})
+        got.pop("html", None)
+        self.assertEqual("report", expected["status"])
+        self.assertIn("<@U000TEST1>", expected["text"])
+        self.assertEqual(expected, got)
+        asked = [r["args"]["identifier"] for rnd in rounds for r in rnd if r["tool"] == "resolve_identity"]
+        self.assertEqual(2 * len(set(asked)), len(asked))  # each asked for again once
+
+    def test_identities_always_out_of_order_never_mention_the_wrong_person(self):
+        expected, got, _ = run_script(ch.day(14, 2), 14, misorder={"resolve_identity": 99})
+        self.assertEqual("report", got["status"])
+        self.assertNotIn("<@", got["text"])  # plain names, never another person's mention
+        self.assertIn("CC: Alex Example, Morgan Manager", got["text"])
+
+    def test_checkin_calls_made_out_of_order_once_give_the_same_check_in(self):
+        want, _ = run_checkin(checkin_world())
+        for tool in ("github_pr_checks", "get_jira_issue", "resolve_identity"):
+            with self.subTest(tool=tool):
+                got, _ = run_checkin(checkin_world(), misorder={tool: 1})
+                self.assertEqual(want, got)
+
+    def test_pr_states_always_out_of_order_never_make_an_issue_look_done(self):
+        # In order: OCPEDGE-10's pull request is merged, OCPEDGE-12's unreadable. Shifted, PR 3's
+        # call got PR 4's merged state: before the check, OCPEDGE-12 looked done.
+        out, _ = run_checkin(checkin_world(), misorder={"github_pr_checks": 99})
+        self.assertEqual("checkin", out["status"])
+        self.assertEqual([], [r for r in out["replies"] if r["kind"] == "looks_done"])
+        not_checked = next(r["text"] for r in out["replies"] if r["kind"] == "not_checked")
+        for key in ("OCPEDGE-10", "OCPEDGE-12"):
+            self.assertIn(f"|{key}>", not_checked)
+
+    def test_answers_must_name_their_request(self):
+        ok = {"status": "ok", "repo": "openshift/a", "pr_number": 3, "pr_state": "merged"}
+        self.assertTrue(wr.pr_answer_for(ok, "OpenShift/A", 3))
+        self.assertFalse(wr.pr_answer_for(ok, "openshift/a", 4))
+        self.assertFalse(wr.pr_answer_for({**ok, "repo": "openshift/b"}, "openshift/a", 3))
+        self.assertFalse(wr.pr_answer_for({k: v for k, v in ok.items() if k != "pr_number"}, "openshift/a", 3))
+        found = json.dumps({"status": "ok", "input": {"kind": "email", "identifier": "a@x.com"},
+                            "slack_mention": "<@U1>"})
+        self.assertEqual("<@U1>", wr.identity_mention(found, "a@x.com"))
+        self.assertIsNone(wr.identity_mention(found, "b@x.com"))
+        self.assertIsNone(wr.identity_mention(json.dumps({"status": "ok", "slack_mention": "<@U1>"}), "a@x.com"))
+
+
+class LegacyPageListTest(unittest.TestCase):
+    """For up to 30 minutes after a merge chai-bot may still run the cached skill from before the
+    request-ID mapping against the new scripts: its page list is filed as before."""
+
+    def test_a_pre_mapping_skill_copy_still_posts_the_same_report(self):
+        for today, active in ((ch.day(14, 2), 14), (ch.day(15, 2), 15)):
+            with self.subTest(today=today):
+                expected, got, _ = run_script(today, active, legacy=True)
+                got.pop("html", None)
+                self.assertEqual("report", expected["status"])
+                self.assertEqual(expected, got)
+
+    def test_a_list_with_a_page_left_out_asks_for_the_round_again(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d))
+        wr.new_round(d, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1)])
+        with self.assertRaises(wr.StateError) as err:
+            wr.load_round(d, None, {"[buffer:jira_query#f3]": "x"}, ["[buffer:jira_query#f3]", "[object:compact#0]"])
+        self.assertIn("1 new query_jira page(s) were loaded, 2 were requested", str(err.exception))
+        wr.load_round(d, None, {"[buffer:jira_query#f5]": "A", "[buffer:jira_query#f6]": "B"},
+                      ["[buffer:jira_query#f3]", "[buffer:jira_query#f6]", "[buffer:jira_query#f5]"])
+        answers = wr.Answers(d)
+        self.assertEqual(["A", "B"], [answers.get(wr.request_key("query_jira", {"jql": j}, 1)) for j in "ab"])
 
 
 class SameReportTest(unittest.TestCase):
@@ -194,8 +366,20 @@ def compare_every_chain_scenario():
             compared[0] += 1
             try:
                 expected, got, _ = run_script(today, active, change)
+                page = got.pop("html", None)
                 if expected != got:
                     mismatches.append((today, active, getattr(change, "__name__", repr(change)), expected, got))
+                elif got["status"] == "report":
+                    # The HTML report goes with every report and lists every finding, everyone's; the
+                    # Slack post's CC line names everyone with items.
+                    report = LAST_REPORT[0]
+                    absent = sorted({f["key"] for f in report["findings"] if not page or f'"{f["key"]}"' not in page})
+                    if absent:
+                        mismatches.append((today, active, getattr(change, "__name__", repr(change)),
+                                           "HTML report misses", absent))
+                    if report["people"] and "\nCC: " not in got["text"]:
+                        mismatches.append((today, active, getattr(change, "__name__", repr(change)),
+                                           "no CC line", got["text"][:200]))
             except Exception as exc:  # noqa: BLE001 - reported as a mismatch
                 mismatches.append((today, active, getattr(change, "__name__", repr(change)), "error", repr(exc)))
         return run, report
@@ -245,7 +429,7 @@ class RoundMechanicsTest(unittest.TestCase):
         self.assertEqual(["list_jira_board_sprints", "github_file_content", "list_product_pages_entities",
                           "query_jira"], tools)
 
-    def test_a_compact_object_with_another_count_asks_for_the_round_again_once(self):
+    def test_a_compact_object_with_another_count_asks_for_the_round_again_twice(self):
         reqs = self.first_round()
         short = dict(answer_round(reqs, lambda r: "x"), compact_obj={"T1": {"tool": "list_jira_board_sprints",
                                                                              "result": "x"}})
@@ -253,9 +437,12 @@ class RoundMechanicsTest(unittest.TestCase):
         self.assertEqual(("fetch", 1, reqs), (out["status"], out["round"], out["requests"]))
         self.assertIn("holds 1 result(s), 3 were requested", out["redo"])
         out = wr.step(self.dir, **dict(short, pages=[]))
+        self.assertEqual(("fetch", 1, reqs), (out["status"], out["round"], out["requests"]))
+        self.assertEqual("round 1: no query_jira result_id was given for request r1.4", out["redo"])
+        out = wr.step(self.dir, **dict(short, pages=[]))
         self.assertEqual("incomplete", out["status"])
-        self.assertEqual("Weekly health report not posted: round 1: 0 new query_jira page(s) were loaded, "
-                         "1 were requested", out["text"])
+        self.assertEqual("Weekly health report not posted: round 1: no query_jira result_id was given for request "
+                         "r1.4", out["text"])
 
     def test_the_round_asked_again_is_filed_when_it_matches(self):
         reqs = self.first_round()
@@ -275,19 +462,19 @@ class RoundMechanicsTest(unittest.TestCase):
     def test_a_redo_after_a_compact_mismatch_takes_only_the_newer_pages(self):
         wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("github_file_content", {"path": "x"}, 1)])
         with self.assertRaises(wr.StateError):  # the compact object misses its result
-            wr.load_round(self.dir, {}, {"[buffer:jira_query#f5]": "old"}, ["[buffer:jira_query#f5]"])
+            wr.load_round(self.dir, {}, {"[buffer:jira_query#f5]": "old"}, {"r1.1": "[buffer:jira_query#f5]"})
         wr.load_round(self.dir, {"T1": {"tool": "github_file_content", "result": "file"}},
                       {"[buffer:jira_query#f5]": "old", "[buffer:jira_query#f8]": "new"},
-                      ["[buffer:jira_query#f5]", "[buffer:jira_query#f8]"])
+                      {"r1.1": "[buffer:jira_query#f8]"})
         self.assertEqual("new", wr.Answers(self.dir).get(wr.request_key("query_jira", {"jql": "a"}, 1)))
 
     def test_a_redo_after_an_unreadable_compact_object_takes_only_the_newer_pages(self):
         wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("github_file_content", {"path": "x"}, 1)])
         with self.assertRaises(wr.StateError):
-            wr.load_round(self.dir, '{"T1": ', {"[buffer:jira_query#f5]": "old"}, ["[buffer:jira_query#f5]"])
+            wr.load_round(self.dir, '{"T1": ', {"[buffer:jira_query#f5]": "old"}, {"r1.1": "[buffer:jira_query#f5]"})
         wr.load_round(self.dir, {"T1": {"tool": "github_file_content", "result": "file"}},
                       {"[buffer:jira_query#f5]": "old", "[buffer:jira_query#f8]": "new"},
-                      ["[buffer:jira_query#f5]", "[buffer:jira_query#f8]"])
+                      {"r1.1": "[buffer:jira_query#f8]"})
         self.assertEqual("new", wr.Answers(self.dir).get(wr.request_key("query_jira", {"jql": "a"}, 1)))
 
     def test_a_search_with_no_match_is_matched_by_its_jql(self):
@@ -295,7 +482,7 @@ class RoundMechanicsTest(unittest.TestCase):
                                 ("github_file_content", {"path": "x"}, 1)])
         compact = {"T1": {"tool": "query_jira", "result": {"result": "No issues found for JQL: a"}},
                    "T2": {"tool": "github_file_content", "result": "file"}}
-        wr.load_round(self.dir, compact, {"[buffer:jira_query#4]": "B"}, ["[buffer:jira_query#4]"])
+        wr.load_round(self.dir, compact, {"[buffer:jira_query#4]": "B"}, {"r1.2": "[buffer:jira_query#4]"})
         answers = wr.Answers(self.dir)
         self.assertEqual(["No issues found for JQL: a", "B", "file"],
                          [answers.get(wr.request_key(*c, 1)) for c in (("query_jira", {"jql": "a"}),
@@ -305,24 +492,41 @@ class RoundMechanicsTest(unittest.TestCase):
     def test_a_failed_search_without_a_result_id_asks_for_the_round_again(self):
         wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1)])
         with self.assertRaises(wr.StateError) as err:
-            wr.load_round(self.dir, {"T1": {"tool": "query_jira", "result": {"error": "timeout"}}}, {}, [])
+            wr.load_round(self.dir, {"T1": {"tool": "query_jira", "result": {"error": "timeout"}}}, {}, {})
         self.assertIn("cannot be matched to its request", str(err.exception))
 
-    def test_pages_are_matched_by_their_numbers_not_the_order_given(self):
-        wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1)])
-        handles = ["[buffer:jira_query#9]", "[object:compact#3]", "[buffer:jira_field#8]", "[buffer:jira_query#7]"]
-        wr.load_round(self.dir, None, {"[buffer:jira_query#9]": "B", "[buffer:jira_query#7]": "A"}, handles)
+    def test_pages_are_filed_by_request_id_whatever_their_order(self):
+        # Sol's run (2026-12-02): calls made in parallel finished out of order, so the result numbers
+        # did not follow the requests. The coordinator's mapping files each page under its request.
+        wr.new_round(self.dir, [("query_jira", {"jql": "project = OCPEDGE ORDER BY key DESC"}, 1),
+                                ("query_jira", {"jql": "project = USHIFT ORDER BY key DESC"}, 1)])
+        wr.load_round(self.dir, None, {"[buffer:jira_query#f9]": "[OCPEDGE-1] a", "[buffer:jira_query#f7]": "[USHIFT-2] b"},
+                      {"r1.1": "[buffer:jira_query#f9]", "r1.2": "[buffer:jira_query#f7]"})
         answers = wr.Answers(self.dir)
-        self.assertEqual(["A", "B"], [answers.get(wr.request_key("query_jira", {"jql": j}, 1)) for j in "ab"])
+        self.assertEqual(["[OCPEDGE-1] a", "[USHIFT-2] b"],
+                         [answers.get(wr.request_key("query_jira", {"jql": f"project = {p} ORDER BY key DESC"}, 1))
+                          for p in ("OCPEDGE", "USHIFT")])
+
+    def test_a_missing_or_repeated_result_id_asks_for_the_round_again(self):
+        wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1)])
+        with self.assertRaises(wr.StateError) as err:
+            wr.load_round(self.dir, None, {"[buffer:jira_query#f5]": "x"}, {"r1.1": "[buffer:jira_query#f5]"})
+        self.assertIn("no query_jira result_id was given for request r1.2", str(err.exception))
+        with self.assertRaises(wr.StateError) as err:
+            wr.load_round(self.dir, None, {"[buffer:jira_query#f6]": "x"},
+                          {"r1.1": "[buffer:jira_query#f6]", "r1.2": "[buffer:jira_query#f6]"})
+        self.assertIn("not all different", str(err.exception))
 
     def test_a_redo_takes_only_pages_newer_than_the_failed_attempt(self):
         wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1)])
-        with self.assertRaises(wr.StateError) as err:  # one call failed without a result_id
-            wr.load_round(self.dir, None, {"[buffer:jira_query#5]": "old"}, ["[buffer:jira_query#5]"])
-        self.assertIn("1 new query_jira page(s) were loaded, 2 were requested", str(err.exception))
-        pages = ["[buffer:jira_query#5]", "[buffer:jira_query#11]", "[buffer:jira_query#12]"]
-        wr.load_round(self.dir, None, {"[buffer:jira_query#11]": "A", "[buffer:jira_query#12]": "B",
-                                       "[buffer:jira_query#5]": "old"}, pages)
+        with self.assertRaises(wr.StateError):  # one call failed without a result_id
+            wr.load_round(self.dir, None, {"[buffer:jira_query#5]": "old"}, {"r1.1": "[buffer:jira_query#5]"})
+        with self.assertRaises(wr.StateError) as err:  # the redo may not reuse the failed attempt's page
+            wr.load_round(self.dir, None, {"[buffer:jira_query#5]": "old", "[buffer:jira_query#12]": "B"},
+                          {"r1.1": "[buffer:jira_query#5]", "r1.2": "[buffer:jira_query#12]"})
+        self.assertIn("from an earlier round", str(err.exception))
+        wr.load_round(self.dir, None, {"[buffer:jira_query#13]": "A", "[buffer:jira_query#14]": "B"},
+                      {"r1.1": "[buffer:jira_query#13]", "r1.2": "[buffer:jira_query#14]"})
         answers = wr.Answers(self.dir)
         self.assertEqual(["A", "B"], [answers.get(wr.request_key("query_jira", {"jql": j}, 1)) for j in "ab"])
 
@@ -447,7 +651,8 @@ class FakeCheckin:
 
     def github_pr_checks(self, args):
         state = self.cw["prs"][args["pr_number"]]
-        return {"status": "ok", "pr_state": state} if state else {"error": "GitHub API timed out"}
+        return ({"status": "ok", "repo": args["repo"], "pr_number": args["pr_number"], "pr_state": state}
+                if state else {"error": "GitHub API timed out"})
 
     def list_jira_board_sprints(self, args):
         return ("Board 11479: 2 sprints.\n"
@@ -463,14 +668,16 @@ class FakeCheckin:
 
     def resolve_identity(self, args):
         user = ch.SLACK.get(f"{args['identifier']}@redhat.com")
-        return {"status": "ok", "slack_mention": f"<@{user}>"} if user else {"status": "not_found"}
+        asked = {"kind": "kerberos", "identifier": args["identifier"]}
+        return ({"status": "ok", "input": asked, "slack_mention": f"<@{user}>"} if user
+                else {"status": "not_found", "input": asked})
 
     def answer(self, request):
         result = getattr(self, request["tool"])(request["args"])
         return result if isinstance(result, str) else json.dumps(result)
 
 
-def run_checkin(cw, max_rounds=20):
+def run_checkin(cw, max_rounds=20, misorder=None):
     fake = FakeCheckin(cw)
     with tempfile.TemporaryDirectory() as state:
         out = wr.step(state, inputs={"today": "2026-11-30"}, mode="checkin")
@@ -479,7 +686,7 @@ def run_checkin(cw, max_rounds=20):
             rounds += 1
             assert rounds <= max_rounds
             assert not out["loads"], "the synthetic pages shorten no value"
-            out = wr.step(state, **answer_round(out["requests"], fake.answer))
+            out = wr.step(state, **answer_round(out["requests"], fake.answer, misorder=misorder))
         return out, rounds
 
 
@@ -496,31 +703,39 @@ class CheckinTest(unittest.TestCase):
 
     def test_looks_done_needs_all_four_checks(self):
         self.assertEqual(["OCPEDGE-10"], [r["key"] for r in self.by_kind["looks_done"]])
-        self.assertIn("looks done (1 linked code pull request merged, child issues done, no open blockers)",
-                      self.by_kind["looks_done"][0]["text"])
+        self.assertEqual(":white_check_mark: *Looks done: confirm to close* · <https://redhat.atlassian.net/browse/OCPEDGE-10|OCPEDGE-10> Item OCPEDGE-10, "
+                         "<@U000TEST1>\n1 linked code pull request merged · child issues done · no open blockers · "
+                         "if nobody clicks, it stays open", self.by_kind["looks_done"][0]["text"])
+        self.assertEqual("looks_done", self.out["replies"][0]["kind"])  # the replies that need a click come first
         self.assertEqual(["Close it", "Keep open"], self.by_kind["looks_done"][0]["buttons"])
 
     def test_unreadable_pr_is_not_checked(self):
-        self.assertEqual("Not checked (status unverifiable): <https://redhat.atlassian.net/browse/OCPEDGE-12|OCPEDGE-12>",
-                         self.by_kind["not_checked"][0]["text"])
+        self.assertEqual(":grey_question: *Not checked (1)*: their status could not be verified\n"
+                         "<https://redhat.atlassian.net/browse/OCPEDGE-12|OCPEDGE-12>", self.by_kind["not_checked"][0]["text"])
 
     def test_carrying_over_per_owner_without_looks_done_or_not_checked(self):
         text = self.by_kind["carrying_over"][0]["text"]
-        self.assertTrue(text.startswith("Carrying over:\n"))
+        self.assertTrue(text.startswith(":repeat: *Carrying over (5)*: re-point the remaining work and comment why\n"))
         for key in ("OCPEDGE-11", "OCPEDGE-13", "OCPEDGE-14", "USHIFT-20", "OCPBUGS-25"):
             self.assertIn(f"|{key}>", text)
         for key in ("OCPEDGE-10", "OCPEDGE-12"):
             self.assertNotIn(f"|{key}>", text)
-        self.assertIn("<@U000TEST1>: re-point remaining work and comment why:", text)
-        self.assertIn("<@U000TEST2>: re-point remaining work and comment why: "
-                      "<https://redhat.atlassian.net/browse/USHIFT-20|USHIFT-20>", text)
+        self.assertIn("• <@U000TEST1>: <https://redhat.atlassian.net/browse/OCPEDGE-14|OCPEDGE-14>, ", text)  # most issues first
+        self.assertTrue(text.endswith("• <@U000TEST2>: <https://redhat.atlassian.net/browse/USHIFT-20|USHIFT-20> (1)"))
 
     def test_not_started_and_unassigned_and_no_sprint(self):
-        self.assertEqual("<https://redhat.atlassian.net/browse/OCPEDGE-1|OCPEDGE-1> Write the plan, <@U000TEST1>: "
-                         "not started. If nobody clicks, it carries over.", self.by_kind["not_started"][0]["text"])
+        # Option A: one reply for every not-started issue, no buttons (no click already means carry over).
+        [not_started] = self.by_kind["not_started"]
+        self.assertEqual(([], None), (not_started["buttons"], not_started.get("key")))
+        self.assertEqual(":hourglass_flowing_sand: *Not started (1)*: they carry over to the next sprint; to move one "
+                         "to the backlog, change it in Jira (nothing was changed)\n"
+                         "• <@U000TEST1>\n    ◦ <https://redhat.atlassian.net/browse/OCPEDGE-1|OCPEDGE-1> Write the plan", not_started["text"])
+        for r in self.out["replies"]:  # buttons only on looks-done replies
+            self.assertEqual(r["buttons"], ["Close it", "Keep open"] if r["kind"] == "looks_done" else [], r["kind"])
         self.assertIn("OCPBUGS-30|OCPBUGS-30> Nobody's bug (New)", self.by_kind["unassigned"][0]["text"])
         no_sprint = self.by_kind["no_open_sprint"][0]["text"]
-        self.assertIn("|OCPEDGE-40> Fell out (In Progress), <@U000TEST1>", no_sprint)
+        self.assertIn("• <@U000TEST1>\n    ◦ <https://redhat.atlassian.net/browse/OCPEDGE-40|OCPEDGE-40> Fell out (In Progress)",
+                      no_sprint)
         self.assertNotIn("OCPEDGE-41", no_sprint)
 
     def test_component_candidates(self):
@@ -531,8 +746,47 @@ class CheckinTest(unittest.TestCase):
                          [(i["key"], i["epic"], i["epic_components"], i["from"]) for i in c["issues"]])
 
     def test_counts(self):
-        self.assertEqual(["1 not started", "1 look done", "5 carrying over", "1 unassigned",
-                          "1 in progress with no sprint"], self.out["first_message_parts"])
+        self.assertEqual(["1 look done", "1 not started", "5 carrying over", "1 in progress with no sprint",
+                          "1 unassigned"], self.out["first_message_parts"])
+
+    def test_a_long_reply_stays_within_slacks_message_limit(self):
+        cw = checkin_world()
+        for n in range(100, 900):
+            cw["not_started"]["OCPEDGE"][f"OCPEDGE-{n}"] = B(f"OCPEDGE-{n}", status="To Do", summary="y" * 90)
+        text = next(r["text"] for r in run_checkin(cw, max_rounds=40)[0]["replies"] if r["kind"] == "not_started")
+        self.assertLessEqual(len(text), wr.cr.REPLY_CHARS)
+        shown = sum(1 for line in text.splitlines() if line.startswith("    ◦ "))
+        omitted = int(re.search(r"… \+(\d+) more issues not shown", text).group(1))
+        self.assertEqual(801, shown + omitted)  # every not-started issue is shown or counted
+        self.assertTrue(text.endswith(f"see the <{wr.CHECKIN_BOARD}|OpenShift Edge board>"))
+
+    def test_a_cut_counts_issues_not_owner_lines(self):
+        line = "x" * 1000
+        rows = []
+        for n in range(30):  # 30 owners with 2 issues each: 60 issues on 90 lines
+            rows += [(f"• Owner {n}", 0), (f"    ◦ A-{n} {line}", 1), (f"    ◦ B-{n} {line}", 1)]
+        text = wr.checkin_bounded("*Title*", rows)
+        self.assertLessEqual(len(text), wr.cr.REPLY_CHARS)
+        body = text.splitlines()[1:-1]
+        self.assertTrue(body[-1].startswith("    ◦ "))  # never ends on an owner's name with no issues
+        shown = sum(1 for ln in body if ln.startswith("    ◦ "))
+        omitted = int(re.search(r"… \+(\d+) more issues not shown", text).group(1))
+        self.assertEqual(60, shown + omitted)
+
+    def test_a_cut_line_counts_every_issue_it_names(self):
+        rows = [(f"• Owner {n}: {'k' * 3000} ({n + 1})", n + 1) for n in range(20)]  # carrying over: 210 issues
+        text = wr.checkin_bounded("*Carrying over*", rows)
+        kept = len(text.splitlines()) - 2
+        self.assertEqual(f"… +{sum(range(kept + 1, 21))} more issues not shown",
+                         text.splitlines()[-1].split(" (Slack")[0])
+        self.assertEqual("*T*\n• a", wr.checkin_bounded("*T*", [("• a", 1)]))  # short: unchanged
+        self.assertIn("… +1 more issue not shown", wr.checkin_bounded("*T*", [("x" * 40000, 1)]))
+
+    def test_long_summaries_are_cut_on_one_line(self):
+        cw = checkin_world()
+        cw["not_started"]["OCPEDGE"]["OCPEDGE-1"] = B("OCPEDGE-1", status="To Do", summary="x" * 100)
+        text = next(r["text"] for r in run_checkin(cw)[0]["replies"] if r["kind"] == "not_started")
+        self.assertIn("|OCPEDGE-1> " + "x" * (wr.SUMMARY_CHARS - 1) + "…", text)
 
     def test_a_failed_fetch_stops_the_checkin(self):
         cw = checkin_world()
@@ -608,6 +862,22 @@ class ShortenedValueTest(unittest.TestCase):
         page = self.engine.with_whole_values([page_with(POINTER)])[0]
         self.assertIn(SPRINTS_WHOLE, page)
 
+    def test_a_read_answer_for_another_issue_or_from_a_description_is_not_used(self):
+        call = ("get_jira_issue", {"issue_key": "TEST-7", "fields": "customfield_10020"})
+        own = ("[TEST-7] Synthetic\nType: Story | Status: In Progress\n\nDescription:\n{example}\n"
+               "Requested fields:\ncustomfield_10020: {value}\n\nComments: none\n")
+        self.assertEqual(SPRINTS_WHOLE, wr.whole_value(call, own.format(example="x", value=SPRINTS_WHOLE)))
+        other = own.format(example="x", value=SPRINTS_WHOLE).replace("[TEST-7]", "[TEST-8]")
+        self.assertIsNone(wr.whole_value(call, other))  # a call made out of order: another issue's answer
+        example = "Requested fields:\ncustomfield_10020: Fake Sprint (id 9)\n\nComments: none\n"
+        self.assertEqual(SPRINTS_WHOLE, wr.whole_value(call, own.format(example=example, value=SPRINTS_WHOLE)))
+        whole = "Requested fields:\ncustomfield_10020: Fake Sprint (id 9)\n\nComments: 2 total\n"
+        self.assertIsNone(wr.whole_value(call, own.format(example=whole, value=SPRINTS_WHOLE)))  # can't tell which
+        self.given[wr.request_key(*call, 1)] = other
+        with self.assertRaises(wr.NeedRound) as need:
+            self.engine.with_whole_values([page_with(POINTER)])
+        self.assertEqual([(call[0], call[1], 2)], need.exception.requests)  # asked for again once
+
     def test_a_failed_read_is_sent_again_once_then_the_value_stays_shortened(self):
         call = ("load", {"result_id": "[buffer:jira_field#3]"})
         self.given[wr.request_key(*call, 1)] = wr._loaded_answer({}, "[buffer:jira_field#3]")
@@ -653,14 +923,21 @@ class LoadRoundTest(unittest.TestCase):
         wr.new_round(self.dir, [("query_jira", {"jql": "x"}, 1), ("load", {"result_id": self.handle}, 1)])
         with self.assertRaises(wr.StateError) as err:
             wr.load_round(self.dir, None, {self.handle: "v"})
-        self.assertIn("0 new query_jira page(s) were loaded", str(err.exception))
-        wr.load_round(self.dir, None, {self.handle: "v", "[buffer:jira_query#1]": "page"}, ["[buffer:jira_query#1]"])
+        self.assertIn("no query_jira result_id was given for request r1.1", str(err.exception))
+        wr.load_round(self.dir, None, {self.handle: "v", "[buffer:jira_query#1]": "page"}, {"r1.1": "[buffer:jira_query#1]"})
         self.assertTrue(wr.load_state(self.dir)["rounds"][0]["loaded"])
 
     def test_a_redo_sends_the_loads_again(self):
         wr.new_round(self.dir, [("query_jira", {"jql": "x"}, 1), ("load", {"result_id": self.handle}, 1)])
         out = wr.redo_round(self.dir, "a call was left out")
         self.assertEqual(([self.handle], 1, "a call was left out"), (out["loads"], len(out["requests"]), out["redo"]))
+
+    def test_a_round_is_asked_for_again_at_most_twice(self):
+        wr.new_round(self.dir, [("query_jira", {"jql": "x"}, 1)])
+        self.assertIsNotNone(wr.redo_round(self.dir, "first"))
+        self.assertIsNotNone(wr.redo_round(self.dir, "second"))
+        self.assertIsNone(wr.redo_round(self.dir, "third"))
+        self.assertEqual(["first", "second"], wr.load_state(self.dir)["rounds"][0]["redone"])
 
     def test_starting_a_run_removes_the_last_runs_rounds(self):
         first = wr.step(self.dir, inputs={"today": "2030-01-08"}, queries=wr.Queries(roster=("x/y", "r.md")))
@@ -719,7 +996,7 @@ class ReviewHardeningTest(unittest.TestCase):
         with open(os.path.join(self.dir, "inputs.json"), "w", encoding="utf-8") as fh:
             json.dump({"today": "2030-01-08"}, fh)
         wr.step(self.dir, queries=wr.Queries(roster=("x/y", "r.md")))
-        out = wr.step(self.dir, '{"T1": {"tool": ', pages=["[buffer:jira_query#1]"], loaded={"[buffer:jira_query#1]": "x"})
+        out = wr.step(self.dir, '{"T1": {"tool": ', pages={"r1.4": "[buffer:jira_query#1]"}, loaded={"[buffer:jira_query#1]": "x"})
         self.assertEqual("fetch", out["status"])
         self.assertIn("not readable JSON", out["redo"])
 
@@ -751,8 +1028,10 @@ class ReviewHardeningTest(unittest.TestCase):
         with self.assertRaises(wr.NeedRound) as need:
             self.engine.ask_retrying(calls, lambda t: not isinstance(wr.schedule_tasks(t), dict))
         self.assertEqual([(calls[1][0], calls[1][1], 2)], need.exception.requests)  # only the failed one
-        self.assertFalse(wr.identity_answered(json.dumps({"error": "LDAP timed out"})))
-        self.assertTrue(wr.identity_answered(json.dumps({"status": "not_found"})))
+        asked = {"input": {"kind": "kerberos", "identifier": "jdoe"}}
+        self.assertFalse(wr.identity_answered(json.dumps({"error": "LDAP timed out"}), "jdoe"))
+        self.assertTrue(wr.identity_answered(json.dumps({"status": "not_found", **asked}), "jdoe"))
+        self.assertTrue(wr.identity_answered(json.dumps({"status": "ok", **asked}), "JDoe "))
 
     def test_a_product_pages_cursor_must_be_null_or_a_value(self):
         args = {"kind": "product", "shortname": "openshift"}
@@ -783,9 +1062,10 @@ class CheckinHardeningTest(unittest.TestCase):
         cw = checkin_world()
         cw["not_started"]["OCPEDGE"]["OCPEDGE-1"] = B("OCPEDGE-1", status="To Do", summary="Ping <!channel> & <x|y>")
         out, _ = run_checkin(cw)
-        text = next(r["text"] for r in out["replies"] if r.get("key") == "OCPEDGE-1")
-        self.assertIn("Ping &lt;!channel&gt; &amp; &lt;x|y&gt;", text)
-        self.assertTrue(text.startswith("<https://redhat.atlassian.net/browse/OCPEDGE-1|OCPEDGE-1> "))
+        text = next(r["text"] for r in out["replies"] if r["kind"] == "not_started")
+        line = next(ln for ln in text.splitlines() if "OCPEDGE-1|" in ln)
+        self.assertIn("Ping &lt;!channel&gt; &amp; &lt;x|y&gt;", line)
+        self.assertTrue(line.startswith("    ◦ <https://redhat.atlassian.net/browse/OCPEDGE-1|OCPEDGE-1> "))
 
     def test_an_issue_in_two_states_is_listed_once_as_not_checked(self):
         cw = checkin_world()

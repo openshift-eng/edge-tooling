@@ -17,7 +17,8 @@ report. They take turns, one *round* at a time:
 3. ``step(state_dir, compact_obj, loaded={handle: value})`` (the object and the values
    loaded with ``load_result_ids``) files each result under its request, then returns the
    next round, or
-   ``{"status": "report", "text": ...}`` (the report with the scheduler's thread markers),
+   ``{"status": "report", "text": ..., "html": ...}`` (the report with the scheduler's thread markers, and
+   the HTML report for its thread),
    or ``{"status": "incomplete", "text": "Weekly health report not posted: ..."}``.
 
 Every round replays the report from the start with the answers received so far
@@ -146,7 +147,8 @@ def load_round(state_dir, compact_obj, loaded=None, pages=None):
     except StateError:
         # Whatever failed, this attempt's pages are not this round's on a redo: it takes
         # only pages numbered above them.
-        seqs = [int(_PAGE_HANDLE.match(h).group(1)) for h in page_handles(pages)]
+        given = pages.values() if isinstance(pages, dict) else (pages or [])
+        seqs = [int(_PAGE_HANDLE.match(h).group(1)) for h in page_handles(given)]
         fresh = load_state(state_dir)
         floor = max(fresh.get("last_page_seq", -1), fresh["rounds"][-1].get("page_floor", -1))
         if seqs and max(seqs) > floor:
@@ -188,13 +190,55 @@ def _compact_dict(rnd, compact_obj):
     return compact_obj
 
 
+_SPRINT_EQ = re.compile(r"\bsprint\s*=\s*(\d+)\b", re.I)
+SPRINT_FIELD = "customfield_10020"
+MARKER_FIELD = "project"
+
+
+def sprint_page_gap(args, text):
+    """Why a query_jira page cannot be the answer to a ``sprint = <id>`` request ("" when it
+    can, or when the request is not one). The request's extra_fields name a field Jira sets on
+    every issue: ``project`` (short, never stored) or, failing that, the Sprint field. An issue
+    without that field's line means the call was made without the request's extra_fields (so
+    its story points are missing too), or the page is another call's. A Sprint value shown whole
+    must also name the sprint. A field query_jira rejected is the adapter's (the fetch is then
+    incomplete)."""
+    m = _SPRINT_EQ.search(str(args.get("jql") or ""))
+    asked = [f.strip() for f in str(args.get("extra_fields") or "").split(",")]
+    marker = MARKER_FIELD if MARKER_FIELD in asked else SPRINT_FIELD if SPRINT_FIELD in asked else None
+    if not m or not marker:
+        return ""
+    lines = str(text or "").splitlines()
+    if any(marker in ln for ln in lines if ln.strip().startswith("Invalid extra_fields entries")):
+        return ""
+    sprint_id, key, seen = m.group(1), None, True
+    for line in lines + ["  [END-0] "]:
+        block = _BLOCK_KEY.match(line)
+        if block:
+            if key and not seen:
+                return f"{key} has no {marker} field: the call was made without its extra_fields"
+            key, seen = block.group(1), False
+            continue
+        field = _FIELD_LINE.match(line)
+        if not (key and field and field.group(2) == marker and field.group(3).strip()):
+            continue
+        seen = True
+        value = field.group(3)
+        if marker == SPRINT_FIELD and not (re.search(rf"\bid {sprint_id}\b", value) or _STORED_NOTE.search(value)
+                                           or _POINTER_NOTE.search(value)):
+            return f"{key}'s Sprint field does not name sprint {sprint_id}: it is another call's page"
+    return ""
+
+
 def _file_pages(state_dir, state, rnd, pages, loaded, answers, packed=()):
-    """File each query_jira page under its request. ``pages`` are the query_jira handles the
-    sandbox has loaded, in any order: this round's are the ones numbered above every earlier
-    round's (and above a failed attempt of this round), and their numbers rise in call
-    order, so the n-th of them answers the n-th query_jira request. Another count is a call
-    left out or added, or one that failed without a result_id: :class:`StateError`, and the
-    round is asked again, never guessed."""
+    """File each query_jira page under its request. ``pages`` maps each query_jira request's id to
+    the result_id its call returned (the coordinator writes it from its own calls, so call order
+    and timing do not matter). A list (a skill copy from before the mapping) is filed as before:
+    the handles numbered above every earlier round's, in call order. Every request that found issues needs one result_id, all different
+    and newer than every earlier round's (and than a failed attempt of this round). Anything else
+    is a call left out, added or mismatched: :class:`StateError`, and the round is asked again,
+    never guessed. (A page that does not honor its ``key <`` bound is caught by the paging check,
+    which sends that page again once.)"""
     reqs = [r for r in rnd["requests"] if r["tool"] == PAGE_TOOL]
     # A search with no match has no result_id: compact packed it, and its text names the JQL.
     for entry in packed:
@@ -211,25 +255,49 @@ def _file_pages(state_dir, state, rnd, pages, loaded, answers, packed=()):
             fh.write(text)
         state["answers"][req["key"]] = name
     floor = max(state.get("last_page_seq", -1), rnd.get("page_floor", -1))
-    seqs = {h: int(_PAGE_HANDLE.match(h).group(1)) for h in page_handles(pages)}
-    new = [h for h, n in seqs.items() if n > floor]
-    if len(new) != len(reqs):
-        if new:  # a redo takes only pages newer than this attempt's
-            rnd["page_floor"] = max(seqs[h] for h in new)
-            save_state(state_dir, state)
-        raise StateError(f"round {rnd['round']}: {len(new)} new query_jira page(s) were loaded, "
-                         f"{len(reqs)} were requested")
-    for req, handle in zip(reqs, new, strict=True):
-        state.setdefault("page_seqs", {})[req["key"]] = seqs[handle]
+    if not (isinstance(pages, (list, tuple)) and pages):
+        mapping = {str(k).strip(): str(v or "").strip() for k, v in pages.items()} if isinstance(pages, dict) else {}
+    else:
+        # A skill copy from before the request-ID mapping (chai-bot caches a skill for up to 30
+        # minutes, the scripts are fetched fresh) passes every stored result ID as a list: its
+        # pages are the handles numbered above every earlier round's, in call order.
+        new = [h for h in page_handles(pages) if int(_PAGE_HANDLE.match(h).group(1)) > floor]
+        if len(new) != len(reqs):
+            raise StateError(f"round {rnd['round']}: {len(new)} new query_jira page(s) were loaded, "
+                             f"{len(reqs)} were requested")
+        mapping = {req["id"]: handle for req, handle in zip(reqs, new, strict=True)}
+    chosen, seqs = [], {}
+    for req in reqs:
+        handle = mapping.get(req["id"], "")
+        m = _PAGE_HANDLE.match(handle)
+        if not m:
+            raise StateError(f"round {rnd['round']}: no query_jira result_id was given for request {req['id']}"
+                             + (f" ({handle!r} is not one)" if handle else ""))
+        seqs[handle] = int(m.group(1))
+        chosen.append((req, handle))
+    stale = [h for h, n in seqs.items() if n <= floor]
+    if len(seqs) != len(chosen) or stale:
+        raise StateError(f"round {rnd['round']}: the query_jira result_ids given are "
+                         + ("not all different" if len(seqs) != len(chosen) else f"from an earlier round ({stale[0]})"))
+    texts = {}
+    for req, handle in chosen:
         got = json.loads(_loaded_answer(loaded, handle))
-        text = got.get("value", json.dumps({"error": f"query_jira result {handle} could not be loaded: "
-                                                     f"{got.get('error')}"}))
+        if "value" in got:
+            why = sprint_page_gap(req["args"], got["value"])
+            if why:  # load_round records this attempt's pages as the floor: a redo takes only newer ones
+                raise StateError(f"round {rnd['round']}: the page given for request {req['id']} is not its "
+                                 f"answer ({why})")
+            texts[req["id"]] = got["value"]
+        else:
+            texts[req["id"]] = json.dumps({"error": f"query_jira result {handle} could not be loaded: {got.get('error')}"})
+    for req, handle in chosen:
+        state.setdefault("page_seqs", {})[req["key"]] = seqs[handle]
         name = f"{req['id']}.txt"
         with open(os.path.join(answers, name), "w", encoding="utf-8") as fh:
-            fh.write(text)
+            fh.write(texts[req["id"]])
         state["answers"][req["key"]] = name
-    if new:
-        state["last_page_seq"] = seqs[new[-1]]
+    if seqs:
+        state["last_page_seq"] = max([floor, *seqs.values()])
 
 
 def _file_compact(state, rnd, calls, compact_obj, pages):
@@ -292,16 +360,21 @@ def _not_posted(inputs):
             else "Weekly health report not posted")
 
 
+REDOS = 2  # times a round is asked for again before the report is not posted
+
+
 def redo_round(state_dir, reason):
-    """The last round once more, with all its calls, when its compact object did not match
-    (a call left out, added or of another tool); None when it was already asked again."""
+    """The last round once more, with all its calls, when its results did not match its requests
+    (a call left out, added or of another tool, a page without its result_id); None when it was
+    already asked for again :data:`REDOS` times."""
     state = load_state(state_dir)
     if not state["rounds"] or state["rounds"][-1].get("loaded"):
         return None
     rnd = state["rounds"][-1]
-    if rnd.get("redone"):
+    redone = rnd.get("redone") or []
+    if len(redone) >= REDOS:
         return None
-    rnd["redone"] = reason
+    rnd["redone"] = [*redone, reason]
     save_state(state_dir, state)
     return round_out(rnd["round"], rnd["requests"], redo=reason)
 
@@ -490,19 +563,17 @@ def whole_value(call, text):
     page = as_page(text)
     if isinstance(page, dict):
         return None
-    lines = ad.unwrap(page).splitlines()
-    try:
-        start = next(i for i, ln in enumerate(lines) if ln.strip() == "Requested fields:")
-    except StopIteration:
+    text = ad.unwrap(page)
+    # Answers are matched to calls by order, so the answer must be for this call's issue (a
+    # call made out of order is another issue's), read from the response's own Requested
+    # fields area, never from an example in its description.
+    if ad.issue_key_of(text) != args["issue_key"]:
         return None
-    prefix = f"{args['fields']}: "
-    for line in lines[start + 1:]:
-        if line.startswith(prefix):
-            value = line[len(prefix):]
-            return None if _STORED_NOTE.search(" " + value) or _POINTER_NOTE.search(" " + value) else value
-        if not line.strip():
-            break
-    return None
+    areas = ad.requested_fields_areas(text)
+    value = areas[0].get(args["fields"]) if len(areas) == 1 else None
+    if value is None or _STORED_NOTE.search(" " + value) or _POINTER_NOTE.search(" " + value):
+        return None
+    return value
 
 
 # ---------------------------------------------------------------- scripts, in-process
@@ -592,6 +663,7 @@ class Incomplete(Exception):
 # ---------------------------------------------------------------- the engine
 
 import velocity_cache as vc  # noqa: E402
+import weekly_report_html as html_report  # noqa: E402
 
 
 def _empty_fetch(name):
@@ -623,6 +695,7 @@ class Engine:
         os.makedirs(self.work, exist_ok=True)
         self.missing, self.left, self.read_cache = [], {}, {}
         self.read_tries = {}
+        self.issue_index = {}  # key -> {"summary", "type"}, for the HTML report
 
     # -- rounds
     def ask(self, calls):
@@ -794,6 +867,12 @@ class Engine:
             adapted.update(ad.adapt_fetches(finished, self.roster) if finished else {})
         for lname, out in adapted.items():
             self.left[lname] = out["left_out"]
+            for issue in out.get("issues") or []:
+                if isinstance(issue, dict) and issue.get("key"):
+                    self.issue_index[issue["key"]] = {
+                        "summary": issue.get("summary") or "",
+                        "type": ((issue.get("issue_type") or {}).get("name") or "") if isinstance(
+                            issue.get("issue_type"), dict) else str(issue.get("issue_type") or "")}
         return adapted
 
     # -- inputs read once: board listing, roster, Product Pages
@@ -1220,8 +1299,10 @@ class Engine:
         failure = cr.sprint_health_failure(sprint, self.missing)
         if failure is not None:
             return {"status": "incomplete", "text": failure}
-        report = cr.build_report(sprint, computed, self.missing, mentions, team_owner=scrum_master, epic_gaps=gaps)
-        return {"status": "report", "text": thread_marked(report["top_post_text"], report["replies"])}
+        report = cr.build_report(sprint, computed, self.missing, mentions, team_owner=scrum_master, epic_gaps=gaps,
+                                 attached=True)
+        page = html_report.render(report, sprint, computed, gaps, self.issue_index, self.today)
+        return {"status": "report", "text": weekly_post(report), "html": page}
 
     def mentions(self, sprint, computed, gaps, scrum_master):
         """Slack mentions for the report's owners who are on the roster: one
@@ -1234,20 +1315,32 @@ class Engine:
         if not emails:
             return {}
         calls = [("resolve_identity", {"identifier": e}) for e in emails.values()]
+        answers = self.ask_retrying(calls, lambda t, i: identity_answered(t, calls[i][1]["identifier"]))
         out = {}
-        for owner, text in zip(emails, self.ask_retrying(calls, identity_answered), strict=True):
-            value = parse_json_answer(text)
-            mention = value.get("slack_mention") if isinstance(value, dict) else None
-            if isinstance(mention, str) and re.fullmatch(r"<@[UW][A-Z0-9]+>", mention):
+        for (owner, email), text in zip(emails.items(), answers, strict=True):
+            mention = identity_mention(text, email)
+            if mention:
                 out[owner] = mention
         return out
 
 
-def identity_answered(text):
-    """A resolve_identity answer (a person found or not found), not a failed call."""
+def identity_answered(text, identifier):
+    """A resolve_identity answer for ``identifier`` (a person found or not found), not a
+    failed call. Answers are matched to calls by order, so the answer must name the
+    identifier it was asked for: one made out of order is another person's."""
     value = parse_json_answer(text)
-    return isinstance(value, dict) and value.get("error") is None and (
-        value.get("status") in ("ok", "not_found") or "slack_mention" in value)
+    asked = (value.get("input") or {}).get("identifier") if isinstance(value, dict) else None
+    return (isinstance(value, dict) and value.get("error") is None
+            and value.get("status") in ("ok", "not_found")
+            and isinstance(asked, str) and asked.strip().casefold() == identifier.strip().casefold())
+
+
+def identity_mention(text, identifier):
+    """The Slack mention in a resolve_identity answer for ``identifier``, or None."""
+    if not identity_answered(text, identifier):
+        return None
+    mention = parse_json_answer(text).get("slack_mention")
+    return mention if isinstance(mention, str) and re.fullmatch(r"<@[UW][A-Z0-9]+>", mention) else None
 
 
 def report_owners(sprint, computed, gaps, scrum_master=None):
@@ -1262,6 +1355,12 @@ def report_owners(sprint, computed, gaps, scrum_master=None):
 
 
 THREAD_DETAILS, THREAD_BREAK = "---THREAD_DETAILS---", "---THREAD_BREAK---"
+
+
+def weekly_post(report):
+    """What the weekly report posts in Slack: the top post, and in its thread the CC line naming
+    everyone with items. Each section's detail is in the HTML report attached after it."""
+    return thread_marked(report["top_post_text"], list(report.get("cc") or []))
 
 
 def thread_marked(top_post, replies):
@@ -1317,6 +1416,9 @@ def step(state_dir, compact_obj=None, inputs=None, queries=None, mode=None, load
 # ---------------------------------------------------------------- the sprint-end check-in
 
 CHECKIN_FILTER = 104882
+CHECKIN_BOARD = "https://redhat.atlassian.net/jira/software/c/projects/OCPEDGE/boards/11479"
+SUMMARY_CHARS = 70  # a check-in line's summary, then "…"
+CARRY_KEYS = 12  # keys on one owner's carrying-over line
 CHECKIN_PROJECTS = ("OCPEDGE", "USHIFT", "OCPBUGS")
 NOT_CODE_REPOS = {"openshift-eng/edge-context"}  # decisions and documentation, not code
 _PR_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)\b")
@@ -1361,6 +1463,28 @@ def create_meta_components(text):
     return names or None
 
 
+def checkin_bounded(title, rows):
+    """A check-in reply within Slack's message limit. ``rows`` are ``(line, issues)`` pairs: each
+    line below the title and how many issues it names (0 for an owner's name line). When the reply
+    is too long it is cut at a line, an owner's name left with none of their issues is dropped, and
+    it ends with how many issues were left out and a link to the board where they are."""
+    text = "\n".join([title] + [line for line, _ in rows])
+    if len(text) <= cr.REPLY_CHARS:
+        return text
+    kept, size = [], len(title) + 1
+    for line, issues in rows:
+        if size + len(line) + 1 > cr.REPLY_CHARS - 200:
+            break
+        kept.append((line, issues))
+        size += len(line) + 1
+    while kept and not kept[-1][1]:  # an owner's name with none of their issues under it
+        kept.pop()
+    omitted = sum(issues for _, issues in rows) - sum(issues for _, issues in kept)
+    return "\n".join([title] + [line for line, _ in kept]
+                     + [f"… +{omitted} more {'issue' if omitted == 1 else 'issues'} not shown (Slack's message "
+                        f"limit): see the <{CHECKIN_BOARD}|OpenShift Edge board>"])
+
+
 def link(key):
     return f"<{JIRA_BROWSE}{key}|{key}>"
 
@@ -1369,6 +1493,19 @@ def slack_text(value):
     """Jira text for a Slack message: ``&``, ``<`` and ``>`` escaped, so a summary cannot make
     a link or a special mention (``<!channel>``). Links and mentions are added unescaped."""
     return str(value or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def pr_answer_for(value, repo, number):
+    """Whether a github_pr_checks answer is a whole one for ``repo`` #``number``. Answers are
+    matched to calls by order, so it must name the pull request it was asked for: one made
+    out of order is another pull request's state."""
+    if not (isinstance(value, dict) and value.get("status") == "ok"):
+        return False
+    try:
+        same_number = int(value.get("pr_number")) == int(number)
+    except (TypeError, ValueError):
+        return False
+    return same_number and str(value.get("repo") or "").casefold() == str(repo).casefold()
 
 
 class CheckinEngine(Engine):
@@ -1535,7 +1672,7 @@ class CheckinEngine(Engine):
                 return out
             for (_, args, attempt), text in zip(calls, self.ask(calls), strict=True):
                 pr, value = (args["repo"], args["pr_number"]), parse_json_answer(text)
-                state = value.get("pr_state") if isinstance(value, dict) and value.get("status") == "ok" else None
+                state = value.get("pr_state") if pr_answer_for(value, *pr) else None
                 if state or attempt >= 2:
                     out[pr] = state or None
                 else:
@@ -1582,11 +1719,11 @@ class CheckinEngine(Engine):
         if not emails:
             return {}
         calls = [("resolve_identity", {"identifier": e.split("@")[0], "kind": "kerberos"}) for e in emails]
+        answers = self.ask_retrying(calls, lambda t, i: identity_answered(t, calls[i][1]["identifier"]))
         out = {}
-        for e, text in zip(emails, self.ask_retrying(calls, identity_answered), strict=True):
-            value = parse_json_answer(text)
-            mention = value.get("slack_mention") if isinstance(value, dict) else None
-            if isinstance(mention, str) and re.fullmatch(r"<@[UW][A-Z0-9]+>", mention):
+        for e, text in zip(emails, answers, strict=True):
+            mention = identity_mention(text, e.split("@")[0])
+            if mention:
                 out[e] = mention
         return out
 
@@ -1595,37 +1732,63 @@ class CheckinEngine(Engine):
         def status(i):
             return (i.get("status") or {}).get("name") or ""
         replies = []
-        for i in not_started:
-            replies.append({"kind": "not_started", "key": i["key"], "buttons": ["Move to backlog", "Carry over"],
-                            "text": f"{link(i['key'])} {slack_text(i['summary'])}, {owner(i)}: not started. "
-                                    "If nobody clicks, it carries over."})
+
+        def short(i):  # a summary for one line: whole up to SUMMARY_CHARS, then cut with "…"
+            text = " ".join(str(i.get("summary") or "").split())
+            return slack_text(text if len(text) <= SUMMARY_CHARS else text[:SUMMARY_CHARS - 1].rstrip() + "…")
+
+        def by_owner(items, line):  # • owner, then their issues below; most issues first: (line, issues) rows
+            groups = {}
+            for i in items:
+                groups.setdefault(owner(i), []).append(i)
+            out = []
+            for who, its in sorted(groups.items(), key=lambda kv: (-len(kv[1]), str(kv[0]).casefold())):
+                out.append((f"• {who}", 0))
+                out += [(f"    ◦ {line(i)}", 1) for i in its]
+            return out
+
+        # The replies that need a click come first, one message each (a click replaces all of a
+        # message's buttons); every other section is one message: a title with its count and what to
+        # do, then each owner's issues.
         for i in looks_done:
             n = why[i["key"]]
             replies.append({"kind": "looks_done", "key": i["key"], "buttons": ["Close it", "Keep open"],
-                            "text": f"{link(i['key'])} {slack_text(i['summary'])}, {owner(i)}: looks done ({n} linked code pull "
-                                    f"request{'s' if n != 1 else ''} merged, child issues done, no open blockers). "
-                                    "If nobody clicks, it stays open."})
+                            "text": f":white_check_mark: *Looks done: confirm to close* · {link(i['key'])} {short(i)}, "
+                                    f"{owner(i)}\n{n} linked code pull request{'s' if n != 1 else ''} merged · child "
+                                    "issues done · no open blockers · if nobody clicks, it stays open"})
+        # Every reply below is one Slack message (40,000 characters at most): checkin_bounded.
+        if not_started:  # one reply, no buttons: no click already means carry over
+            replies.append({"kind": "not_started", "buttons": [], "text": checkin_bounded(
+                f":hourglass_flowing_sand: *Not started ({len(not_started)})*: they carry over to the next sprint; "
+                "to move one to the backlog, change it in Jira (nothing was changed)",
+                by_owner(not_started, lambda i: f"{link(i['key'])} {short(i)}"))})
         if not_checked:
-            replies.append({"kind": "not_checked", "buttons": [], "text": "Not checked (status unverifiable): "
-                            + ", ".join(link(i["key"]) for i in not_checked)})
+            replies.append({"kind": "not_checked", "buttons": [], "text": checkin_bounded(
+                f":grey_question: *Not checked ({len(not_checked)})*: their status could not be verified",
+                [(", ".join(link(i["key"]) for i in not_checked), len(not_checked))])})
         if no_sprint:
-            replies.append({"kind": "no_open_sprint", "buttons": [], "text": "\n".join(
-                ["In progress but in no open sprint: owners, please add each to the next sprint, move it back, "
-                 "or close it (nothing was changed):"]
-                + [f"{link(i['key'])} {slack_text(i['summary'])} ({status(i)}), {owner(i)}" for i in no_sprint])})
+            replies.append({"kind": "no_open_sprint", "buttons": [], "text": checkin_bounded(
+                f":warning: *In progress but in no open sprint ({len(no_sprint)})*: add each to the next sprint, "
+                "move it back, or close it (nothing was changed)",
+                by_owner(no_sprint, lambda i: f"{link(i['key'])} {short(i)} ({status(i)})"))})
         if carrying:
-            by_owner = {}
+            groups = {}
             for i in carrying:
-                by_owner.setdefault(owner(i), []).append(i["key"])
-            replies.append({"kind": "carrying_over", "buttons": [], "text": "\n".join(
-                ["Carrying over:"] + [f"{o}: re-point remaining work and comment why: "
-                                      + ", ".join(link(k) for k in keys) for o, keys in by_owner.items()])})
+                groups.setdefault(owner(i), []).append(i["key"])
+            lines = []
+            for who, keys in sorted(groups.items(), key=lambda kv: (-len(kv[1]), str(kv[0]).casefold())):
+                shown = ", ".join(link(k) for k in keys[:CARRY_KEYS])
+                more = f", +{len(keys) - CARRY_KEYS} more" if len(keys) > CARRY_KEYS else ""
+                lines.append((f"• {who}: {shown}{more} ({len(keys)})", len(keys)))
+            replies.append({"kind": "carrying_over", "buttons": [], "text": checkin_bounded(
+                f":repeat: *Carrying over ({len(carrying)})*: re-point the remaining work and comment why", lines)})
         if unassigned:
-            replies.append({"kind": "unassigned", "buttons": [], "text": "\n".join(
-                ["Unassigned and not done, for a manager to assign or move (nothing was changed):"]
-                + [f"{link(i['key'])} {slack_text(i['summary'])} ({status(i)})" for i in unassigned])})
-        counts = {"not started": len(not_started), "look done": len(looks_done), "carrying over": len(carrying),
-                  "unassigned": len(unassigned), "in progress with no sprint": len(no_sprint)}
+            replies.append({"kind": "unassigned", "buttons": [], "text": checkin_bounded(
+                f":bust_in_silhouette: *Unassigned ({len(unassigned)})*: for a manager to assign or move "
+                "(nothing was changed)",
+                [(f"• {link(i['key'])} {short(i)} ({status(i)})", 1) for i in unassigned])})
+        counts = {"look done": len(looks_done), "not started": len(not_started), "carrying over": len(carrying),
+                  "in progress with no sprint": len(no_sprint), "unassigned": len(unassigned)}
         candidates = {
             "components": components,
             "components_note": None if components else "OCPEDGE's components could not be read",

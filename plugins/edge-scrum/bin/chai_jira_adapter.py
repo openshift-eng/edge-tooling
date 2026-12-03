@@ -131,8 +131,9 @@ CUSTOM_FIELDS = {
     "customfield_10018",  # Parent Link
     "customfield_10021",  # Flagged (no line when unset; skipped signal when rejected)
 }
-# issuelinks: query_jira prints "(set, but ... cannot render ...)"; url: the issue's browse link.
-IGNORED_FIELDS = {"issuelinks", "url"}
+# issuelinks: query_jira prints "(set, but ... cannot render ...)"; url: the issue's browse link;
+# project: the sprint fetch's marker that its extra_fields were applied (weekly_report_files).
+IGNORED_FIELDS = {"issuelinks", "url", "project"}
 LIST_FIELDS = {"components": "components", "labels": "labels", "fix versions": "fixVersions",
                "fixversions": "fixVersions", "fix version": "fixVersions"}
 # Labels that may share a line with others (`` | ``-separated); see _segments.
@@ -289,6 +290,19 @@ def issuelinks_state(text):
     real one cannot be told apart, so none is trusted) or None (no such area,
     or no issuelinks entry: the field was not requested, or the response is cut).
     """
+    found = [entries.get("issuelinks") for entries in requested_fields_areas(text)]
+    if len(found) > 1:
+        return "ambiguous"
+    if not found or found[0] is None:
+        return None
+    return {LINKS_EMPTY.casefold(): "empty", LINKS_SET.casefold(): "set"}.get(found[0].casefold(), "unknown")
+
+
+def requested_fields_areas(text):
+    """Each Requested fields area of a ``get_jira_issue(fields=...)`` response as its
+    ``field: value`` entries: a ``Requested fields:`` line whose entries are followed by
+    the comments header that ends the response. The tool prints one; more than one means a
+    description or comment holds a whole example, and the real one cannot be told apart."""
     lines = (text or "").splitlines()
     found = []
     for i, line in enumerate(lines):
@@ -301,12 +315,17 @@ def issuelinks_state(text):
         while j < len(lines) and not lines[j].strip():
             j += 1
         if j < len(lines) and _ends_response(lines, j):
-            found.append(entries.get("issuelinks"))
-    if len(found) > 1:
-        return "ambiguous"
-    if not found or found[0] is None:
-        return None
-    return {LINKS_EMPTY.casefold(): "empty", LINKS_SET.casefold(): "set"}.get(found[0].casefold(), "unknown")
+            found.append(entries)
+    return found
+
+
+def issue_key_of(text):
+    """The key on a ``get_jira_issue`` response's first ``[KEY] summary`` line, or None."""
+    for line in (text or "").splitlines():
+        m = _ISSUE_LINE_RE.match(line)
+        if m:
+            return m.group(1)
+    return None
 
 
 def _ends_response(lines, j):
@@ -1293,7 +1312,9 @@ EXTRA_FIELDS = {
     "epic_issue_counts": (),
     "bugs": (),
     "spikes": (),
-    "sprint_issues": ("customfield_10028", "customfield_10014", "customfield_10470"),
+    # "project" is always set and short: the script checks every issue of each page has it, so a
+    # page made without these fields (no story points either) is never used. Not read as data.
+    "sprint_issues": ("customfield_10028", "customfield_10014", "customfield_10470", "project"),
     "sprint_blocked": (),
     "blocks": (),
     "velocity": ("resolutiondate", "customfield_10028", "customfield_10470", "customfield_10020"),

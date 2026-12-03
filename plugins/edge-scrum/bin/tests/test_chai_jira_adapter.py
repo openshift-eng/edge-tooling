@@ -1636,11 +1636,14 @@ class SharedPagingAdapterTest(unittest.TestCase):
                                  ["TEST-11: customfield_10018 value shortened (not read whole)"])
 
     def test_extra_fields_are_known_custom_fields_only(self):
-        known = ad.CUSTOM_FIELDS | {"resolutiondate"}
+        known = ad.CUSTOM_FIELDS | {"resolutiondate", "project"}  # project: the sprint fetch's marker
         for name, fields in ad.EXTRA_FIELDS.items():
             with self.subTest(fetch=name):
                 self.assertTrue(set(fields) <= known, set(fields) - known)
                 self.assertFalse(set(fields) & set(ad.BASE_FIELDS))  # base fields are always printed
+        marked = ad.adapt_fetch({"pages": [{"text": page(["TEST-5"], extra=["project: Synthetic"])}]})
+        self.assertEqual(([], []), (marked["fetch"]["problems"], marked["fetch"].get("warnings", [])))
+        self.assertNotIn("project", marked["issues"][0])  # not read as data
         self.assertIn("customfield_10018", ad.WHOLE_VALUE_FIELDS)
         cut = page(["TEST-5"], extra=["customfield_10018: FEAT-1 ... (value stored; read it with result_page)"])
         out = ad.adapt_fetch({"pages": [{"text": cut}]})

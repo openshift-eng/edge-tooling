@@ -79,12 +79,26 @@ def blob_sha(text):
 
 
 def save(out):
-    # Each step's whole JSON under its own label; only this summary goes to stdout.
+    # Each step's whole JSON under its own label, and the HTML report under its own; only this
+    # summary goes to stdout.
     global STEP
     STEP += 1
+    page = out.pop("html", None)
     label = results.store(json.dumps(out), label=f"weekly-report-{RUN}-{STEP}", kind="text")
-    print(json.dumps({"status": out["status"], "round": out.get("round"), "redo": bool(out.get("redo")),
-                      "requests": len(out.get("requests", [])), "loads": out.get("loads", []), "stored": label}))
+    summary = {"status": out["status"], "round": out.get("round"), "redo": bool(out.get("redo")),
+               "requests": len(out.get("requests", [])), "loads": out.get("loads", []), "stored": label}
+    if out["status"] == "fetch":
+        n = summary["requests"]
+        summary["next"] = (f"make the {n} call(s) in order, one at a time, then compact, then sandbox_exec"
+                           if n else "no calls and no compact: sandbox_exec with the loads")
+        if out.get("pages"):
+            summary["next"] += (f"; PAGES maps each of the {out['pages']} query_jira request(s) to its result_id "
+                                "(leave out a request whose call returned no result_id)")
+    if out.get("redo"):
+        summary["why"] = str(out["redo"])[:300]
+    if page:
+        summary["html"] = results.store(page, label=f"weekly-report-{RUN}-{STEP}-html", kind="text")
+    print(json.dumps(summary))
 
 
 listing = results.get(LISTING)
@@ -141,25 +155,27 @@ whole JSON is stored under the printed `stored` label: its result ID is in this
 While `out["status"] == "fetch"`:
 
 1. If the round has requests (`requests` above 0): make its tool calls. For each entry of
-   `out["requests"]`, **in the listed order, one at a time**, call `<tool>(**args)` with
-   exactly those arguments. Do not add, skip, reorder or repeat a call, and make no other
-   call to these tools during the round. A call that fails is fine: its error is the result.
-   Each `query_jira` call that found issues answers with a `result_id` holding its whole
-   page: note each one. Then call `compact(notes="weekly report round <n>",
+   `out["requests"]`, **in the listed order, one at a time** (one call per step, never several
+   at once), call `<tool>(**args)` with exactly those arguments. Do not add, skip, reorder or
+   repeat a call, and make no other call to these tools during the round. A call that fails
+   is fine: its error is the result. Each `query_jira` call that found issues answers with a
+   `result_id` holding its whole page: note it next to that request's `id` (for example
+   `r2.1`). Then call `compact(notes="weekly report round <n>",
    match=out["compact_match"], min_size=1)`: it stores the other results (and a `query_jira`
    answer without a `result_id`) as one object in call order; note its object ID, if it gives
    one. A round with no requests has no calls and no `compact`.
 2. One `sandbox_exec` with `load_result_ids` = the compact object ID (if any), every
-   `query_jira` `result_id` of the round (in any order: the script orders them by their
-   numbers) and every handle of the printed `loads`, exactly as printed. The code below is
-   run as written: you type no result ID into it except the compact object ID. A load is a field value `query_jira` shortened: the sandbox reads it whole from
-   the stored result.
+   `query_jira` `result_id` of the round and every handle of the printed `loads`, exactly as
+   printed. In the code below, `PAGES` maps each `query_jira` request's `id` to the
+   `result_id` that call returned, copied from your own calls (leave out a request whose call
+   returned no `result_id`). A load is a field value `query_jira` shortened: the
+   sandbox reads it whole from the stored result.
 
 ```python
 OBJ = "<the compact object ID, or empty if the round had no compact>"
-PAGES = [e["id"] for e in results.list() if e.get("id")]  # the script picks this round's query_jira pages
+PAGES = {}  # {"<request id>": "<the result_id its query_jira call returned>", ...}
 loaded = {}
-for handle in out["loads"] + wr.page_handles(PAGES):
+for handle in out["loads"] + list(PAGES.values()):
     try:
         loaded[handle] = results.get(handle)
     except Exception as exc:  # a value that cannot be loaded stays shortened
@@ -171,22 +187,37 @@ save(out)
 If `sandbox_exec` refuses because a handle cannot be loaded, run the same code again without
 that handle in `load_result_ids`: the script then knows it was not loaded.
 
+The printed `next` says what this round needs: its calls, then `compact`, then `sandbox_exec`,
+or, when it has no requests, only `sandbox_exec` with the loads.
+
 If the printed line says `"redo": true`, the round's results did not match its requests (a
-call was left out, added or made for another tool, or a `query_jira` `result_id` is missing
-or a failed `query_jira` call cannot be matched). Make **all** of the round's calls again,
-in order, then `compact` and the `sandbox_exec` above. The script asks for a round again only
-once.
+call was left out, added or made for another tool, a `query_jira` request has no `result_id`
+in `PAGES`, a page is not its request's answer (made without the request's `extra_fields`, or
+another call's page), or a failed `query_jira` call cannot be matched); the printed `why` says
+which. Fix that, then make **all** of the round's calls again, in order, with exactly their
+arguments, then `compact` and the `sandbox_exec` above. The script asks for a round again at
+most twice.
+
+A next round that repeats some of the last round's calls is not a redo: each is an answer
+that failed, was cut off, or names another issue, pull request or person than its request
+(a call made out of order), asked for once more. Make them as listed.
 
 ## 4. The result
 
-- `"status": "report"` (weekly): `out["text"]` is the whole report: the top post, then
-  `---THREAD_DETAILS---` and the thread replies separated by `---THREAD_BREAK---`, with
-  the owners' mentions already in it. Post it **exactly as returned**: no edits, no
+- `"status": "report"` (weekly): `out["text"]` is the whole Slack post: the top post, then
+  `---THREAD_DETAILS---` and its thread reply, the CC line naming everyone with items (their
+  mentions already in it). Each section's detail is in the HTML report. Post it **exactly as returned**: no edits, no
   reformatting, nothing added or left out. In a scheduled run, register it as the one
   response element and call `send_response(mode="report", result_ids=[])`; in a DM, reply
-  with it. Read it from the step's stored result with `result_head`.
+  with it. Read it from the step's stored result with `result_head`. The printed line's `html`
+  label is the **HTML report** (everyone's items, filterable by name): its result ID is in the
+  `sandbox_exec` result's `stored` map under that label. Attach it in the report's thread with
+  `send_html_to_thread(result_id=<that result ID>, title="edge-weekly-health-<today>",
+  comment="Everyone's items, filter by your name")`, after the report's replies, as the
+  task's instructions say.
 - `"status": "checkin"`: the sprint-end check-in's data: `sprint`, `counts`,
-  `first_message_parts`, `replies` (each with `kind`, `key`, `buttons` and its `text`) and
+  `first_message_parts`, `replies` (each with `kind`, `buttons` and its `text`; a looks-done
+  reply also has its issue's `key`; the not-started issues share one reply without buttons) and
   `component_candidates`. Follow the `sprint_end_checkin` task's instructions for the
   planning-day check, the records, the component choices and posting; use each reply's
   `text` exactly as returned.

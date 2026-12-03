@@ -83,18 +83,19 @@ HARNESS = textwrap.dedent('''
         code = code.replace('"<the listing\\'s result_id>"', json.dumps("[object:web_list#0]"))
         code = code.replace("INPUTS = {}", "INPUTS = " + repr(spec["inputs"]))
         code = code.replace('"<the compact object ID, or empty if the round had no compact>"', json.dumps(spec["obj"]))
+        code = code.replace("PAGES = {}", "PAGES = " + repr(spec["pages"]))
         exec(compile(code, "skill", "exec"), globals())
     json.dump({"out": globals().get("out"), "labels": sorted(results.stored)}, open(sys.argv[2], "w"))
 ''')
 
 
-def run_skill(codes, loaded, inputs=None, obj=""):
+def run_skill(codes, loaded, inputs=None, obj="", pages=None):
     """Run the skill's code blocks in a fresh ``python -I``: the last step's output, the
     stored labels and the JSON lines printed."""
     with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as tools:
         spec, result, harness = (os.path.join(tools, n) for n in ("spec.json", "out.json", "harness.py"))
         with open(spec, "w", encoding="utf-8") as fh:
-            json.dump({"codes": codes, "loaded": loaded, "obj": obj,
+            json.dump({"codes": codes, "loaded": loaded, "obj": obj, "pages": pages or {},
                        "inputs": inputs or {"mode": "weekly", "today": "2030-01-08"}}, fh)
         with open(harness, "w", encoding="utf-8") as fh:
             fh.write(HARNESS)
@@ -126,19 +127,33 @@ class SkillCodeTest(unittest.TestCase):
     def test_the_checked_scripts_return_round_1(self):
         out, labels, printed = run_skill([LIST, LOAD], fetched(scripts()))
         self.assertEqual(("fetch", 1, []), (out["status"], out["round"], out["loads"]))
-        self.assertEqual({"status", "round", "redo", "requests", "loads", "stored"}, set(printed[-1]))
+        self.assertEqual({"status", "round", "redo", "requests", "loads", "stored", "next"}, set(printed[-1]))
+        pages = sum(r["tool"] == "query_jira" for r in out["requests"])
+        self.assertEqual(f"make the {len(out['requests'])} call(s) in order, one at a time, then compact, then "
+                         f"sandbox_exec; PAGES maps each of the {pages} query_jira request(s) to its result_id "
+                         "(leave out a request whose call returned no result_id)", printed[-1]["next"])
         self.assertEqual(labels, [printed[-1]["stored"]])
 
     def test_each_step_is_stored_under_its_own_label(self):
         reqs = run_skill([LIST, LOAD], fetched(scripts()))[0]["requests"]
         calls = [r for r in reqs if r["tool"] != "query_jira"]
         compact = {f"T{n}": {"tool": r["tool"], "result": "x"} for n, r in enumerate(calls, 1)}
-        pages = [f"[buffer:jira_query#{n + 40}]" for n, r in enumerate(reqs, 1) if r["tool"] == "query_jira"]
-        loaded = dict(fetched(scripts()), **{"[object:compact#0]": compact}, **{p: "x" for p in pages})
-        _, labels, printed = run_skill([LIST, LOAD, ROUND, ROUND], loaded, obj="[object:compact#0]")
+        pages = {r["id"]: f"[buffer:jira_query#f{90 - n}]" for n, r in enumerate(reqs) if r["tool"] == "query_jira"}
+        loaded = dict(fetched(scripts()), **{"[object:compact#0]": compact}, **{p: "x" for p in pages.values()})
+        _, labels, printed = run_skill([LIST, LOAD, ROUND, ROUND], loaded, obj="[object:compact#0]", pages=pages)
         self.assertEqual(3, len(set(labels)))
         self.assertEqual([1, 2, 3], [int(p["stored"].rsplit("-", 1)[1]) for p in printed[1:]])
         self.assertFalse(printed[2]["redo"])  # round 1 matched: its pages by result_id, the rest compacted
+
+    def test_a_redo_prints_why_and_a_round_is_asked_for_again_at_most_twice(self):
+        # Round 1 answered with nothing (no PAGES, no compact): asked again with the reason, twice, then not posted.
+        out, _, printed = run_skill([LIST, LOAD, ROUND, ROUND, ROUND], fetched(scripts()))
+        first, second = printed[2], printed[3]
+        self.assertEqual((True, 1, True), (first["redo"], first["round"], second["redo"]))
+        self.assertRegex(first["why"], r"^round 1: no query_jira result_id was given for request r1\.\d+$")
+        self.assertTrue(first["next"].startswith(f"make the {first['requests']} call(s) in order"))
+        self.assertEqual("incomplete", out["status"])
+        self.assertIn("round 1: no query_jira result_id was given for request", out["text"])
 
     def test_a_changed_or_cut_script_runs_nothing(self):
         for change in (lambda t: t + "\n# changed\n", lambda t: t[:1000]):
