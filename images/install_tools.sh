@@ -15,6 +15,9 @@ VALE_RETRY_COUNT="${VALE_RETRY_COUNT:-3}"
 VALE_REDHAT_STYLES_COMMIT="${VALE_REDHAT_STYLES_COMMIT:-7ca85eb26dac3179a656cd4182ac010bd828f81a}"
 VALE_REDHAT_STYLES_SHA256="${VALE_REDHAT_STYLES_SHA256:-40fc62277a74414559155f1cb12f40e446831a3c9d3fecd6b0d001bfd6c60cef}"
 MARKDOWNLINT_CLI2_VERSION="${MARKDOWNLINT_CLI2_VERSION:-0.23.3}"
+OPENCODE_VERSION="${OPENCODE_VERSION:-2.4.3}"
+OPENCODE_SHA256="${OPENCODE_SHA256:-802cd5f4e1a974380b3cb2fa6c2f087374fd1f0ec971891ab694d45389ba7ae0}"
+OPENCODE_RETRY_COUNT="${OPENCODE_RETRY_COUNT:-3}"
 
 retry_command() {
   local max_attempts="$1"
@@ -76,6 +79,29 @@ install_python_tools() {
         'uv==0.11.6' \
         'matplotlib==3.9.4'
     echo "Python package dependencies installed."
+}
+
+install_opencode() {
+  # OpenCode V2 CLI, installed from the npm registry tarball used by the
+  # official installer (https://opencode.ai/v2/install). The linux-x64-baseline
+  # build runs on CI machines without AVX2 support.
+  local opencode_tarball="cli-linux-x64-baseline-${OPENCODE_VERSION}.tgz"
+  local opencode_url="https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/${opencode_tarball}"
+  local opencode_archive="/tmp/${opencode_tarball}"
+  local opencode_extract="/tmp/opencode-${OPENCODE_VERSION}"
+
+  retry_command "${OPENCODE_RETRY_COUNT}" \
+    curl -sSL --connect-timeout 10 --max-time 300 --fail \
+      "${opencode_url}" \
+      -o "${opencode_archive}"
+
+  echo "${OPENCODE_SHA256}  ${opencode_archive}" | sha256sum -c -
+  rm -rf "${opencode_extract}"
+  mkdir -p "${opencode_extract}"
+  tar -xzf "${opencode_archive}" -C "${opencode_extract}"
+  mv "${opencode_extract}/package/bin/opencode" /usr/local/bin/opencode
+  chmod 755 /usr/local/bin/opencode
+  rm -rf "${opencode_archive}" "${opencode_extract}"
 }
 
 install_markdown_tools() {
