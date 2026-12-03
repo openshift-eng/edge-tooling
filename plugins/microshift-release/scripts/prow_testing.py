@@ -19,7 +19,7 @@ import tarfile
 
 import requests
 
-from lib import git_ops, prow
+from lib import brew, git_ops, prow
 
 logging.basicConfig(
     level=logging.INFO,
@@ -586,7 +586,10 @@ def cmd_create_pr(args):
 
     head_branch = f"release-testing-{v['version']}"
 
-    gh_username = git_ops.get_gh_username()
+    try:
+        gh_username = git_ops.get_gh_username()
+    except RuntimeError:
+        gh_username = None  # bot identity: same-repo branch, no fork
 
     if not args.execute:
         print(json.dumps({
@@ -596,7 +599,8 @@ def cmd_create_pr(args):
             "repo": prow.GH_REPO,
             "base_branch": v["branch"],
             "head_branch": head_branch,
-            "fork": f"{gh_username}/microshift",
+            "fork": (f"{gh_username}/microshift" if gh_username
+                     else f"{prow.GH_REPO} (bot: same-repo branch)"),
             "pr_title": v["pr_title"],
             "mode": "draft",
         }))
@@ -605,9 +609,6 @@ def cmd_create_pr(args):
     logger.info("Ensuring MicroShift repo clone exists...")
     repo_dir = git_ops.ensure_microshift_repo()
     git_ops.fetch_branch(v["branch"])
-
-    logger.info("Setting up fork remote...")
-    fork_remote = git_ops.ensure_fork_remote()
 
     logger.info("Creating branch %s from origin/%s...", head_branch, v["branch"])
     subprocess.run(
@@ -621,16 +622,14 @@ def cmd_create_pr(args):
         cwd=repo_dir, capture_output=True, text=True, check=True,
     )
 
-    logger.info("Pushing %s to %s...", head_branch, fork_remote)
-    push_result = subprocess.run(
-        ["git", "push", fork_remote, head_branch],
-        cwd=repo_dir, capture_output=True, text=True,
-    )
-    if push_result.returncode != 0:
+    logger.info("Pushing %s...", head_branch)
+    try:
+        head_arg = git_ops.push_branch(head_branch)
+    except RuntimeError as exc:
         print(json.dumps({
             "action": "create-pr",
             "status": "error",
-            "message": f"git push failed: {push_result.stderr.strip()}",
+            "message": str(exc),
         }))
         sys.exit(1)
 
@@ -644,7 +643,7 @@ def cmd_create_pr(args):
             "gh", "pr", "create",
             "--repo", prow.GH_REPO,
             "--base", v["branch"],
-            "--head", f"{gh_username}:{head_branch}",
+            "--head", head_arg,
             "--title", v["pr_title"],
             "--body", body,
             "--draft",
@@ -665,6 +664,111 @@ def cmd_create_pr(args):
         "status": "created",
         "url": pr_url,
         "message": f"Draft PR created: {pr_url}",
+    }))
+
+
+_CACHE_JOBS = ["e2e-aws-tests-cache", "e2e-aws-tests-cache-arm"]
+
+
+def cmd_refresh_cache(args):
+    """Clear the stale build-cache entry and retrigger the cache jobs.
+
+    Follows the manual procedure: run ``manage_build_cache.sh dellast``
+    from the MicroShift repo for both architectures — it deletes the
+    data the 'last' marker points at and repoints 'last' to the current
+    version's Brew build — then post the /test cache-job comments on the
+    release-testing PR so the cache is rebuilt from current tags.
+    """
+    v = prow.parse_version(args.version)
+    pr = _require_pr(v)
+
+    if not shutil.which("aws"):
+        print(json.dumps({
+            "action": "refresh-cache",
+            "status": "error",
+            "message": "aws CLI not found. Install and configure AWS CLI.",
+        }))
+        sys.exit(1)
+
+    logger.info("Looking up the Brew build ID for %s...", v["version"])
+    build_id = brew.get_build_id(v["version"], v["release_type"])
+    if not build_id:
+        print(json.dumps({
+            "action": "refresh-cache",
+            "status": "error",
+            "message": (f"Could not determine the Brew build ID for "
+                        f"{v['version']} — is the build complete?"),
+        }))
+        sys.exit(1)
+
+    repo_dir = git_ops.ensure_microshift_repo()
+    script = os.path.join(repo_dir, "test", "bin", "manage_build_cache.sh")
+    if not os.path.isfile(script):
+        print(json.dumps({
+            "action": "refresh-cache",
+            "status": "error",
+            "message": f"manage_build_cache.sh not found at {script}",
+        }))
+        sys.exit(1)
+
+    env = dict(os.environ,
+               AWS_BUCKET_NAME=prow.S3_BUILD_CACHE.removeprefix("s3://"))
+
+    cache_log = []
+    for arch in _BUILD_CACHE_ARCHES:
+        cmd = ["bash", script, "dellast",
+               "-b", v["branch"], "-t", build_id, "-a", arch]
+        if not args.execute:
+            cache_log.append(f"{arch}: would run '{' '.join(cmd)}'")
+            continue
+        result = subprocess.run(cmd, capture_output=True, text=True,
+                                cwd=repo_dir, env=env)
+        if result.returncode == 0:
+            cache_log.append(f"{arch}: stale entry deleted, "
+                             f"last -> {build_id}")
+        else:
+            cache_log.append(f"{arch}: dellast failed: "
+                             f"{result.stderr.strip()[-200:]}")
+
+    comment_body = "\n".join(f"/test {job}" for job in _CACHE_JOBS)
+
+    if not args.execute:
+        print(json.dumps({
+            "action": "refresh-cache",
+            "status": "plan",
+            "pr_number": pr["number"],
+            "pr_url": pr["url"],
+            "build_id": build_id,
+            "comment": comment_body,
+            "cache": cache_log,
+        }))
+        return
+
+    result = subprocess.run(
+        ["gh", "pr", "comment", str(pr["number"]),
+         "--repo", prow.GH_REPO, "--body", comment_body],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        print(json.dumps({
+            "action": "refresh-cache",
+            "status": "error",
+            "message": f"gh pr comment failed: {result.stderr.strip()}",
+            "build_id": build_id,
+            "cache": cache_log,
+        }))
+        sys.exit(1)
+
+    print(json.dumps({
+        "action": "refresh-cache",
+        "status": "triggered",
+        "pr_number": pr["number"],
+        "pr_url": pr["url"],
+        "build_id": build_id,
+        "jobs": _CACHE_JOBS,
+        "cache": cache_log,
+        "message": f"Cache cleared (last -> {build_id}) and cache jobs "
+                   f"retriggered on PR #{pr['number']}.",
     }))
 
 
@@ -1019,6 +1123,8 @@ def main():
     for name, handler, mutating, help_text in [
         ("preflight", cmd_preflight, False, "Run pre-flight checks"),
         ("create-pr", cmd_create_pr, True, "Create draft PR with empty commit"),
+        ("refresh-cache", cmd_refresh_cache, True,
+         "Clear stale build-cache markers and retrigger cache jobs"),
         ("trigger", cmd_trigger, True, "Trigger CI jobs via /test comment"),
         ("status", cmd_status, False, "Check CI job statuses"),
         ("scenarios", cmd_scenarios, False, "Validate scenarios and versions in completed jobs"),

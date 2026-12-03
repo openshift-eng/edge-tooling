@@ -295,6 +295,32 @@ def _extract_build_id_for_nvr(html, nvr):
     return m.group(1) if m else None
 
 
+def get_build_id(version, release_type):
+    """Return the Brew build ID for a MicroShift version, or None.
+
+    The build ID doubles as the cache tag directory name in the
+    microshift-build-cache S3 bucket (the ``-t`` argument of
+    ``test/bin/manage_build_cache.sh`` in the MicroShift repo).
+
+    Args:
+        version: e.g., "4.21.8", "4.22.0-ec.5".
+        release_type: One of "Z", "X", "Y", "RC", "EC", "nightly".
+
+    Returns:
+        Build ID string (e.g. "260525"), or None when the build or its
+        ID cannot be determined.
+    """
+    info = get_build_info(version, release_type)
+    nvr = (info or {}).get("nvr")
+    if not nvr:
+        return None
+    try:
+        html = _fetch_brew_page()
+    except requests.RequestException:
+        return None
+    return _extract_build_id_for_nvr(html, nvr)
+
+
 def get_build_packages(nvr):
     """Return the set of RPM package names from a Brew build.
 

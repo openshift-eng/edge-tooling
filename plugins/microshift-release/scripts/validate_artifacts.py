@@ -324,11 +324,24 @@ def check_rpm_xy0_commit_match(version_info, build_info, vpn_ok):
                   f"{latest_rc_version} commit: {latest_rc_commit}"])
 
 
-def run_rpm_checks(version_info):
-    """Run all RPM artifact checks and return results."""
+def run_rpm_checks(version_info, meta=None):
+    """Run all RPM artifact checks and return results.
+
+    Args:
+        version_info: classify_version() output.
+        meta: optional dict populated with discovery facts for automation:
+            ``vpn_ok``, ``build_found``, ``build_nvr``. Lets callers (e.g. the
+            z-stream executor) distinguish "not built yet" from "built, checks
+            failed" without parsing check reason strings.
+    """
     vpn_ok = brew.check_vpn()
     if not vpn_ok:
         logger.warning("VPN not connected — Brew checks will be skipped or degraded")
+    if meta is not None:
+        meta["vpn_ok"] = vpn_ok
+        if not vpn_ok:
+            meta["build_found"] = False
+            meta["build_nvr"] = None
 
     build_info = {"found": False}
     brew_packages = None
@@ -384,6 +397,10 @@ def run_rpm_checks(version_info):
             _warn("rpm_xy0_commit_match", "VPN required for Brew checks"),
         ]
 
+    if meta is not None:
+        meta["build_found"] = bool(build_info.get("found"))
+        meta["build_nvr"] = build_info.get("nvr")
+
     def _run():
         with ThreadPoolExecutor(max_workers=4) as ex:
             futures = {
@@ -416,8 +433,14 @@ def run_rpm_checks(version_info):
     return _run()
 
 
-def run_bootc_checks(version_info):
-    """Run all bootc artifact checks and return results."""
+def run_bootc_checks(version_info, meta=None):
+    """Run all bootc artifact checks and return results.
+
+    Args:
+        version_info: classify_version() output.
+        meta: optional dict populated with ``shipment_found`` (absent when
+            bootc checks do not apply, e.g. nightlies or pre-4.19 versions).
+    """
     minor = version_info["minor"]
     if _minor_tuple(minor) < _BOOTC_MIN_MINOR:
         return [_skip(c, f"N/A (bootc checks require 4.19+, version is {minor})")
@@ -433,6 +456,8 @@ def run_bootc_checks(version_info):
     # Fetch shipment MR (shared across multiple checks)
     logger.info("Fetching shipment MR for %s...", version)
     shipment = artifacts.fetch_shipment_mr(version)
+    if meta is not None:
+        meta["shipment_found"] = bool(shipment.get("found"))
 
     _SHIPMENT_DEPENDENT = {"bootc_shipment_mr", "bootc_shipment_yaml_count",
                            "bootc_shipment_xy0_type", "bootc_shipment_xy0_release_notes",
@@ -641,14 +666,19 @@ def main():
 
     logger.info("Validating %s artifacts (%s)...", args.version, version_info["type"])
 
-    rpm_results = run_rpm_checks(version_info)
-    bootc_results = run_bootc_checks(version_info)
+    meta = {}
+    rpm_results = run_rpm_checks(version_info, meta)
+    bootc_results = run_bootc_checks(version_info, meta)
 
     if args.json_output:
         output = {
             "version": args.version,
             "type": version_info["type"],
             "minor": version_info["minor"],
+            "build_found": meta.get("build_found"),
+            "build_nvr": meta.get("build_nvr"),
+            "vpn_ok": meta.get("vpn_ok"),
+            "shipment_found": meta.get("shipment_found"),
             "rpm_checks": rpm_results,
             "bootc_checks": bootc_results,
         }

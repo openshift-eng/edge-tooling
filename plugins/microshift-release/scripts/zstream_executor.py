@@ -1,0 +1,923 @@
+#!/usr/bin/env python3
+"""Z-stream release executor — part 2 of the autonomous release pipeline.
+
+Watches for the MicroShift release-tracking tickets that part 1 creates
+on Friday 09:00 IST (step 0a analysis → review →, when a release is
+required, ``request_release-to-art.sh``), polls for completed ART
+builds, runs Prow release testing once (no retries — a failure is
+posted for the team to debug), publishes results to S3, and notifies
+Slack. It never decides whether to release and never requests builds —
+part 1 owns that; this executor picks up from the moment the tracking
+ticket exists.
+
+Deterministic reconciler: each run derives what exists from
+Jira/Brew/GitLab/Prow and, once artifacts validate, drives the existing
+``microshift-release`` scripts serially within the same run —
+validate → preflight → create-pr → trigger → wait for CI → scenarios →
+download → upload → complete. The scripts own all the logic; this
+executor only chains them, exactly as a human following the skill steps
+would. Each version's chain is strictly sequential, but independent
+versions advance concurrently — one worker per active version by
+default (``--max-workers 0``, capped at 8), so one version's CI wait
+does not delay the others. What the pipeline has said (notification
+flags) lives in a small JSON state file; a crashed, timed-out or missed
+run loses nothing — the next run re-derives external state and resumes
+where the last one stopped.
+
+Schedule (every run reconciles the same state; extra runs are safe):
+
+    Friday 09:00 IST        part 1: step 0a analysis → review → ticket
+                            creation (request_release-to-art.sh) when a
+                            release is required
+    Sunday                  build-cache jobs refresh the S3 RPM cache
+    Mon-Thu 09:00 & 15:00   this executor, twice daily: Monday morning is
+               IST          the main run; later runs reattempt versions
+                            whose builds were not yet available or whose
+                            steps hit transient errors, so a same-day
+                            hiccup self-heals instead of waiting a day
+                            (e.g. a cache refresh triggered at 09:00 is
+                            used by the 15:00 run). Each stream's
+                            artifact deadline is its release day at 09:00
+                            IST (5.0/4.22/4.21 Tuesday, 4.20/4.19
+                            Wednesday, 4.18/4.16 Thursday) — at the
+                            deadline a version with artifacts still
+                            missing is handed over with a why-diagnosis
+                            for human takeover. Runs with pending
+                            versions post a summary: what was triggered,
+                            what is pending and why, and that pending
+                            versions are reattempted on the next run.
+
+State machine per version:
+
+    AWAITING_BUILDS ── artifacts pass ──► TESTING ── pass ──► PUBLISHING ──► DONE
+        │  │                                │ fail (no retries)
+        │  └─ built but invalid ──►         └──► FAILED (terminal)
+        │     ARTIFACTS_FAILED (keep polling)
+        └─ deadline (the stream's release day, 09:00 IST) ──► NEEDS_HUMAN (terminal)
+
+Usage:
+    zstream_executor.py run [--since YYYY-MM-DD] [--execute] [--state-file PATH]
+                            [--ci-poll-interval SEC] [--ci-timeout SEC]
+                            [--max-workers N]
+    zstream_executor.py status [--state-file PATH] [--json]
+
+Credentials — the same methodology the sibling scripts in this plugin
+already use; nothing new is invented here:
+
+    JIRA_USERNAME, JIRA_API_TOKEN   Jira Cloud PAT (lib/jira_client.py)
+    GITLAB_API_TOKEN                bootc shipment MR lookups (lib/artifacts.py)
+    VPN                             Brew/GitLab/Errata reachability —
+                                    lib/brew.py checks it by probing errata
+    gh, aws, gsutil                 required by run_ci-testing.sh preflight
+    SLACK_WEBHOOK_URL_NOTIFICATIONS all Slack posts (test failure, Monday
+                                    deadline, success with the errata and
+                                    docs asks); falls back to
+                                    SLACK_WEBHOOK_URL
+
+    Errata Tool (Kerberos via requests_gssapi, kinit/keytab) is only
+    needed by the errata-promotion follow-up, not by this chain.
+
+Mutating actions (create-pr, trigger, download, upload, complete) are
+planned but not executed unless --execute is given, mirroring
+run_ci-testing.sh's own safety convention.
+"""
+
+import argparse
+import fcntl
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib import jira_client  # noqa: E402
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(levelname)s: %(message)s",
+    stream=sys.stderr,
+)
+logger = logging.getLogger("zstream_executor")
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parents[2]
+DEFAULT_STATE_FILE = REPO_ROOT / "_output" / "zstream_executor" / "state.json"
+
+# --- Conventions from request_release-to-art.sh ---------------------------
+# QE summary: "[QE] 4.21.8 MicroShift Release Testing (2026-Dec-04)"
+_QE_SUMMARY_RE = re.compile(
+    r"^\[QE\]\s+(\d+\.\d+\.\d+)\s+MicroShift Release Testing", re.IGNORECASE
+)
+
+# --- Deadline --------------------------------------------------------------
+# z-stream errata ship on different weekdays per stream; a version's
+# artifact deadline is its stream's release day at 09:00 IST.
+_DEADLINE_TZ = ZoneInfo("Asia/Kolkata")
+_DEADLINE_HOUR = 9
+_RELEASE_WEEKDAY = {  # Monday=0 ... Sunday=6
+    (5, 0): 1, (4, 22): 1, (4, 21): 1,   # Tuesday
+    (4, 20): 2, (4, 19): 2,              # Wednesday
+    (4, 18): 3, (4, 16): 3,              # Thursday
+}
+_DEFAULT_RELEASE_WEEKDAY = 1  # unknown streams follow the earliest group
+
+# --- CI job handling -------------------------------------------------------
+_TERMINAL_JOB_STATUSES = {"SUCCESS", "FAILURE", "ABORTED", "ERROR"}
+_MUTATING_CI_ACTIONS = {"create-pr", "trigger", "download", "upload",
+                        "complete", "refresh-cache"}
+
+# --- Concurrency -----------------------------------------------------------
+# Auto mode (--max-workers 0) gives each active version its own worker,
+# with this ceiling as a guardrail against pathological discovery (a
+# too-wide --since window matching a pile of old tickets).
+_MAX_CONCURRENCY = 8
+
+# --- Version statuses ------------------------------------------------------
+AWAITING_BUILDS = "AWAITING_BUILDS"
+ARTIFACTS_FAILED = "ARTIFACTS_FAILED"   # non-terminal: keep polling
+TESTING = "TESTING"
+PUBLISHING = "PUBLISHING"
+DONE = "DONE"
+FAILED = "FAILED"                        # terminal (first failure: no retries)
+NEEDS_HUMAN = "NEEDS_HUMAN"              # terminal (deadline breach)
+_TERMINAL_STATUSES = {DONE, FAILED, NEEDS_HUMAN}
+
+_MAX_HISTORY = 50
+_SCRIPT_TIMEOUT = 7200
+
+
+def now_iso():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------------------
+# Pure logic (unit-tested)
+# ---------------------------------------------------------------------------
+
+def default_since(today):
+    """Discovery window start: the most recent Friday at or before ``today``.
+
+    Part 1 runs Friday 09:00 IST and this executor runs Monday through
+    Thursday 09:00 IST, so "created since the most recent Friday" covers
+    every ticket of the current cycle on each run. Tickets created
+    before Friday belong to a cycle this executor has already processed
+    (or to a part 1 that ran early — pass ``--since`` to widen the
+    window in that case).
+    """
+    days_back = (today.weekday() - 4) % 7  # Monday=0 ... Friday=4
+    return today - timedelta(days=days_back)
+
+
+def extract_qe_version(summary):
+    """Extract the X.Y.Z version from a QE tracking ticket summary.
+
+    Returns None for anything that is not a z-stream tracking ticket
+    (schedule stories, EC/RC tickets, template clones with edited titles).
+    """
+    match = _QE_SUMMARY_RE.match(summary or "")
+    return match.group(1) if match else None
+
+
+def extract_art_key(issuelinks):
+    """Find the linked ART ticket key in a QE ticket's issue links."""
+    for link in issuelinks or []:
+        for side in ("inwardIssue", "outwardIssue"):
+            key = (link.get(side) or {}).get("key", "")
+            if key.startswith("ART-"):
+                return key
+    return None
+
+
+def release_weekday(version):
+    """Weekday (Monday=0) on which this stream's z-stream errata ships.
+
+    Streams ship on different days: 5.0/4.22/4.21 on Tuesday, 4.20/4.19
+    on Wednesday, 4.18/4.16 on Thursday. Unknown streams default to the
+    earliest group.
+    """
+    try:
+        major, minor = (int(x) for x in version.split(".")[:2])
+    except (ValueError, AttributeError):
+        return _DEFAULT_RELEASE_WEEKDAY
+    return _RELEASE_WEEKDAY.get((major, minor), _DEFAULT_RELEASE_WEEKDAY)
+
+
+def deadline_for(created_str, version):
+    """Artifact deadline: the stream's release day at 09:00 IST, on the
+    days following the ticket's creation (part 1 creates tickets Friday,
+    so a Tuesday stream is due the following Tuesday, and so on)."""
+    created = date.fromisoformat(created_str[:10])
+    due = created + timedelta(days=1)
+    while due.weekday() != release_weekday(version):
+        due += timedelta(days=1)
+    return datetime(due.year, due.month, due.day, _DEADLINE_HOUR,
+                    tzinfo=_DEADLINE_TZ)
+
+
+def classify_validation(out):
+    """Classify a validate_artifacts.py --json result.
+
+    Returns one of:
+        "not_ready"     builds or shipment MR not there yet — keep waiting
+        "inconclusive"  infrastructure degraded (VPN/GitLab) or WARNs —
+                        do not advance, do not fail, retry next run
+        "failed"        builds exist but checks failed — notify immediately
+        "ready"         all checks pass — trigger testing
+    """
+    if not isinstance(out, dict):
+        return "inconclusive"
+
+    build_found = out.get("build_found")
+    shipment_found = out.get("shipment_found")
+
+    # Flags first, before FAIL statuses: a missing build produces FAIL
+    # checks ("no build found"), but the flag says "wait", not "broken".
+    if build_found is False or shipment_found is False:
+        return "not_ready"
+    if out.get("vpn_ok") is False or build_found is None or shipment_found is None:
+        return "inconclusive"
+
+    statuses = [c.get("status") for c in
+                out.get("rpm_checks", []) + out.get("bootc_checks", [])
+                if isinstance(c, dict)]
+    if "FAIL" in statuses:
+        return "failed"
+    if "WARN" in statuses:
+        return "inconclusive"
+    return "ready"
+
+
+def failing_checks(out):
+    """List of failing check IDs from a validation result, for messages."""
+    if not isinstance(out, dict):
+        return []
+    return [c.get("check", "?") for c in
+            out.get("rpm_checks", []) + out.get("bootc_checks", [])
+            if isinstance(c, dict) and c.get("status") == "FAIL"]
+
+
+def diagnose(entry):
+    """Human-readable reason why a version is not testable, for the
+    Monday-morning handover. Points at who to chase."""
+    lv = entry.get("last_validation") or {}
+    if lv.get("build_found") is False:
+        return "no Brew build found — chase ART"
+    if lv.get("shipment_found") is False:
+        nvr = lv.get("build_nvr") or "build exists"
+        return f"Brew build ({nvr}) exists but the bootc shipment MR is missing"
+    fails = lv.get("failing") or []
+    if fails:
+        return "builds exist but validation failed: " + ", ".join(fails)
+    return "builds not validated in time"
+
+
+def _preflight_cache_miss(preflight_json):
+    """True when a failed preflight blames the S3 build cache."""
+    return any(
+        isinstance(c, dict)
+        and c.get("check") == "s3_rpms"
+        and c.get("status") == "FAIL"
+        for c in (preflight_json or {}).get("checks", [])
+    )
+
+
+def job_statuses_all_terminal(status_json):
+    """True when every CI job for the release PR has finished."""
+    jobs = (status_json or {}).get("jobs", [])
+    if not jobs:
+        return False
+    return all(j.get("status") in _TERMINAL_JOB_STATUSES for j in jobs)
+
+
+def active_versions(state):
+    """Sorted (version, entry) pairs for versions still being worked.
+
+    Terminal versions are excluded; the rest are returned in version
+    order so worker submission (and the logs of a serial run) read
+    deterministically.
+    """
+    return [(v, state["versions"][v]) for v in sorted(state["versions"])
+            if state["versions"][v]["status"] not in _TERMINAL_STATUSES]
+
+
+def worker_count(requested, active_count):
+    """Resolve the worker-pool size.
+
+    ``requested <= 0`` means auto: one worker per active version, so
+    every release advances in parallel and a small week uses a small
+    pool. ``_MAX_CONCURRENCY`` caps the auto mode as a guardrail
+    against pathological discovery. An explicit ``requested > 0`` is
+    honored as-is (the pool itself idles unused workers, so a cap above
+    the active count costs nothing).
+    """
+    if requested > 0:
+        return requested
+    return min(active_count, _MAX_CONCURRENCY) or 1
+
+
+# ---------------------------------------------------------------------------
+# State
+# ---------------------------------------------------------------------------
+
+def load_state(path):
+    if os.path.exists(path):
+        with open(path) as f:
+            state = json.load(f)
+    else:
+        state = {}
+    state.setdefault("versions", {})
+    state.setdefault("run_errors", {})
+    return state
+
+
+def save_state(state, path):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def record_event(entry, event):
+    entry.setdefault("history", []).append({"ts": now_iso(), "event": event})
+    entry["history"] = entry["history"][-_MAX_HISTORY:]
+
+
+def new_entry(ticket):
+    return {
+        "version": ticket["version"],
+        "ushift_key": ticket["ushift_key"],
+        "art_key": ticket.get("art_key"),
+        "created": ticket.get("created") or date.today().isoformat(),
+        "due_date": ticket.get("due_date"),
+        "status": AWAITING_BUILDS,
+        "first_seen": now_iso(),
+        "last_checked": None,
+        "last_validation": None,
+        "pr_created": False,
+        "pr_url": None,
+        "s3_url": None,
+        "notifications": {},
+        "history": [],
+    }
+
+
+def _acquire_lock(state_path):
+    lock_file = Path(state_path).parent / "run.lock"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_file, "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        logger.warning("Another run holds the lock; exiting.")
+        sys.exit(0)
+    return fh
+
+
+# ---------------------------------------------------------------------------
+# External actions
+# ---------------------------------------------------------------------------
+
+def discover_tickets(since_date):
+    """Find QE tracking tickets created since ``since_date`` (YYYY-MM-DD)."""
+    jql = ('project = USHIFT AND summary ~ "MicroShift Release Testing" '
+           f'AND created >= "{since_date}" ORDER BY created ASC')
+    issues = jira_client.search_jql(
+        jql, fields="summary,status,created,duedate,labels,issuelinks",
+        max_results=100,
+    )
+    if issues is None:
+        raise RuntimeError("Jira discovery failed (credentials or API)")
+
+    tickets = []
+    for issue in issues:
+        fields = issue.get("fields", {})
+        version = extract_qe_version(fields.get("summary", ""))
+        if not version:
+            continue
+        tickets.append({
+            "ushift_key": issue.get("key", ""),
+            "version": version,
+            "created": (fields.get("created") or "")[:10],
+            "due_date": fields.get("duedate"),
+            "art_key": extract_art_key(fields.get("issuelinks", [])),
+        })
+    return tickets
+
+
+def _run_script(cmd, timeout=_SCRIPT_TIMEOUT):
+    logger.info("$ %s", " ".join(cmd))
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        logger.warning("exit %d: %s", proc.returncode,
+                       proc.stderr.strip()[-500:])
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _warm_script_venv():
+    """Bootstrap the shared release_testing venv before concurrent use.
+
+    check_artifacts.sh and run_ci-testing.sh lazily create the same venv
+    (``_output/release_testing``); two simultaneous first-run pip
+    installs into one venv can corrupt it, so create it once up front
+    when more than one worker will invoke scripts concurrently.
+    """
+    rc, _, _ = _run_script(
+        ["bash", str(SCRIPTS_DIR / "check_artifacts.sh"), "--help"],
+        timeout=600,
+    )
+    if rc != 0:
+        logger.warning("venv warm-up failed; continuing anyway")
+
+
+def run_validation(version):
+    """Run check_artifacts.sh and return its parsed JSON (or None)."""
+    rc, out, _ = _run_script(
+        ["bash", str(SCRIPTS_DIR / "check_artifacts.sh"), version, "--json"]
+    )
+    try:
+        return json.loads(out)
+    except (json.JSONDecodeError, ValueError):
+        logger.warning("Validation output for %s was not JSON", version)
+        return None
+
+
+def run_ci(action, version, execute):
+    """Run a run_ci-testing.sh action. Returns (rc, parsed_json_or_None)."""
+    cmd = ["bash", str(SCRIPTS_DIR / "run_ci-testing.sh"), action, version,
+           "--json"]
+    if action in _MUTATING_CI_ACTIONS and execute:
+        cmd.append("--execute")
+    rc, out, _ = _run_script(cmd)
+    try:
+        return rc, (json.loads(out) if out.strip() else None)
+    except (json.JSONDecodeError, ValueError):
+        return rc, None
+
+
+def wait_for_ci(version, poll_interval, timeout):
+    """Poll CI job statuses until every job is terminal or ``timeout`` hits.
+
+    Returns the status JSON when all jobs finished, else None (the caller
+    resumes waiting on its next run — job state is re-derived, so nothing
+    is lost by giving up mid-wait).
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        rc, status_json = run_ci("status", version, execute=False)
+        if rc == 0 and job_statuses_all_terminal(status_json):
+            return status_json
+        if time.monotonic() >= deadline:
+            return None
+        logger.info("%s: CI jobs still running; next poll in %ss",
+                    version, poll_interval)
+        time.sleep(poll_interval)
+
+
+def notify(text):
+    """Post to Slack (#team-edge-notifications webhook).
+
+    Returns True when posted; when no webhook is configured the message
+    is logged instead (and callers should not record it as sent)."""
+    url = (os.environ.get("SLACK_WEBHOOK_URL_NOTIFICATIONS", "").strip()
+           or os.environ.get("SLACK_WEBHOOK_URL", "").strip())
+    if not url:
+        logger.info("[slack not configured] %s", text)
+        return False
+    try:
+        resp = requests.post(url, json={"text": text}, timeout=30)
+        resp.raise_for_status()
+        return True
+    except requests.RequestException as exc:
+        logger.warning("Slack post failed: %s", exc)
+        return False
+
+
+def notify_once(entry, key, text):
+    """Send a notification once per version (dedup via state)."""
+    if key in entry.get("notifications", {}):
+        return False
+    if notify(text):
+        entry.setdefault("notifications", {})[key] = now_iso()
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Reconcile one version
+# ---------------------------------------------------------------------------
+
+def advance_version(entry, execute, poll_interval, ci_timeout):
+    """Drive one tracked version as far as it can go in this run.
+
+    Artifact-phase versions get one validation per run; once artifacts
+    validate, the whole testing→publishing chain runs serially in this
+    same run, waiting for CI jobs in between. A CI wait that times out
+    simply resumes on the next run.
+    """
+    version = entry["version"]
+    status = entry["status"]
+
+    if status in _TERMINAL_STATUSES:
+        return
+
+    # --- Artifact phase ----------------------------------------------------
+    if status in (AWAITING_BUILDS, ARTIFACTS_FAILED):
+        out = run_validation(version)
+        entry["last_validation"] = {
+            "build_found": (out or {}).get("build_found"),
+            "build_nvr": (out or {}).get("build_nvr"),
+            "shipment_found": (out or {}).get("shipment_found"),
+            "failing": failing_checks(out),
+        }
+        outcome = classify_validation(out)
+        logger.info("%s: artifacts %s", version, outcome)
+
+        # The deadline is judged on a fresh check: a deadline-day run
+        # with artifacts that landed overnight proceeds with testing
+        # rather than handing over on stale information.
+        deadline = deadline_for(entry["created"], version)
+        deadline_reached = datetime.now(_DEADLINE_TZ) >= deadline
+
+        if outcome == "ready":
+            entry["status"] = TESTING
+            record_event(entry, "artifacts validated → TESTING")
+            # fall through to the testing phase below
+        elif deadline_reached:
+            # not ready (or broken) at the deadline — hand over, with the
+            # diagnosis drawn from the validation we just ran.
+            notify_once(
+                entry, "deadline",
+                f"MicroShift {version}: builds are still not available "
+                f"(deadline {deadline:%A %Y-%m-%d %H:%M %Z} reached).\n"
+                f"Diagnosis: {diagnose(entry)}.\n"
+                f"Tracking: {entry['ushift_key']}"
+                + (f" / {entry['art_key']}" if entry.get("art_key") else "")
+                + ". Please take action — pipeline will not act further."
+            )
+            entry["status"] = NEEDS_HUMAN
+            record_event(entry, "deadline breached → NEEDS_HUMAN")
+            return
+        elif outcome == "failed":
+            entry["status"] = ARTIFACTS_FAILED
+            record_event(entry, "artifacts failed: " + ", ".join(failing_checks(out)))
+            notify_once(
+                entry, "artifacts_failed",
+                f"MicroShift {version}: ART builds exist but failed validation: "
+                + ", ".join(failing_checks(out))
+                + f". Tracking: {entry['ushift_key']}. "
+                  "Pipeline keeps polling; a fixed rebuild will be picked up."
+            )
+            return
+        else:  # not_ready / inconclusive — wait for the next run
+            return
+
+    # --- Testing phase -----------------------------------------------------
+    if entry["status"] == TESTING:
+        if not entry.get("pr_created"):
+            rc, pre = run_ci("preflight", version, execute)
+            if rc != 0:
+                if _preflight_cache_miss(pre):
+                    # The cache jobs run on the release-testing PR, so the
+                    # PR must exist before they can be retriggered. With
+                    # more than one tag the cached brew-rpms.tar can be
+                    # stale: refresh-cache runs manage_build_cache.sh
+                    # 'dellast' for both arches (deleting the stale entry
+                    # the 'last' marker points at, repointing it to this
+                    # version's build) and posts the /test cache comments
+                    # — the same procedure a human follows. Testing
+                    # resumes on the next run.
+                    rc2, out = run_ci("create-pr", version, execute)
+                    pr_url = ((out or {}).get("url")
+                              or (out or {}).get("pr", {}).get("url"))
+                    if pr_url:
+                        entry["pr_url"] = pr_url
+                        entry["pr_created"] = True
+                        record_event(entry, f"release-testing PR: {pr_url}")
+                        run_ci("refresh-cache", version, execute)
+                        notify_once(
+                            entry, "cache_refresh",
+                            f"MicroShift {version}: RPMs not in the S3 build "
+                            f"cache — cache jobs retriggered on {pr_url}. "
+                            "Testing will be reattempted on the next run.")
+                    else:
+                        if execute:
+                            notify_once(
+                                entry, "error_create_pr",
+                                f"MicroShift {version}: creating the "
+                                "release-testing PR failed. Tracking: "
+                                f"{entry['ushift_key']}. The pipeline will "
+                                "retry on the next run — someone may want "
+                                "to take a look.")
+                        logger.warning("%s: create-pr did not produce a PR",
+                                       version)
+                    return
+                notify_once(
+                    entry, "preflight_blocked",
+                    f"MicroShift {version}: release-testing preflight failed — "
+                    "check gh/aws/gsutil credentials and the S3 RPM cache. "
+                    "Pipeline will retry."
+                )
+                return
+            rc, out = run_ci("create-pr", version, execute)
+            # A fresh create reports {"status": "created", "url": ...}; an
+            # already-existing PR reports {"status": "exists", "pr": {url}}.
+            # The latter must be treated as success, or a run that lost its
+            # state (e.g. an ephemeral Prow pod) would loop on create-pr.
+            pr_url = ((out or {}).get("url")
+                      or (out or {}).get("pr", {}).get("url"))
+            if rc != 0 or not pr_url:
+                if execute:
+                    notify_once(
+                        entry, "error_create_pr",
+                        f"MicroShift {version}: creating the release-testing "
+                        f"PR failed. Tracking: {entry['ushift_key']}. "
+                        "The pipeline will retry on the next run — someone "
+                        "may want to take a look.")
+                # A dry-run plan carries no URL; nothing was created yet.
+                logger.warning("%s: create-pr did not produce a PR", version)
+                return
+            entry["pr_url"] = pr_url
+            entry["pr_created"] = True
+            record_event(entry, f"release-testing PR: {entry['pr_url']}")
+            run_ci("trigger", version, execute)
+            if not execute:
+                return  # jobs were only planned; wait for a real run
+
+        # CI-wait budget for this run; an exhausted budget resumes on the
+        # next run (state is re-derived from Prow).
+        ci_deadline = time.monotonic() + ci_timeout
+
+        # Wait for the jobs, then validate scenarios. No retries: the
+        # first failure is terminal and is posted for the team to debug;
+        # retriggering is a human decision.
+        rc, status_json = run_ci("status", version, execute)
+        if rc != 0 or not job_statuses_all_terminal(status_json):
+            if not execute:
+                logger.info("%s: CI jobs not all terminal "
+                            "(dry-run: not waiting)", version)
+                return
+            if wait_for_ci(version, poll_interval,
+                           ci_deadline - time.monotonic()) is None:
+                notify_once(
+                    entry, "error_ci_budget",
+                    f"MicroShift {version}: CI jobs did not finish within "
+                    f"the {ci_timeout // 3600}h wait budget "
+                    f"(PR: {entry['pr_url']}). Resuming on the next run — "
+                    "someone may want to take a look at the jobs.")
+                logger.warning("%s: CI wait budget exhausted; "
+                               "resuming on the next run", version)
+                return
+
+        rc, scen = run_ci("scenarios", version, execute)
+        if rc == 0:
+            entry["status"] = PUBLISHING
+            record_event(entry, "scenarios passed → PUBLISHING")
+            # fall through to the publishing phase below
+        else:
+            summary = (scen or {}).get("message", "scenario validation failed")
+            notify_once(
+                entry, "test_failed",
+                f"MicroShift {version}: release testing failed ({summary}). "
+                f"PR: {entry['pr_url']}. Tracking: {entry['ushift_key']}. "
+                "Please debug — pipeline will not act further."
+            )
+            entry["status"] = FAILED
+            record_event(entry, f"test failure → FAILED ({summary})")
+            return
+
+    # --- Publishing phase ---------------------------------------------------
+    if entry["status"] == PUBLISHING:
+        # download/upload/complete, then the handoff notification asking
+        # for the errata REL_PREP move and the docs docs_approved label —
+        # both human actions by design (Errata enforces its own entry
+        # criteria; docs owns the label).
+        rc, _ = run_ci("download", version, execute)
+        if rc != 0:
+            notify_once(
+                entry, "error_download",
+                f"MicroShift {version}: downloading the CI artifacts failed "
+                f"(PR: {entry['pr_url']}). The pipeline will retry on the "
+                "next run — someone may want to take a look.")
+            logger.warning("%s: artifact download failed", version)
+            return
+        rc, up = run_ci("upload", version, execute)
+        if rc != 0:
+            notify_once(
+                entry, "error_upload",
+                f"MicroShift {version}: uploading results to S3 failed "
+                f"(PR: {entry['pr_url']}). The pipeline will retry on the "
+                "next run — someone may want to take a look.")
+            logger.warning("%s: S3 upload failed", version)
+            return
+        entry["s3_url"] = (up or {}).get("public_url")
+        run_ci("complete", version, execute)
+        notify(
+            f"MicroShift {version}: release testing passed. "
+            f"Results: {entry['s3_url']}. PR: {entry['pr_url']}. "
+            f"Tracking: {entry['ushift_key']}.\n"
+            "Next steps: please move the RPM advisory to REL_PREP. "
+            "cc docs team: please add the docs_approved label to the "
+            "release ticket."
+        )
+        entry["status"] = DONE
+        record_event(entry, f"published → DONE (s3: {entry['s3_url']})")
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+def cmd_run(args):
+    since = args.since or default_since(date.today()).isoformat()
+    state = load_state(args.state_file)
+    lock = _acquire_lock(args.state_file)
+
+    try:
+        tickets = discover_tickets(since)
+    except RuntimeError as exc:
+        state["run_errors"]["last"] = f"{now_iso()}: {exc}"
+        _heartbeat_run_error(state, args.execute)
+        save_state(state, args.state_file)
+        logger.error("%s", exc)
+        sys.exit(1)
+
+    added = 0
+    for ticket in tickets:
+        existing = state["versions"].get(ticket["version"])
+        if existing:
+            # Backfill fields discovered later (e.g. ART link on a re-run).
+            for field in ("ushift_key", "art_key", "created", "due_date"):
+                if not existing.get(field) and ticket.get(field):
+                    existing[field] = ticket[field]
+            continue
+        state["versions"][ticket["version"]] = new_entry(ticket)
+        added += 1
+        logger.info("Tracking %s (%s)", ticket["version"], ticket["ushift_key"])
+
+    advanced = 0
+    active = active_versions(state)
+    workers = worker_count(args.max_workers, len(active))
+
+    def _advance(entry):
+        """Advance one version (in a worker thread); True if it moved."""
+        before = entry["status"]
+        advance_version(entry, args.execute,
+                        args.ci_poll_interval, args.ci_timeout)
+        entry["last_checked"] = now_iso()
+        return entry["status"] != before
+
+    # Concurrent script invocations share one lazily-created venv: make
+    # sure it exists before the pool starts.
+    if active and workers > 1:
+        _warm_script_venv()
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(_advance, entry): version
+                   for version, entry in active}
+        for future in as_completed(futures):
+            version = futures[future]
+            try:
+                if future.result():
+                    advanced += 1
+            except Exception:  # one version must not kill the run
+                logger.exception("advance failed for %s", version)
+
+    _notify_run_summary(active)
+
+    save_state(state, args.state_file)
+    lock.close()
+
+    summary = {
+        "since": since,
+        "discovered": len(tickets),
+        "newly_tracked": added,
+        "tracked": len(state["versions"]),
+        "advanced": advanced,
+        "execute": args.execute,
+    }
+    if args.json_output:
+        print(json.dumps(summary, indent=2))
+    else:
+        mode = "EXECUTE" if args.execute else "dry-run (plan only)"
+        print(f"[{mode}] window since {since}: {summary['discovered']} ticket(s), "
+              f"{added} new, {advanced} advanced; "
+              f"{len(state['versions'])} tracked total")
+
+
+def _heartbeat_run_error(state, execute):
+    """Notify run-level failures at most once per day (a dead job should be
+    visible the same day — with a sparse schedule, silence is ambiguous)."""
+    today = date.today().isoformat()
+    if state["run_errors"].get("last_notified_date") == today:
+        return
+    if notify(f"zstream executor run error: "
+              f"{state['run_errors'].get('last', 'unknown')}"):
+        state["run_errors"]["last_notified_date"] = today
+
+
+def _notify_run_summary(active):
+    """Post a summary when versions are still pending.
+
+    The summary answers "what happened this run" at a glance: which
+    versions had their testing triggered, which are still pending and
+    why, and that pending versions are reattempted on the next run.
+    Posted on every run with pending versions — twice daily under the
+    Mon-Thu 09:00/15:00 IST schedule, where the afternoon post doubles
+    as a status update (it also means the 15:00 reattempt did not clear
+    them).
+    """
+    triggered, pending = [], []
+    for version, entry in active:
+        if entry.get("pr_created"):
+            triggered.append(f"{version} ({entry.get('pr_url')})")
+        elif entry["status"] == TESTING:
+            pending.append(f"{version} — release-testing preflight blocked "
+                           "(S3 RPM cache or credentials)")
+        elif entry["status"] in (AWAITING_BUILDS, ARTIFACTS_FAILED):
+            pending.append(f"{version} — {diagnose(entry)}")
+    if not pending:
+        return
+    now = datetime.now(_DEADLINE_TZ)
+    lines = [f"MicroShift z-stream executor run summary "
+             f"({now:%Y-%m-%d %H:%M} IST):"]
+    if triggered:
+        lines.append("Triggered: " + ", ".join(triggered))
+    lines.append("Pending: " + "; ".join(pending))
+    lines.append("Pending versions are reattempted on the next run.")
+    notify("\n".join(lines))
+
+
+def cmd_status(args):
+    state = load_state(args.state_file)
+    if args.json_output:
+        print(json.dumps(state, indent=2, sort_keys=True))
+        return
+    versions = state.get("versions", {})
+    if not versions:
+        print("No versions tracked yet.")
+        return
+    print(f"{'VERSION':<12} {'STATUS':<18} {'TICKET':<14} NOTES")
+    for version in sorted(versions):
+        e = versions[version]
+        notes = []
+        if e.get("pr_url"):
+            notes.append("PR " + e["pr_url"].rsplit("/", 1)[-1])
+        if e.get("s3_url"):
+            notes.append("results uploaded")
+        if e.get("notifications"):
+            notes.append("notified: " + ", ".join(sorted(e["notifications"])))
+        print(f"{version:<12} {e['status']:<18} "
+              f"{e.get('ushift_key') or '?':<14} {'; '.join(notes)}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="MicroShift z-stream release executor (pipeline part 2)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_run = sub.add_parser("run", help="Reconcile: discover, poll, advance")
+    p_run.add_argument("--since", metavar="YYYY-MM-DD",
+                       help="Discovery window start "
+                            "(default: most recent Friday)")
+    p_run.add_argument("--execute", action="store_true",
+                       help="Execute mutating actions (default: plan only)")
+    p_run.add_argument("--state-file", default=str(DEFAULT_STATE_FILE))
+    p_run.add_argument("--ci-poll-interval", type=int, default=1200,
+                       metavar="SEC",
+                       help="Seconds between CI status polls while waiting "
+                            "(default: 1200 = 20m)")
+    p_run.add_argument("--ci-timeout", type=int, default=14400,
+                       metavar="SEC",
+                       help="CI-wait budget per version per run; an "
+                            "exhausted budget resumes on the next run "
+                            "(default: 14400 = 4h)")
+    p_run.add_argument("--max-workers", type=int, default=0, metavar="N",
+                       help="Workers for concurrent version advancement; "
+                            "each version's chain is still sequential. "
+                            "0 = auto: one worker per active version, "
+                            "capped at 8 (default); 1 = serial")
+    p_run.add_argument("--json", action="store_true", dest="json_output")
+
+    p_status = sub.add_parser("status", help="Show tracked versions and state")
+    p_status.add_argument("--state-file", default=str(DEFAULT_STATE_FILE))
+    p_status.add_argument("--json", action="store_true", dest="json_output")
+
+    args = parser.parse_args()
+    if args.command == "run":
+        cmd_run(args)
+    else:
+        cmd_status(args)
+
+
+if __name__ == "__main__":
+    main()

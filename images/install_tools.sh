@@ -69,7 +69,8 @@ install_python_tools() {
     echo "Installing Python package dependencies..."
     python3 -m pip install \
         'uv==0.11.6' \
-        'matplotlib==3.9.4'
+        'matplotlib==3.9.4' \
+        'awscli==1.46.3'
     echo "Python package dependencies installed."
 }
 

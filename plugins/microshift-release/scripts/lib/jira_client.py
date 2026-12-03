@@ -78,6 +78,24 @@ def _jira_search(jql, fields="summary,status,resolution,labels", max_results=50)
         return None
 
 
+def search_jql(jql, fields="summary,status,resolution,labels", max_results=50):
+    """Run an arbitrary JQL search against Jira Cloud.
+
+    Public wrapper around _jira_search for callers outside CVE discovery,
+    e.g. the z-stream executor's tracking-ticket discovery.
+
+    Args:
+        jql: JQL query string.
+        fields: Comma-separated Jira fields to request.
+        max_results: Page size (a truncation warning is logged if the
+            result set is larger).
+
+    Returns:
+        list[dict] of issues, or None on failure / missing credentials.
+    """
+    return _jira_search(jql, fields=fields, max_results=max_results)
+
+
 def enrich_ocpbugs(keys):
     """Fetch Jira details for OCPBUGS keys and return enrichment data.
 

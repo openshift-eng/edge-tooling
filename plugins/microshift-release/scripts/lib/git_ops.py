@@ -66,7 +66,8 @@ def get_gh_username():
         str: GitHub username.
 
     Raises:
-        RuntimeError: If gh CLI is not authenticated.
+        RuntimeError: If gh CLI is not authenticated, or authenticated as
+            a GitHub App installation (bots have no user identity).
     """
     global _gh_username
     if _gh_username:
@@ -127,6 +128,86 @@ def get_repo_root():
         str: Absolute path to the MicroShift repo clone.
     """
     return ensure_microshift_repo()
+
+
+_BOT_REMOTE = "release-bot-origin"
+
+
+def _sanitize(text, token):
+    """Strip an embedded credential from git output before it is logged."""
+    return text.replace(token, "***") if token else text
+
+
+def pr_head_arg(username, branch):
+    """The ``gh pr create --head`` value: a user fork, or a same-repo branch."""
+    return f"{username}:{branch}" if username else branch
+
+
+def push_branch(branch):
+    """Push a release-testing branch and return the gh ``--head`` value.
+
+    Humans push to their fork (``username:branch``). Bots — GitHub App
+    installation tokens — have no ``gh api user`` identity and cannot
+    own forks, so the branch is pushed directly to openshift/microshift
+    over a temporary x-access-token remote, the same pattern as the
+    MicroShift auto-rebase automation; the PR then uses the same-repo
+    branch. The credential-bearing remote is always removed afterwards.
+
+    Returns:
+        str: the ``--head`` argument for ``gh pr create``.
+
+    Raises:
+        RuntimeError: On push failure or missing authentication.
+    """
+    repo_dir = ensure_microshift_repo()
+    try:
+        username = get_gh_username()
+    except RuntimeError:
+        username = None
+
+    if username:
+        remote = ensure_fork_remote()
+        result = subprocess.run(
+            ["git", "push", remote, branch],
+            cwd=repo_dir, capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"git push to fork failed: {result.stderr.strip()}")
+        return f"{username}:{branch}"
+
+    token = (os.environ.get("GH_TOKEN")
+             or os.environ.get("GITHUB_TOKEN") or "").strip()
+    if not token:
+        raise RuntimeError(
+            "Not authenticated as a user and GH_TOKEN/GITHUB_TOKEN is not "
+            "set; cannot push a release-testing branch")
+
+    repo_path = MICROSHIFT_REMOTE.removeprefix("https://")
+    bot_url = f"https://x-access-token:{token}@{repo_path}"
+    try:
+        subprocess.run(
+            ["git", "remote", "remove", _BOT_REMOTE],
+            cwd=repo_dir, capture_output=True, text=True,
+        )
+        subprocess.run(
+            ["git", "remote", "add", _BOT_REMOTE, bot_url],
+            cwd=repo_dir, capture_output=True, text=True, check=True,
+        )
+        result = subprocess.run(
+            ["git", "push", _BOT_REMOTE, branch],
+            cwd=repo_dir, capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError("git push to the repository failed: "
+                               + _sanitize(result.stderr, token))
+        return branch
+    finally:
+        # Remove the credential-bearing remote whatever happened.
+        subprocess.run(
+            ["git", "remote", "remove", _BOT_REMOTE],
+            cwd=repo_dir, capture_output=True, text=True,
+        )
 
 
 def list_release_branches():
