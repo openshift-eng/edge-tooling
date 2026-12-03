@@ -18,7 +18,7 @@ allowed-tools: Bash, Read, Write, Glob, Grep, WebFetch, mcp__jira__jira_get_issu
 
 Generate comprehensive Ginkgo e2e test coverage for SNO (single-node OpenShift) features based on Jira tickets. SNO’s defining constraint is quorum-of-one — scenarios must never assert HA behaviors; see profile.md.
 
-**NOTE**: For other projects or to customize this workflow, see `TEMPLATE.md` alongside this skill for a generic template you can adapt.
+**NOTE**: For other projects or to customize this workflow, see the generic template in the microshift-dev instance (`plugins/microshift-dev/skills/generate-tests/TEMPLATE.md` in the edge-tooling checkout).
 
 **Target profile**: This skill defines the target-agnostic generation
 pipeline. Target-specific facts — test-tree layout, keyword/resource
@@ -273,7 +273,9 @@ the in-code documentation is the pointer back to it.
   where tests with similar setup/helpers live (per the profile's placement
   rule), never from a fixed category map; and import only genuine
   helper/resource files — **never a file containing test cases**
-- Implement the top 3-5 most critical missing tests
+- Implement the missing scenarios the gap analysis found — all of
+  them, no count cap (a small number is often correct; see Step 3's
+  no-padding constraint)
 - Follow existing patterns from similar test files in the target codebase
 - Include proper setup, teardown, and error handling, per the profile's
   framework conventions
@@ -325,7 +327,9 @@ After branch is created, create the test file(s) directly in the target reposito
 2. Create the test file(s) with the target repo's naming convention (per
    the profile)
 
-3. Implement the top 3-5 most critical tests from Step 3
+3. Implement the scenarios Step 3 identified — all of them; if Step 3
+   found none, this step and the rest of Step 5 do not apply (see the
+   no-scenarios completion path)
 
 Files are **not staged yet** — staging happens only after Step 5.3
 validation passes, so the index never holds a pre-fix version of a file
@@ -353,8 +357,12 @@ before reporting completion.
 - Doc-convention lint (per the profile's traceability convention — e.g.
   sig/feature tags in test titles for Ginkgo): exactly one traceability
   marker per scenario, no duplicated marker blocks
-- **Criteria check**: run `plugins/shared/scripts/check_tests.py` over the
-  touched files — it mechanically checks intent, traceability markers,
+- **Criteria check**: run the criteria checker over the touched files —
+  resolve its path from the edge-tooling checkout *before* changing into
+  the target repository (the relative path
+  `plugins/shared/scripts/check_tests.py` only resolves there, e.g.
+  `~/Projects/edge-tooling/plugins/shared/scripts/check_tests.py`), then
+  invoke it by that resolved path — it mechanically checks intent, traceability markers,
   topology naming, and duplicate suspects (criteria C1/C2/C3/C7 of the edge
   test criteria), and prints the AC->test map. **The check only counts as
   passed when the report shows the expected files were parsed and every
