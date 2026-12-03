@@ -14,7 +14,7 @@
         "JIRA_API_TOKEN",
         "-e",
         "JIRA_SSL_VERIFY",
-        "ghcr.io/sooperset/mcp-atlassian@sha256:5cef5042baa79ef1b193d4a6586f3dfd3de251546aa9ee356e4a8a29f7722f7c"
+        "ghcr.io/sooperset/mcp-atlassian@sha256:0.24.8"
       ],
       "env": {
         "JIRA_URL": "https://redhat.atlassian.net",

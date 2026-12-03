@@ -18,11 +18,12 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import chai_jira_adapter as ad  # noqa: E402
 import chai_report as cr  # noqa: E402
+import weekly_report_files as wr  # noqa: E402
 from _jira_transforms import normalize_name  # noqa: E402
 from tests.test_chai_jira_adapter import ROSTER_MD  # noqa: E402
 from tests.test_chai_report import CHECKS, ISSUES, SPRINT  # noqa: E402
 
-WEEKLY_SKILL = os.path.join(os.path.dirname(__file__), "..", "..", "chai", "weekly-health-report", "SKILL.md")
+SCRUM_CONTEXT_SKILL = os.path.join(os.path.dirname(__file__), "..", "..", "chai", "scrum-context", "SKILL.md")
 
 EPICS_JQL = ('project = OCPEDGE AND issuetype = Epic AND status in ("To Do", "In Progress", '
              '"Dev Complete", "Testing", "Release Pending") AND parent is not EMPTY')
@@ -334,7 +335,7 @@ class EmptyAndCapTest(unittest.TestCase):
                                            "result": _adapt(PARENTS, PARENTS_JQL, "parents")}])
         self.assertEqual(gaps["flagged"], 0)
         report = cr.build_report(None, [], epic_gaps=gaps)
-        self.assertFalse(any(r.startswith("*Epic fields*") for r in report["replies"]))
+        self.assertFalse(any(r.startswith("*:books: Epic fields*") for r in report["replies"]))
 
     def test_more_than_ten_owners_is_capped(self):
         blocks = [_epic_block(n, assignee=f"Owner {n}") for n in range(313, 300, -1)]  # 13 owners, no QA Contact
@@ -343,11 +344,14 @@ class EmptyAndCapTest(unittest.TestCase):
         gaps = cr.epic_field_gaps(epics, [{"keys": ["FEAT-1"], "result": _adapt(PARENTS, PARENTS_JQL, "p")}])
         self.assertEqual((len(gaps["checks"]["no_qa_contact"]), len(gaps["epics"])), (13, 13))
         report = cr.build_report(None, [], epic_gaps=gaps)
-        lines = next(r for r in report["replies"] if r.startswith("*Epic fields*")).splitlines()
-        # Zero counts and the Key omitted; the cap is in the header; overflow keys only on the Left out line.
-        self.assertEqual(lines[0], "*Epic fields* (13 epics: 13 no QA Contact; ✓ 0 complete; 10 of 13 owners shown)")
-        self.assertEqual(lines[1:-1], [f"• Owner {n}: TEST-{n} (no QA Contact)" for n in range(301, 311)])
-        self.assertEqual(lines[-1], "Left out: 3 more owner(s) in epic fields: TEST-311, TEST-312, TEST-313")
+        lines = next(r for r in report["replies"] if r.startswith("*:books: Epic fields*")).splitlines()
+        # Zero counts and the key line omitted; 6 owners in Slack, the rest named (everyone is in the HTML report).
+        self.assertEqual(lines[:4], ["*:books: Epic fields*", "> 13 of 13 epics need fixes: 13 no QA Contact", "",
+                                     "*Owners*"])
+        self.assertEqual(lines[4:-1], [x for n in range(301, 307)
+                                       for x in (f"• Owner {n}", f"    ◦ <https://redhat.atlassian.net/browse/TEST-{n}|TEST-{n}>: no QA Contact")])
+        self.assertEqual(lines[-1], "+ 7 more people in the attached file: " + ", ".join(f"Owner {n}" for n in range(307, 314)))
+        self.assertEqual(len({f["key"] for f in report["findings"]}), 13)
 
 
 class FailureIsolationTest(unittest.TestCase):
@@ -390,8 +394,8 @@ class FailureIsolationTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 report = cr.build_report(sprint, [], epic_gaps=bad)
                 lines = report["replies"][0].splitlines()
-                self.assertEqual(lines[:-1], good["replies"][0].splitlines())  # sprint reply intact
-                self.assertEqual(lines[-1], "Left out: Epic Target Version and QA Contact checks: result not readable")
+                self.assertEqual(lines[:-2], good["replies"][0].splitlines())  # sprint reply intact
+                self.assertEqual(lines[-2:], ["", "_Left out:_ Epic Target Version and QA Contact checks: result not readable"])
 
 
 def weekly_report(epic_text, parent_text=PARENTS, parent_keys=("FEAT-1", "FEAT-2", "FEAT-3", "FEAT-4", "FEAT-9"),
@@ -444,8 +448,8 @@ class InformationalTest(unittest.TestCase):
         _, _, gaps = _mix()
         report = cr.build_report(None, [], epic_gaps=gaps)
         self.assertTrue(report["top_post"][0].startswith("🟢"))
-        self.assertEqual(report["top_post"][1:], ["No risks this week", "2 people have items: Alex Example, Morgan Manager"])
-        self.assertTrue(any(r.startswith("*Epic fields*") for r in report["replies"]))
+        self.assertEqual(report["top_post"][1:], ["No risks this week", "2 people have items"])
+        self.assertTrue(any(r.startswith("*:books: Epic fields*") for r in report["replies"]))
 
     def test_malformed_epic_section_does_not_change_the_colour(self):
         report = cr.build_report(None, [], epic_gaps="garbage")
@@ -453,16 +457,11 @@ class InformationalTest(unittest.TestCase):
         self.assertIn("result not readable", report["replies"][-1])
 
 
-def skill_snippet(*needles, path=WEEKLY_SKILL):
-    """The first python code block of a SKILL.md (weekly-health-report by default) containing every needle."""
+def skill_snippet(*needles, path=SCRUM_CONTEXT_SKILL):
+    """The first python code block of a SKILL.md (scrum-context by default) containing every needle."""
     with open(path, encoding="utf-8") as fh:
         blocks = re.findall(r"```python\n(.*?)```", fh.read(), re.S)
     return textwrap.dedent(next(b for b in blocks if all(n in b for n in needles)))
-
-
-def skill_owner_snippet():
-    """The owner-collection code block from weekly-health-report/SKILL.md, verbatim."""
-    return skill_snippet("owners", 'gaps["epics"]')
 
 
 class PerOwnerLinesTest(unittest.TestCase):
@@ -479,15 +478,17 @@ class PerOwnerLinesTest(unittest.TestCase):
     def test_section_is_emitted_once_and_owners_are_not_concatenated(self):
         report = weekly_report(EPICS_MIX)
         text = "\n".join(report["top_post"] + report["replies"])
-        self.assertEqual(text.count("*Epic fields*"), 1)
+        self.assertEqual(text.count("*:books: Epic fields*"), 1)
         self.assertNotIn("\r", text)
-        epic = next(r for r in report["replies"] if r.startswith("*Epic fields*"))
+        epic = next(r for r in report["replies"] if r.startswith("*:books: Epic fields*"))
         lines = epic.splitlines()
-        for line in lines[1:-1]:  # one owner per line, then that owner's epics only
-            self.assertEqual(line.count(": "), 1, line)
-            self.assertRegex(line, r"^• [^:()]+: .*TEST-\d+")
-        self.assertEqual(len(lines), 1 + 3 + 1)  # header, three owners, the Left out line
-        self.assertTrue(lines[-1].startswith("Left out: "))
+        owners = [ln for ln in lines if ln.startswith("• ")]
+        self.assertEqual(len(owners), 3)  # three owners, each on its own line
+        for line in owners:
+            self.assertRegex(line, r"^• [^:()]+$")
+        for line in (ln for ln in lines if ln.startswith("    ◦ ")):  # that owner's epics, one problem set per line
+            self.assertRegex(line, r"^    ◦ <https://redhat\.atlassian\.net/browse/TEST-\d+\|TEST-\d+>(, <[^>]+>)*: ")
+        self.assertTrue(lines[-1].startswith("_Left out:_ "))
         owner_part = "\n".join(lines[:-1])  # header and owner lines (Left out may name an unreadable parent)
         self.assertNotIn("Synthetic epic", owner_part)  # no summaries
         self.assertNotIn("openshift-", owner_part)  # no version numbers
@@ -521,9 +522,9 @@ class NoAssigneeTest(unittest.TestCase):
         self.assertEqual([(e["key"], e["problems"]) for e in gaps["epics"]], [("TEST-1", ["no assignee"])])
         report = cr.build_report(None, [], [], {"Pat Product": "<@U000TEST9>"}, team_owner="Pat Product",
                                  epic_gaps=gaps)
-        epic = next(r for r in report["replies"] if r.startswith("*Epic fields*"))
-        self.assertEqual(epic.splitlines(), ["*Epic fields* (1 epic: 1 no assignee; ✓ 1 complete)",
-                                             "• <@U000TEST9>: TEST-1 (no assignee)"])
+        epic = next(r for r in report["replies"] if r.startswith("*:books: Epic fields*"))
+        self.assertEqual(epic.splitlines(), ["*:books: Epic fields*", "> 1 of 2 epics need fixes: 1 no assignee", "",
+                                             "*Owners*", "• <@U000TEST9>", "    ◦ <https://redhat.atlassian.net/browse/TEST-1|TEST-1>: no assignee"])
 
     def test_scrum_master_line_merges_their_own_epics(self):
         gaps = self._gaps()
@@ -531,11 +532,11 @@ class NoAssigneeTest(unittest.TestCase):
         gaps["checks"]["no_qa_contact"].append({"key": "TEST-5"})
         gaps["flagged"] = 2
         epic = cr.build_report(None, [], [], {}, team_owner="Pat Product", epic_gaps=gaps)["replies"][0]
-        self.assertEqual(epic.splitlines()[1], "• Pat Product: TEST-1 (no assignee), TEST-5 (no QA Contact)")
+        self.assertIn("• Pat Product\n    ◦ <https://redhat.atlassian.net/browse/TEST-1|TEST-1>: no assignee\n    ◦ <https://redhat.atlassian.net/browse/TEST-5|TEST-5>: no QA Contact", epic)
 
     def test_without_a_scrum_master_it_says_no_owner_set(self):
         report = cr.build_report(None, [], epic_gaps=self._gaps())
-        self.assertIn("• no owner set: TEST-1 (no assignee)", report["replies"][0])
+        self.assertIn("• no owner set\n    ◦ <https://redhat.atlassian.net/browse/TEST-1|TEST-1>: no assignee", report["replies"][0])
 
 
 class NewMarkerTest(unittest.TestCase):
@@ -548,10 +549,12 @@ class NewMarkerTest(unittest.TestCase):
         self.assertEqual(gaps["flagged_keys"], ["TEST-101", "TEST-102", "TEST-103", "TEST-104",
                                                 "TEST-106", "TEST-107", "TEST-108", "TEST-112"])
         epic = next(r for r in cr.build_report(None, [], [], MENTIONS, epic_gaps=gaps)["replies"]
-                    if r.startswith("*Epic fields*"))
-        self.assertIn("• <@U000TEST1>: no Target Version for TEST-104, 🆕 107; TEST-104 (no QA Contact, feature has none, feature closed); "
-                      "🆕 TEST-107 (feature in backlog); TEST-101 (Target Version \u2260 feature)", epic)
-        self.assertIn("• Morgan Manager: 🆕 TEST-106 (no QA Contact, feature has none, feature closed), 🆕 TEST-112 (no Target Version)", epic)
+                    if r.startswith("*:books: Epic fields*"))
+        self.assertIn("    ◦ <https://redhat.atlassian.net/browse/TEST-104|TEST-104>: no Target Version, no QA Contact, feature has none, feature closed\n"
+                      "    ◦ 🆕 <https://redhat.atlassian.net/browse/TEST-107|TEST-107>: no Target Version, feature in backlog\n"
+                      "    ◦ <https://redhat.atlassian.net/browse/TEST-101|TEST-101>: Target Version \u2260 feature", epic)
+        self.assertIn("• Morgan Manager\n    ◦ 🆕 <https://redhat.atlassian.net/browse/TEST-106|TEST-106>: no QA Contact, feature has none, feature closed\n"
+                      "    ◦ 🆕 <https://redhat.atlassian.net/browse/TEST-112|TEST-112>: no Target Version", epic)
 
     def test_snapshot_is_complete_only_when_every_epic_was_checked(self):
         _, _, mix = _mix()  # FEAT-9 could not be read
@@ -621,7 +624,7 @@ class RejectedRecordsAndKeysTest(unittest.TestCase):
                        "why": "not an issue record or no issue key; not checked"}, gaps["left_out"])
         left = cr.build_report(None, [], epic_gaps=gaps)["replies"][-1].splitlines()[-1]
         self.assertIn("2 epic record(s) could not be read: not an issue record or no issue key; not checked", left)
-        self.assertTrue(left.startswith("Left out: "))
+        self.assertTrue(left.startswith("_Left out:_ "))
 
     def test_only_rejected_records_is_not_a_clean_result(self):
         gaps = cr.epic_field_gaps({"fetch": {"complete": True}, "issues": [None, {"key": None}]}, [])
@@ -642,14 +645,12 @@ class RejectedRecordsAndKeysTest(unittest.TestCase):
 
 
 class MentionsFromSkillTest(unittest.TestCase):
-    """Builds the mentions map exactly as the SKILL tells chai-bot to."""
+    """Builds the mentions map as the weekly report script does (``report_owners``)."""
 
     SLACK = {"aexample@redhat.com": "U000TEST1", "mmanager@redhat.com": "U000TEST2"}
 
     def _owners(self, sprint, computed, gaps, scrum_master=None):
-        scope = {"sprint": sprint, "computed": computed, "gaps": gaps, "scrum_master": scrum_master}
-        exec(skill_owner_snippet(), {}, scope)  # noqa: S102 - our own SKILL text
-        return scope["owners"]
+        return wr.report_owners(sprint, computed, gaps, scrum_master)
 
     def _mentions(self, owners):
         # SKILL step 5, items 1-4: roster row by display name → email → Slack user.
@@ -677,12 +678,15 @@ class MentionsFromSkillTest(unittest.TestCase):
         mentions = self._mentions(owners)
         self.assertEqual(mentions, {"Alex Example": "<@U000TEST1>", "Morgan Manager": "<@U000TEST2>"})
         report = cr.build_report(sprint, computed, [], mentions, team_owner="Pat Product", epic_gaps=gaps)
-        epic = next(r for r in report["replies"] if r.startswith("*Epic fields*"))
-        self.assertIn("• <@U000TEST2>: TEST-106 (no QA Contact, feature has none, feature closed), TEST-112 (no Target Version)", epic)
-        self.assertIn("• <@U000TEST1>: no Target Version for TEST-104, 107; TEST-104 (no QA Contact, feature has none, feature closed)", epic)
-        self.assertIn("• Pat Product: no assignee for TEST-102, 103, 108; no QA Contact for TEST-102, 103; "
-                      "TEST-103 (no Target Version); TEST-108 (no QA Contact, feature could not be read)", epic)
-        self.assertIn("• Pat Product: re-plan the sprint (8.4 SP over capacity)", report["replies"][0])
+        epic = next(r for r in report["replies"] if r.startswith("*:books: Epic fields*"))
+        self.assertIn("• <@U000TEST2>\n    ◦ <https://redhat.atlassian.net/browse/TEST-106|TEST-106>: no QA Contact, feature has none, feature closed\n"
+                      "    ◦ <https://redhat.atlassian.net/browse/TEST-112|TEST-112>: no Target Version", epic)
+        self.assertIn("• <@U000TEST1>\n    ◦ <https://redhat.atlassian.net/browse/TEST-104|TEST-104>: no Target Version, no QA Contact, feature has none, "
+                      "feature closed", epic)
+        self.assertIn("• Pat Product\n    ◦ <https://redhat.atlassian.net/browse/TEST-103|TEST-103>: no Target Version, no QA Contact, no assignee\n"
+                      "    ◦ <https://redhat.atlassian.net/browse/TEST-102|TEST-102>: no QA Contact, no assignee\n"
+                      "    ◦ <https://redhat.atlassian.net/browse/TEST-108|TEST-108>: no QA Contact, feature could not be read, no assignee", epic)
+        self.assertIn("• Re-plan the sprint (8.4 SP over capacity) (Pat Product)", report["replies"][0])
 
     def test_empty_epic_result_adds_no_owner(self):
         sprint, computed = self._parts()
@@ -701,7 +705,7 @@ class EndToEndTest(unittest.TestCase):
         report = weekly_report(EPICS_CLEAN, parent_keys=("FEAT-1", "FEAT-2"),
                                sprint_issues=CLEAN_ISSUES, checks=CLEAN_CHECKS)
         self.assertEqual(report["top_post"], [
-            "🟢 Edge weekly health: Test Sprint 11 (week 1, capacity); 9.1 development",
+            "🟢 *Edge weekly health · Test Sprint 11, week 1 · 9.1 development*",
             "No risks this week: committed 20 SP in 1 issue; capacity 21.6 SP (velocity 24 × availability 0.90)",
             "0 people have items"])
         self.assertFalse(any("Epic" in r for r in report["replies"]))
@@ -710,23 +714,31 @@ class EndToEndTest(unittest.TestCase):
 
     def test_realistic_mix(self):
         report = weekly_report(EPICS_MIX)
-        epic = next(r for r in report["replies"] if r.startswith("*Epic fields*"))
+        epic = next(r for r in report["replies"] if r.startswith("*:books: Epic fields*"))
         self.assertEqual(epic.splitlines(), [
-            "*Epic fields* (8 epics: 4 no Target Version, 5 no QA Contact, 1 Target Version ≠ feature, "
-            "3 feature closed or in backlog, 3 no assignee; ✓ 2 complete). Key: \"Target Version ≠ feature\" = retarget, split or keep?",
-            "• <@U000TEST1>: no Target Version for TEST-104, 107; TEST-104 (no QA Contact, feature has none, feature closed); "
-            "TEST-107 (feature in backlog); TEST-101 (Target Version ≠ feature)",
-            "• no owner set: no assignee for TEST-102, 103, 108; no QA Contact for TEST-102, 103; "
-            "TEST-103 (no Target Version); TEST-108 (no QA Contact, feature could not be read)",
-            "• Morgan Manager: TEST-106 (no QA Contact, feature has none, feature closed), TEST-112 (no Target Version)",
-            "Left out: 9.1: capacity from 1 assignee(s) not on the roster: their 12 SP counts as scope, not capacity; "
-            "Target Version and parent status checks for 1 epic(s) under FEAT-9: parent could not be read: "
-            "not returned by Jira (restricted, deleted or no permission)",
+            '*:books: Epic fields*',
+            '> 8 of 10 epics need fixes: 4 no Target Version · 5 no QA Contact · 1 Target Version ≠ feature · 3 feature closed or in backlog · 3 no assignee',
+            '> "Target Version ≠ feature": retarget, split or keep?',
+            '',
+            '*Owners*',
+            '• <@U000TEST1>',
+            '    ◦ <https://redhat.atlassian.net/browse/TEST-104|TEST-104>: no Target Version, no QA Contact, feature has none, feature closed',
+            '    ◦ <https://redhat.atlassian.net/browse/TEST-107|TEST-107>: no Target Version, feature in backlog',
+            '    ◦ <https://redhat.atlassian.net/browse/TEST-101|TEST-101>: Target Version ≠ feature',
+            '• no owner set',
+            '    ◦ <https://redhat.atlassian.net/browse/TEST-103|TEST-103>: no Target Version, no QA Contact, no assignee',
+            '    ◦ <https://redhat.atlassian.net/browse/TEST-102|TEST-102>: no QA Contact, no assignee',
+            '    ◦ <https://redhat.atlassian.net/browse/TEST-108|TEST-108>: no QA Contact, feature could not be read, no assignee',
+            '• Morgan Manager',
+            '    ◦ <https://redhat.atlassian.net/browse/TEST-106|TEST-106>: no QA Contact, feature has none, feature closed',
+            '    ◦ <https://redhat.atlassian.net/browse/TEST-112|TEST-112>: no Target Version',
+            '',
+            '_Left out:_ 9.1: capacity from 1 assignee(s) not on the roster: their 12 SP counts as scope, not capacity; Target Version and parent status checks for 1 epic(s) under FEAT-9: parent could not be read: not returned by Jira (restricted, deleted or no permission)',
         ])
         # At most 3 replies: sprint, release, epic fields (ending with the one Left out line).
         heads = [r.splitlines()[0] for r in report["replies"]]
         self.assertEqual([h.split("*")[1] for h in heads],
-                         ["Sprint health: Test Sprint 11", "9.1 release health", "Epic fields"])
+                         [':dart: Sprint health · Test Sprint 11, week 1', ':rocket: 9.1 release health · development', ':books: Epic fields'])
         self.assertEqual(len(report["top_post"]), 3)
 
 

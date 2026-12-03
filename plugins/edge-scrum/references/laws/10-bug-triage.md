@@ -13,7 +13,7 @@
 - **Assignee** — set to the person who will do the work.
 - **QA Contact** — set to the workstream's QE Workstream Lead (see edge-context `about/workstreams.md`); no longer set automatically in Jira Cloud.
 - **Docs Contact** — set.
-- **Parent** (epic) — set if applicable.
+- **Parent** (epic): none. Bugs have no parent epic; they're standalone deliverables (law 02).
 - **Priority** — set by triager; reflects engineering view of importance (does not need to match severity).
 - **Affects Version** — all versions where the bug is known to exist.
 - **Release Blocker**:

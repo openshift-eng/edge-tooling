@@ -11,8 +11,9 @@ from datetime import datetime, date, timedelta
 # --- Status Constants ---
 
 # "Done" is defensive: the OCPEDGE and USHIFT workflows have no Done status (law 07: Closed).
-DONE_STATUSES_SPRINT = {"Done", "Closed", "Verified"}
-DONE_STATUSES_OCPBUGS = {"Closed", "Verified"}
+# OCPBUGS "Release Pending" is done: the fix is verified and waits for its release (team decision, 2026-11-26).
+DONE_STATUSES_SPRINT = {"Done", "Closed", "Verified", "Release Pending"}
+DONE_STATUSES_OCPBUGS = {"Closed", "Verified", "Release Pending"}
 DONE_STATUSES_BLOCKER = {"Closed", "Verified", "Done", "Won't Fix"}
 IN_PROGRESS_STATUSES = {"In Progress", "Review"}
 KNOWN_ISSUE_TYPES = {"Story", "Bug", "Spike", "Task"}
@@ -238,7 +239,11 @@ def roster_match(user_email, user_display_name, roster_or_index):
 
 
 def extract_blocked_by(issue, done_statuses=None):
-    """Get keys of unresolved blocking issues."""
+    """Get keys of unresolved blocking issues.
+
+    By default a blocker is done in a ``DONE_STATUSES_BLOCKER`` status, or, for an
+    OCPBUGS bug, in any ``DONE_STATUSES_OCPBUGS`` status (Release Pending)."""
+    ocpbugs_done = DONE_STATUSES_OCPBUGS if done_statuses is None else ()
     if done_statuses is None:
         done_statuses = DONE_STATUSES_BLOCKER
     links = issue.get("issuelinks") or []
@@ -249,10 +254,11 @@ def extract_blocked_by(issue, done_statuses=None):
             inward = link.get("inward_issue") or link.get("inwardIssue")
             if inward:
                 status_name = get_nested(inward, "status", "name") or ""
-                if status_name not in done_statuses:
-                    key = inward.get("key")
-                    if key:
-                        blocked_by.append(key)
+                key = inward.get("key")
+                done = status_name in done_statuses or (
+                    str(key or "").startswith("OCPBUGS-") and status_name in ocpbugs_done)
+                if not done and key:
+                    blocked_by.append(key)
     return blocked_by
 
 

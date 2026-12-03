@@ -34,7 +34,7 @@
       "name": "edge-scrum",
       "source": "./plugins/edge-scrum",
       "description": "Agents, skills, and workflows relevant to scrum process management for the OpenShift Edge Team",
-      "version": "1.7.2"
+      "version": "1.9.0"
     },
     {
       "name": "git-commits",
@@ -69,8 +69,8 @@
     {
       "name": "mcp-atlassian",
       "source": "./plugins/mcp-atlassian",
-      "description": "Atlassian Jira MCP server for Claude Code \u2014 provides Jira tools via the mcp-atlassian container image",
-      "version": "1.0.0"
+      "description": "Atlassian Jira MCP server for Claude Code — provides Jira tools via the mcp-atlassian container image",
+      "version": "1.0.1"
     },
     {
       "name": "microshift-ci",

@@ -7,6 +7,7 @@ Run this file directly to print the rendered phase cases and the worst case.
 import copy
 import datetime as dt
 import os
+import re
 import sys
 import unittest
 
@@ -197,27 +198,40 @@ def _adapt_parents():
 
 
 def budget_problems(report):
-    """Noise-budget violations of a rendered report (empty list = within budget)."""
+    """Noise-budget violations of a rendered report (empty list = within budget): a 3-line top
+    post; at most 3 replies; in each, a title, quoted figures, group headings, team actions, at
+    most ``OWNER_LINE_LIMIT`` owners with at most ``ISSUE_LINES`` issue lines each, one line
+    naming the rest, and the "Left out" line only at the end of the last reply."""
     problems = []
     if len(report["top_post"]) != 3:
         problems.append("top post is not 3 lines")
     if len(report["replies"]) > 3:
         problems.append(f"{len(report['replies'])} replies")
-    total = len(report["top_post"])
     for n, reply in enumerate(report["replies"]):
         lines = reply.splitlines()
-        total += len(lines)
-        owner_lines = [ln for ln in lines if ln.startswith("• ")]
-        if len(owner_lines) > cr.OWNER_LINE_LIMIT:
-            problems.append(f"reply {n + 1}: {len(owner_lines)} owner lines")
-        extra = [ln for ln in lines[1:] if not ln.startswith("• ")]
-        if extra and (extra != [lines[-1]] or not lines[-1].startswith("Left out: ")):
-            problems.append(f"reply {n + 1}: unexpected line {extra[0]!r}")
-        if any(ln.startswith("Left out: ") for ln in lines) and n != len(report["replies"]) - 1:
-            problems.append("Left out line not in the last reply")
-        problems += [f"reply {n + 1}: line of {len(ln)} chars" for ln in owner_lines if len(ln) > cr.LINE_CHARS]
-    if total > 40:
-        problems.append(f"{total} lines in all")
+        group, owners, issues = None, 0, 0
+        for k, line in enumerate(lines):
+            if line.startswith("*") and line.endswith("*"):
+                group = line
+                continue
+            if not line or line.startswith("> ") or line.startswith("+ ") and "in the attached file" in line:
+                continue
+            if line.startswith("_Left out:_ "):
+                if n != len(report["replies"]) - 1 or k != len(lines) - 1:
+                    problems.append("Left out line not at the end of the last reply")
+                continue
+            if line.startswith("• "):
+                if group != "*Team action*":
+                    owners, issues = owners + 1, 0
+                continue
+            if line.startswith("    ◦ "):
+                issues += 1
+                if issues > cr.ISSUE_LINES:
+                    problems.append(f"reply {n + 1}: more than {cr.ISSUE_LINES} issue lines for one owner")
+                continue
+            problems.append(f"reply {n + 1}: unexpected line {line!r}")
+        if owners > cr.OWNER_LINE_LIMIT:
+            problems.append(f"reply {n + 1}: {owners} owners")
     return problems
 
 
@@ -449,10 +463,10 @@ class PhaseSelectionTest(unittest.TestCase):
                            ("refinement, week 3 (sprint-end view)", "mid-sprint")):
             with self.subTest(case=case):
                 r = self._report(case)
-                when = f"week {case[-1]}, {mode}" if case[-1].isdigit() else "final week"
-                self.assertIn(f"Test Sprint 12 ({when}); 9.2 refinement", r["top_post"][0])
-                self.assertTrue(r["replies"][1].startswith("*9.2 refinement* (refinement sprint 12)"))
-        self.assertIn("(final week): 8 of 23 SP done, 16.7 expected (Behind); 5 still open (12 SP): "
+                when = f"week {case[-1]}" if case[-1].isdigit() else "final week"
+                self.assertIn(f"Test Sprint 12, {when} · 9.2 refinement", r["top_post"][0])
+                self.assertTrue(r["replies"][1].startswith("*:clipboard: 9.2 refinement · refinement sprint 12*"))
+        self.assertIn("> *8 of 23 SP* done, 16.7 expected (Behind)\n> 5 still open (12 SP): "
                       "0 in review or testing (0 SP), 5 in progress or to do (12 SP)",
                       self._report("refinement, week 3 (sprint-end view)")["replies"][0])
 
@@ -470,29 +484,32 @@ class PhaseSelectionTest(unittest.TestCase):
     def test_between_releases(self):
         r = self._report("between releases")
         self.assertEqual(len(r["replies"]), 2)  # sprint and epic fields only
-        self.assertFalse(any("release health" in x or "refinement*" in x for x in r["replies"]))
+        self.assertFalse(any("release health" in x or "refinement ·" in x for x in r["replies"]))
         self.assertIn("Release section: no release in progress", r["replies"][-1].splitlines()[-1])
 
 
 class FormatTest(unittest.TestCase):
     def test_several_labels_on_one_line(self):
         release = render_case(*CASES["refinement, week 2"])["replies"][1]
-        self.assertIn("• <@U000TEST1>: no refinement spike for FEAT-1, 4; FEAT-1 (epic EPIC-12 has no owner, "
-                      "empty epic EPIC-12); FEAT-4 (no QA Contact, no epics)", release)
-        self.assertIn("• Quinn Quality: FEAT-1 (test plan spike missing)", release)
-        self.assertNotIn("FEAT-6", release)  # fine: only counted in "✓ N ready"
-        self.assertIn("✓ 2 ready", release.splitlines()[0])
+        self.assertIn("• <@U000TEST1>\n"
+                      "    ◦ <https://redhat.atlassian.net/browse/FEAT-1|FEAT-1>: epic EPIC-12 has no owner, empty epic EPIC-12, no refinement spike\n"
+                      "    ◦ <https://redhat.atlassian.net/browse/FEAT-4|FEAT-4>: no QA Contact, no epics, no refinement spike", release)
+        self.assertIn("• Quinn Quality\n    ◦ <https://redhat.atlassian.net/browse/FEAT-1|FEAT-1>: test plan spike missing", release)
+        self.assertNotIn("FEAT-6", release)  # fine: only counted as ready
+        self.assertIn("> 5 features checked · 2 ready", release)
 
     def test_no_sme_is_one_leads_line_tagging_the_scrum_master(self):
         release = render_case(*CASES["refinement, week 2"])["replies"][1].splitlines()
-        self.assertEqual(release[1], "• Leads, assign SMEs (Sam Scrum): 1 feature(s) have no SME: FEAT-2")
-        self.assertFalse(any("FEAT-2" in ln for ln in release[2:]))  # its other problems wait for an SME
+        sme = release.index("*Team action*") + 1
+        self.assertEqual(release[sme], "• Assign SMEs to 1 feature (Sam Scrum): <https://redhat.atlassian.net/browse/FEAT-2|FEAT-2>")
+        self.assertFalse(any("FEAT-2" in ln for ln in release[sme + 1:]))  # its other problems wait for an SME
         features = {"features": [dict(FEATURES["features"][1], key=f"FEAT-{n}") for n in range(200, 260)]}
-        line = render_case(*CASES["development"], features=features)["replies"][1].splitlines()[1]
-        self.assertLessEqual(len(line), cr.LINE_CHARS)
-        self.assertRegex(line, r"^• Leads, assign SMEs \(Sam Scrum\): 60 feature\(s\) have no SME: FEAT-200, 201, .* \(\+\d+\)$")
-        none = cr._no_sme_line(["FEAT-1"], None)
-        self.assertEqual(none, "• Leads, assign SMEs: 1 feature(s) have no SME: FEAT-1")
+        reply = render_case(*CASES["development"], features=features)["replies"][1].splitlines()
+        line = next(ln for ln in reply if ln.startswith("• Assign SMEs"))
+        self.assertTrue(line.startswith("• Assign SMEs to 60 features (Sam Scrum): <https://redhat.atlassian.net/browse/FEAT-200|FEAT-200>, "))
+        self.assertEqual(line.count("<https://redhat.atlassian.net/browse/"), cr.SME_KEYS)
+        self.assertTrue(line.endswith(", +50 more in the attached file"))
+        self.assertEqual(cr._sme_line(["FEAT-1"], None), "• Assign SMEs to 1 feature: <https://redhat.atlassian.net/browse/FEAT-1|FEAT-1>")
 
     def test_initiatives_are_not_checked(self):
         for case in ("refinement, week 2", "development"):
@@ -502,7 +519,7 @@ class FormatTest(unittest.TestCase):
     def test_week_1_refinement_spikes_are_one_count_and_not_the_biggest_risk(self):
         r = render_case(*CASES["refinement, week 1"])
         release = r["replies"][1]
-        self.assertIn("• 2 feature(s) need a refinement spike this sprint", release)
+        self.assertIn("> 5 features checked · 2 ready · 2 need a refinement spike this sprint", release)
         self.assertNotIn("no refinement spike", release)
         sec = {"release": "9.2", "phase": "refinement", "window": {}}
         week1 = cr.refinement_gaps(FEATURES, _spikes(False), sec, epics=EPICS, epic_issue_counts=COUNTS, week=1)
@@ -517,42 +534,68 @@ class FormatTest(unittest.TestCase):
         r = render_case(*CASES["development"])
         tagged = set()
         for reply in r["replies"]:
+            group = None
             for line in reply.splitlines():
-                if line.startswith("• ") and ": " in line:
-                    who = line[2:].split(": ")[0]
-                    if who.startswith("Leads, assign SMEs"):
-                        who = who[who.index("(") + 1:-1]
-                    tagged.add(who)
+                if line.startswith("*"):
+                    group = line
+                elif line.startswith("• ") and group == "*Team action*":  # "• … (who)" or "• … (who): keys"
+                    tagged.add(re.search(r"\(([^()]+)\)(?::|$)", line).group(1))
+                elif line.startswith("• "):
+                    tagged.add(line[2:])
         shown = {cr.mention(p, MENTIONS) for p in r["people"]}
         self.assertEqual(shown, tagged - {"no owner set"})
         self.assertIn("Morgan Manager", r["people"])  # epic fields owner
 
     def test_people_line(self):
         r = render_case(*CASES["development"])
-        self.assertTrue(r["top_post"][2].endswith("have items: " + ", ".join(cr.mention(p, MENTIONS)
-                                                                            for p in r["people"])))
-        many = render_worst(*CASES["development"])["top_post"][2]
-        self.assertRegex(many, r"^2\d people have items: (.+, ){7}.+, \+\d+ more$")
+        self.assertEqual(r["top_post"][2], f"{len(r['people'])} people have items")  # no names in the top post
+        self.assertEqual(r["cc"], ["CC: " + ", ".join(cr.mention(p, MENTIONS) for p in r["people"])])
+        worst = render_worst(*CASES["development"])
+        self.assertRegex(worst["top_post"][2], r"^2\d people have items$")
+        self.assertEqual(worst["cc"][0].count(", ") + 1, len(worst["people"]))  # the CC line names everyone
 
-    def test_shared_labels_are_compressed(self):
+    def test_issues_with_the_same_problems_share_a_line(self):
         entries = [{"key": f"OCPSTRAT-{n}", "labels": ["test plan spike missing"], "new": False}
-                   for n in (3331, 4055, 4057, 4065, 4070, 4071, 4072)]
-        self.assertEqual(cr._owner_line("Someone", entries),
-                         "• Someone: test plan spike missing for OCPSTRAT-3331, 4055, 4057, 4065, 4070 (+2)")
+                   for n in (3331, 4055, 4057)]
+        self.assertEqual(cr._issue_lines(entries), [
+            "    ◦ " + ", ".join(f"<https://redhat.atlassian.net/browse/OCPSTRAT-{n}|OCPSTRAT-{n}>" for n in (3331, 4055, 4057))
+            + ": test plan spike missing"])
         mixed = [{"key": "A-1", "labels": ["x", "y"], "new": False}, {"key": "A-2", "labels": ["x"], "new": True},
                  {"key": "B-3", "labels": ["x", "z"], "new": False}]
-        self.assertEqual(cr._owner_line("S", mixed), "• S: x for A-1, 🆕 2, B-3; A-1 (y); B-3 (z)")
+        self.assertEqual(cr._issue_lines(mixed), ["    ◦ <https://redhat.atlassian.net/browse/A-1|A-1>: x, y", "    ◦ <https://redhat.atlassian.net/browse/B-3|B-3>: x, z",
+                                                  "    ◦ 🆕 <https://redhat.atlassian.net/browse/A-2|A-2>: x"])
 
-    def test_owner_line_is_cut_at_200_chars(self):
-        entries = [{"key": f"FEAT-{n}", "labels": [f"epic EPIC-{n}{k} has no owner" for k in range(3)], "new": False}
-                   for n in range(10)]
-        line = cr._owner_line("Someone", entries)
-        self.assertLessEqual(len(line), cr.LINE_CHARS)
-        self.assertRegex(line, r" \+\d+ more problem\(s\)$")
-        long_one = [{"type": "Feature", "key": "FEAT-1", "labels": [f"epic EPIC-{n} has no owner" for n in range(20)], "new": False}]
-        line = cr._owner_line("Someone", long_one)
-        self.assertLessEqual(len(line), cr.LINE_CHARS)
-        self.assertTrue(line.startswith("• Someone: FEAT-1 (epic EPIC-0 has no owner"))
+    def test_a_reply_stays_within_slacks_message_limit(self):
+        many = [{"key": f"FEAT-{n}", "owner": f"Owner {n:03d}", "label": "no epics", "check": "x"} for n in range(300)]
+        left_out = [{"what": f"links of FEAT-{n}", "why": "get_jira_issue failed: " + "x" * 200} for n in range(400)]
+        sec = {"kind": cr.REFINEMENT, "release": "9.2", "phase": "refinement", "refinement_sprint": 12, "checked": 300,
+               "clean": 0, "risks": [], "left_out": left_out, "spike_needed": 0, "items": many}
+        report = cr.build_report(None, [sec])
+        reply = report["replies"][-1]
+        self.assertLessEqual(len(reply), cr.REPLY_CHARS)
+        rest = next(ln for ln in reply.splitlines() if ln.startswith("+ "))
+        self.assertTrue(rest.startswith("+ 294 more people in the attached file: Owner 006, ") and rest.endswith(", +284 more"))
+        left = reply.splitlines()[-1]
+        self.assertTrue(left.startswith("_Left out:_ ") and left.endswith("more in the attached file"), left[-80:])
+        self.assertLessEqual(len(left), cr.LEFT_OUT_CHARS)
+        self.assertEqual(len(report["findings"]), 300)  # everyone stays in the HTML report
+        self.assertEqual(len(report["left_out"]), 400)
+        huge = "\n".join("• line " + "y" * 100 for _ in range(1000))
+        cut = cr._bounded(huge)
+        self.assertLessEqual(len(cut), cr.REPLY_CHARS)
+        self.assertTrue(cut.endswith("… (cut here: the rest is in the attached file)"))
+
+    def test_keys_on_one_line_are_capped(self):
+        entries = [{"key": f"USHIFT-{n}", "labels": ["unpointed"], "new": False} for n in range(1, 21)]
+        [line] = cr._issue_lines(entries)
+        self.assertEqual(line.count("<https://"), cr.LINE_KEYS)
+        self.assertTrue(line.endswith(", +12 more in the attached file: unpointed"), line)
+
+    def test_issue_lines_under_one_owner_are_capped(self):
+        entries = [{"key": f"FEAT-{n}", "labels": [f"problem {n}"], "new": False} for n in range(10)]
+        lines = cr._issue_lines(entries)
+        self.assertEqual(len(lines), cr.ISSUE_LINES)
+        self.assertEqual(lines[-1], "    ◦ +3 more issues in the attached file")
 
     def test_epic_owner_problem_not_repeated_across_replies(self):
         gaps = copy.deepcopy(_mix()[2])
@@ -560,34 +603,34 @@ class FormatTest(unittest.TestCase):
         gaps["flagged"] += 1
         r = render_case(*CASES["refinement, week 1"], epic_gaps=gaps)
         self.assertNotIn("epic EPIC-12 has no owner", r["replies"][1])
-        self.assertIn("no assignee for EPIC-12, TEST-102, 103, 108", r["replies"][2])
+        self.assertIn("<https://redhat.atlassian.net/browse/EPIC-12|EPIC-12>: no assignee", r["replies"][2])
 
     def test_failed_epic_run_shows_no_clean_header(self):
         failed = cr.epic_field_gaps({"issues": [], "fetch": {"complete": False, "problems": ["cut off"]}}, [])
         r = render_case(*CASES["between releases"], epic_gaps=failed)
         text = "\n".join(r["replies"])
         self.assertNotIn("✓ all", text)
-        self.assertNotIn("*Epic fields*", text)
+        self.assertNotIn("Epic fields*", text)
         self.assertIn("Epic Target Version and QA Contact checks: open-epic fetch incomplete", r["replies"][-1])
 
     def test_unread_links_are_not_claimed_as_unblocked(self):
         sec = {"release": "9.2", "phase": "development", "window": {}}
         none = cr.release_health(CHECKS, sec, None, features=FEATURES, epics=EPICS, spikes=None, stories=None,
                                  links=None)
-        self.assertIn("schedule not checked (blocks not checked)", cr._section_header(none))  # window unknown
-        self.assertNotIn("on track", cr._section_header(none))
+        self.assertIn("Schedule not checked (blocks not checked)", "\n".join(cr._section_lines(none)))  # window unknown
+        self.assertNotIn("on track", "\n".join(cr._section_lines(none)))
         self.assertIn("9.2 feature and epic blocks", [x["what"] for x in none["left_out"]])
         some = cr.release_health(CHECKS, sec, None, features=FEATURES, epics=EPICS, spikes=None, stories=None,
                                  links={"FEAT-3": ["OCPBUGS-1"]}, links_unread=["EPIC-61"])
-        self.assertIn("schedule not checked (blocks not checked for 1)", cr._section_header(some))
+        self.assertIn("Schedule not checked (blocks not checked for 1)", "\n".join(cr._section_lines(some)))
         self.assertIn("blocked by OCPBUGS-1", _labels(some["items"], "FEAT-3"))  # confirmed blocker kept
         self.assertIn("9.2 blocks of EPIC-61", [x["what"] for x in some["left_out"]])
         start = START + dt.timedelta(weeks=6)
         sprint = {"name": "Test Sprint 12", "start": start.isoformat(),
                   "end": (start + dt.timedelta(weeks=3)).isoformat(), "week": 2}
         out = cr.sprint_health(_sprint_issues(), sprint, _day(12, 2), "mid-sprint", links_complete=False)
-        head = cr.build_report(out, [])["replies"][0].splitlines()[0]
-        self.assertIn("blocked-by links not checked", head)
+        head = cr.build_report(out, [])["replies"][0].split("\n\n")[0]
+        self.assertIn("Blocked-by links not checked", head)
         self.assertNotIn("not blocked", head)
 
     def test_epic_complete_count_excludes_unread_parents(self):
@@ -599,7 +642,7 @@ class FormatTest(unittest.TestCase):
              "assignee": {"display_name": "Alex Example"}}]}  # flagged
         gaps = cr.epic_field_gaps(epics, [{"keys": ["FEAT-1", "FEAT-9"], "result": _adapt_parents()}])
         self.assertEqual((gaps["epics_checked"], gaps["flagged"], gaps["clean"]), (2, 1, 0))
-        self.assertIn("✓ 0 complete", cr._epic_header(gaps, []))
+        self.assertIn("> 1 of 2 epics need fixes", "\n".join(cr._epic_lines(gaps)))
 
     def test_release_keeps_epic_owner_problem_hidden_in_epic_reply(self):
         gaps = copy.deepcopy(_mix()[2])
@@ -609,20 +652,22 @@ class FormatTest(unittest.TestCase):
         gaps["epics"].append({"key": "EPIC-12", "owner": None, "problems": ["no assignee"], "new": None})
         gaps["flagged"] = len(gaps["epics"])
         r = render_case(*CASES["refinement, week 2"], epic_gaps=gaps)
-        self.assertNotIn("EPIC-12", "\n".join(r["replies"][2].splitlines()[:-1]))  # Scrum Master line past the cap
-        self.assertIn("epic EPIC-12 has no owner", r["replies"][1])  # so the release reply keeps it
+        self.assertNotIn("EPIC-12", "\n".join(r["replies"][2].splitlines()[:-1]))  # Scrum Master past the 6 owners
+        # Not repeated in the release reply: everyone's epics, EPIC-12 included, are in the HTML report.
+        self.assertNotIn("epic EPIC-12 has no owner", r["replies"][1])
+        self.assertIn(("Epic fields", "EPIC-12"), {(f["section"], f["key"]) for f in r["findings"]})
 
     def test_no_clean_header_when_no_epic_was_checked(self):
         empty = {"kind": cr.EPIC_FIELDS, "epics_checked": 0, "flagged": 0, "complete": True,
                  "checks": {cid: [] for cid, _ in cr.EPIC_CHECKS + (cr.NO_ASSIGNEE,)}, "epics": [],
                  "flagged_keys": [], "risks": [], "actions": [],
                  "left_out": [{"what": "something", "why": "missing"}]}
-        self.assertIsNone(cr._epic_header(empty, []))
+        self.assertIsNone(cr._epic_lines(empty))
         r = render_case(*CASES["between releases"], epic_gaps=empty)
         self.assertNotIn("✓ all 0", "\n".join(r["replies"]))
         self.assertIn("something: missing", r["replies"][-1])
         checked = dict(empty, epics_checked=5)
-        self.assertEqual(cr._epic_header(checked, []), "*Epic fields* ✓ all 5 active epics complete")
+        self.assertEqual(cr._epic_lines(checked), ["*:books: Epic fields*", "> All 5 active epics complete"])
 
     def test_malformed_epic_omission_changes_nothing_else(self):
         gaps = copy.deepcopy(_mix()[2])
@@ -631,22 +676,22 @@ class FormatTest(unittest.TestCase):
         good = render_case(*CASES["development"], epic_gaps=None)
         self.assertEqual(r["people"], good["people"])  # no epic owner counted for a dropped reply
         self.assertEqual(len(r["replies"]), 2)  # the epic reply is dropped
-        self.assertEqual(r["replies"][1].splitlines()[:-1], good["replies"][1].splitlines())  # release lines intact
+        self.assertEqual(r["replies"][1].splitlines()[:-2], good["replies"][1].splitlines())  # release lines intact
         self.assertEqual(r["replies"][1].splitlines()[-1],
-                         "Left out: Epic Target Version and QA Contact checks: result not readable")
+                         "_Left out:_ Epic Target Version and QA Contact checks: result not readable")
 
     def test_epic_owner_dedupe_uses_the_epic_key(self):
         sec = {"kind": cr.REFINEMENT, "release": "9.2", "phase": "refinement", "refinement_sprint": 12,
                "checked": 1, "clean": 0, "risks": [], "left_out": [], "spike_needed": 0,
                "items": [{"key": "FEAT-1", "owner": "Alex Example", "label": "odd", "check": "epic_no_owner"}]}
         r = cr.build_report(None, [sec], epic_gaps=_mix()[2])  # a one-word label never raises
-        self.assertIn("FEAT-1 (odd)", r["replies"][0])
+        self.assertIn("<https://redhat.atlassian.net/browse/FEAT-1|FEAT-1>: odd", r["replies"][0])
 
     def test_nothing_to_flag_headers(self):
         clean = {"features": [FEATURES["features"][5]]}
         r = render_case(*CASES["refinement, week 2"], features=clean, epic_gaps=None,
                         sprint_issues={"issues": [], "total_sp": 0, "total_done_sp": 0, "total_remaining_sp": 0})
-        self.assertEqual(r["replies"][1], "*9.2 refinement* (refinement sprint 12): 1 feature(s) checked; ✓ 1 ready")
+        self.assertEqual(r["replies"][1], "*:clipboard: 9.2 refinement · refinement sprint 12*\n> 1 feature checked · 1 ready")
 
 
 class NoiseBudgetTest(unittest.TestCase):
@@ -663,13 +708,16 @@ class NoiseBudgetTest(unittest.TestCase):
                 for reply in report["replies"]:
                     self.assertLessEqual(len([ln for ln in reply.splitlines() if ln.startswith("• ")]), 10)
 
-    def test_overflow_owners_are_keys_only_on_the_left_out_line(self):
+    def test_owners_past_the_cap_are_named_and_all_in_the_html_report(self):
         report = render_worst(*CASES["development"])
-        left = report["replies"][-1].splitlines()[-1]
-        self.assertIn("more owner(s) in sprint health: TEST-", left)
-        self.assertIn("more owner(s) in release health: FEAT-", left)
-        self.assertIn("more owner(s) in epic fields: OCPEDGE-", left)
-        self.assertNotIn("Owner 1", left)  # keys only, no names
+        for reply in report["replies"]:  # sprint, release, epic fields: the rest named in each reply
+            rest = [ln for ln in reply.splitlines() if ln.startswith("+ ")]
+            self.assertEqual(len(rest), 1, reply[:80])
+            self.assertRegex(rest[0], r"^\+ \d+ more people in the attached file: Owner \d\d(, Owner \d\d)*(, \+\d+ more)?$")
+        self.assertFalse(any("more owner(s)" in r for r in report["replies"]))  # no keys-only Left out note
+        for section in ("Sprint health", "9.2 release health", "Epic fields"):
+            owners = {f["owner"] for f in report["findings"] if f["section"] == section}
+            self.assertGreater(len(owners), cr.OWNER_LINE_LIMIT, section)
 
 
 def _print(title, report):

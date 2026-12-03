@@ -30,9 +30,10 @@ import chai_jira_adapter as ad  # noqa: E402
 import chai_report as cr  # noqa: E402
 import scrum_context as sc  # noqa: E402
 import velocity_cache as vc  # noqa: E402
+import weekly_report_files as wr  # noqa: E402
 from _jira_transforms import extract_blocked_by, normalize_name  # noqa: E402
 from tests.test_chai_epic_fields import (  # noqa: E402
-    EPICS_JQL, EPICS_MIX, PARENTS, WEEKLY_SKILL, skill_owner_snippet, skill_snippet)
+    EPICS_JQL, EPICS_MIX, PARENTS, skill_snippet)
 from tests.test_chai_jira_adapter import (  # noqa: E402
     HINT, MORE_MATCH, ROSTER_MD, fetch_by_skill, jira_keys, manifest_page, send_page)
 from tests.test_scrum_context import SCRUM_CONTEXT_SKILL  # noqa: E402
@@ -94,6 +95,19 @@ def block(key, type_="Story", status="In Progress", assignee="Alex Example", sum
                       (f"    Type: {type_} | Status: {status} | Priority: Major | Assignee: {assignee} | "
                        f"Reporter: Sam Sample{resolution}"),
                       "    Created: 2030-01-02 | Updated: 2030-02-01"] + [f"    {f}" for f in fields])
+
+
+def in_sprint(items, n, state):
+    """As Jira answers ``sprint = <id>``: every issue's Sprint value names that sprint. An item
+    without a customfield_10020 line gets one (query_jira prints it when it is requested)."""
+    line = f"    customfield_10020: {sprint_value(n, state)}"
+    return {k: v if re.search(r"^    customfield_10020:", v, re.M) else f"{v}\n{line}" for k, v in items.items()}
+
+
+def with_project(items):
+    """As query_jira prints a requested ``project``: every issue's project name."""
+    return {k: v if re.search(r"^    project:", v, re.M) else f"{v}\n    project: Synthetic {k.split('-')[0]}"
+            for k, v in items.items()}
 
 
 def _num(key):
@@ -182,16 +196,17 @@ def _closed(block_text):
     return re.search(r"\| Status: Closed \|", block_text) is not None
 
 
-RELEASE_HEALTH_SKILL = os.path.join(os.path.dirname(__file__), "..", "..", "chai", "release-health", "SKILL.md")
+WEEKLY_SKILL = os.path.join(os.path.dirname(__file__), "..", "..", "chai", "weekly-report", "SKILL.md")
+REFINEMENT_FEATURES_JQL = ('project = OCPSTRAT AND issuetype = Feature AND labels in ("ocpedge-plan", "microshift") '
+                           'AND "Target Version" = "openshift-{release}" AND status != Closed '
+                           'AND (resolution is EMPTY OR resolution not in (Duplicate, Obsolete))')
 
 
 def features_jql(w, release, open_only=False):
-    """release-health's features query for ``release``, verbatim from its SKILL: the
-    refinement one (``open_only``: ``status != Closed``) or the rank-ordered release one."""
-    with open(RELEASE_HEALTH_SKILL, encoding="utf-8") as fh:
-        found = re.findall(r'`(project = OCPSTRAT AND issuetype = Feature [^`]*"openshift-X\.Y"[^`]*)`', fh.read())
-    jql = next(q for q in found if ("status != Closed" in q) == open_only)
-    return jql.replace("OCPSTRAT", w["projects"]["features"], 1).replace("X.Y", release)
+    """The features query for ``release``, as the weekly report script sends it: the refinement
+    one (``open_only``: ``status != Closed``, the old plan's) or the rank-ordered release one."""
+    jql = REFINEMENT_FEATURES_JQL if open_only else wr.FEATURES_JQL
+    return jql.replace("OCPSTRAT", w["projects"]["features"], 1).format(release=release)
 
 
 def targeting(items, sent):
@@ -405,14 +420,21 @@ class Sandbox:
         return self.write(f"{name}_raw.json", {"issues": adapted["issues"]})
 
 
-def skill_build_snippet():
-    """The build-and-post code block from weekly-health-report/SKILL.md, verbatim."""
-    return skill_snippet("build_report(")
+def build(sprint, computed, missing, mentions, scrum_master, gaps):
+    """The report as the weekly report script builds it: ``failure`` (the "not posted" line,
+    or None), ``report``, ``top_post_text`` and ``replies``."""
+    failure = cr.sprint_health_failure(sprint, missing)
+    if failure is not None:
+        return {"failure": failure}
+    report = cr.build_report(sprint, computed, missing, mentions, team_owner=scrum_master, epic_gaps=gaps,
+                             attached=True)
+    return {"failure": None, "report": report, "top_post_text": report["top_post_text"],
+            "replies": report["replies"]}
 
 
 def skill_end_steps():
     """``{"scheduled run": [steps], "interactive run (DM)": [steps]}``: the coordinator's steps,
-    in order, when sprint health is incomplete, from the ``text`` block in step 6 of the weekly SKILL."""
+    in order, when the report cannot be posted, from the ``text`` block of the weekly-report SKILL."""
     with open(WEEKLY_SKILL, encoding="utf-8") as fh:
         text = fh.read()
     block = re.search(r"```text\n(scheduled run: 1\. .*?)```", text, re.DOTALL).group(1)
@@ -565,32 +587,36 @@ class LegacyRun:
         scope = {"chai_report": cr, "gate_fetch": self.fetch("feature_gate", gate_jql, gate_items)}
         if self.w["after_gate"]:
             self.w["after_gate"](self.w)
-        exec(skill_snippet("release_feature_gate("), {}, scope)  # noqa: S102 - our own SKILL text
-        gate, candidates = scope["gate"], scope["candidates"]
+        gate = cr.release_feature_gate(scope["gate_fetch"])
+        candidates = gate["releases"]
         # Steps 1.2-1.4: Product Pages, scrum-context with no argument and per candidate release.
         base = {"today": self.today, "board_id": BOARD, "sprints": board(self.active),
                 "schedules": self.product_pages(candidates), "engineer_count": 3, "absences": []}
         self.steps["board sprints"]["list"] += 1 + len(candidates)  # one listing per scrum-context run
         self.ctx = sc.build_context(base)
+        # Sprint health shows the ending sprint until it is closed on the board (its final
+        # figures); release sections follow the date.
+        sprint_ctx = sc.build_context(dict(base, report_ending_sprint=True))
+        self.sprint_cur = sprint_ctx["current_sprint"]
+        self.sprint_avail = sprint_ctx["current_sprint_availability"]
         self.release_results = {r: sc.build_context(dict(base, release=r)) for r in candidates}
         release_results = list(self.release_results.values())
         windows = [result["release"] for result in release_results]
         # Step 2: the SKILL's block, verbatim.
-        scope = {"chai_report": cr, "context": self.ctx, "windows": windows, "gate": gate}
-        exec(skill_snippet("select_sections("), {}, scope)  # noqa: S102 - our own SKILL text
-        self.missing += scope["missing"]
-        return scope["sections"]
+        sections, missing = cr.select_sections(self.ctx, windows, gate)
+        self.missing += missing
+        return sections
 
     # -- velocity (sprint-health step 4), computed once
     def velocity(self):
         files = []
-        cur = self.ctx["current_sprint"]["number"]
+        cur = self.sprint_cur["number"]
         self.steps["board sprints"]["list"] += 1  # the closed-sprint listing (sprint-health step 4)
         for n in [n for n in sorted(self.w["velocity"]) if n < cur][-3:]:
             try:
                 adapted = self.complete(f"velocity sprint {n}", self.fetch(
                     f"velocity_{n}", f"project in ({self.w['projects']['sprint']}) AND sprint = {_sprint_id(n)}",
-                    self.w["velocity"][n]))
+                    in_sprint(self.w["velocity"][n], n, "closed")))
             except Incomplete as exc:
                 return None, str(exc)
             meta = self.box.write(f"meta_{n}.json", {"sprint_id": _sprint_id(n), "sprint_name": f"Test Sprint {n}",
@@ -605,12 +631,12 @@ class LegacyRun:
 
     # -- sprint health (step 3)
     def sprint(self, velocity, reason):
-        cur = self.ctx["current_sprint"]
-        mode = cr.sprint_mode(cur["week"])
+        cur = self.sprint_cur
+        mode = cr.weekly_sprint_mode(cur)
         try:
             adapted = self.complete("sprint issue", self.fetch(
                 "sprint_issues", f"project in ({self.w['projects']['sprint']}) AND sprint = {cur['id']}",
-                self.w["sprint"]))
+                with_project(self.w["sprint"])))
         except Incomplete as exc:
             self.missing.append({"what": cr.SPRINT_HEALTH, "why": str(exc)})
             return None
@@ -632,7 +658,7 @@ class LegacyRun:
                            "--sprint-meta", meta, "--today", self.today, "--output", "sprint_issues.json")
         with open(out, encoding="utf-8") as fh:
             issues = json.load(fh)
-        return cr.sprint_health(issues, cur, self.today, mode, velocity, self.ctx["current_sprint_availability"],
+        return cr.sprint_health(issues, cur, self.today, mode, velocity, self.sprint_avail,
                                 adapted["skipped_signals"], links_complete, velocity_reason=reason,
                                 links_problems=links_problems)
 
@@ -773,12 +799,10 @@ class LegacyRun:
         return cr.epic_field_gaps(epics, batches)
 
     def mentions(self, sprint, computed, gaps):
-        scope = {"sprint": sprint, "computed": computed, "gaps": gaps, "scrum_master": SCRUM_MASTER}
-        exec(skill_owner_snippet(), {}, scope)  # noqa: S102 - our own SKILL text
-        self.owners = scope["owners"]
+        self.owners = wr.report_owners(sprint, computed, gaps, SCRUM_MASTER)
         contacts = {normalize_name(c["display_name"]): c for c in self.roster["contacts"]}
         out = {}
-        for owner in scope["owners"]:
+        for owner in self.owners:
             row = contacts.get(normalize_name(owner))
             user = SLACK.get(row["email"]) if row and row["email"] else None
             if user:
@@ -812,9 +836,7 @@ class LegacyRun:
                                            + 6 + len(sections) + attaches)
         mentions = self.mentions(sprint, computed, gaps)
         self.steps["slack"]["lookup"] += len(self.owners)
-        scope = {"chai_report": cr, "sprint": sprint, "computed": computed, "missing": self.missing,
-                 "mentions": mentions, "scrum_master": SCRUM_MASTER, "gaps": gaps}
-        exec(skill_build_snippet(), {}, scope)  # noqa: S102 - our own SKILL text
+        scope = build(sprint, computed, self.missing, mentions, SCRUM_MASTER, gaps)
         if scope["failure"] is not None:  # sprint health incomplete: nothing is posted
             self.status = scope["failure"]  # the run ends with the SKILL's step-6 end steps
             self.final_steps = end_steps(scope["failure"], self.w["interactive"])
@@ -965,17 +987,21 @@ class WeeklyRun(LegacyRun):
     def gate_and_sections(self, gate_fetch):
         self.take_left("feature_gate")
         scope = {"chai_report": cr, "gate_fetch": gate_fetch}
-        exec(skill_snippet("release_feature_gate("), {}, scope)  # noqa: S102 - our own SKILL text
-        gate, candidates = scope["gate"], scope["candidates"]
+        gate = cr.release_feature_gate(scope["gate_fetch"])
+        candidates = gate["releases"]
         base = {"today": self.today, "board_id": BOARD, "schedules": self.product_pages(candidates),
                 "sprints": self.listing(), "engineer_count": 3, "absences": []}
         self.ctx = sc.build_context(base)
+        # Sprint health shows the ending sprint until it is closed on the board (its final
+        # figures); release sections follow the date.
+        sprint_ctx = sc.build_context(dict(base, report_ending_sprint=True))
+        self.sprint_cur = sprint_ctx["current_sprint"]
+        self.sprint_avail = sprint_ctx["current_sprint_availability"]
         self.release_results = {r: sc.build_context(dict(base, release=r)) for r in candidates}
         windows = [result["release"] for result in self.release_results.values()]
-        scope = {"chai_report": cr, "context": self.ctx, "windows": windows, "gate": gate}
-        exec(skill_snippet("select_sections("), {}, scope)  # noqa: S102 - our own SKILL text
-        self.missing += scope["missing"]
-        return scope["sections"]
+        sections, missing = cr.select_sections(self.ctx, windows, gate)
+        self.missing += missing
+        return sections
 
     def velocity_from(self, closed, hits, to_fetch, fetched, stored, digest):
         files, complete = [], []
@@ -1002,8 +1028,8 @@ class WeeklyRun(LegacyRun):
         return cr.usable_velocity(vc.combine(closed, hits, fresh))
 
     def sprint_from(self, fetched, velocity, reason):
-        cur = self.ctx["current_sprint"]
-        mode = cr.sprint_mode(cur["week"])
+        cur = self.sprint_cur
+        mode = cr.weekly_sprint_mode(cur)
         self.take_left("sprint_issues")
         try:
             adapted = self.complete("sprint issue", fetched["sprint_issues"])
@@ -1026,7 +1052,7 @@ class WeeklyRun(LegacyRun):
                            "--sprint-meta", meta, "--today", self.today, "--output", "sprint_issues.json")
         with open(out, encoding="utf-8") as fh:
             issues = json.load(fh)
-        return cr.sprint_health(issues, cur, self.today, mode, velocity, self.ctx["current_sprint_availability"],
+        return cr.sprint_health(issues, cur, self.today, mode, velocity, self.sprint_avail,
                                 adapted["skipped_signals"], links_complete, velocity_reason=reason,
                                 links_problems=links_problems)
 
@@ -1139,7 +1165,7 @@ class WeeklyRun(LegacyRun):
         if self.w["after_gate"]:
             self.w["after_gate"](self.w)
         sections = self.gate_and_sections(gate_fetch)  # in the gate's last paging round
-        cur = self.ctx["current_sprint"]
+        cur = self.sprint_cur
         # No current sprint id (the board listing failed after its retry, or the sprint is not
         # on the board yet): only the queries that need it are skipped (step 2b, wave 1); the
         # velocity sprints still come from a readable listing.
@@ -1148,7 +1174,7 @@ class WeeklyRun(LegacyRun):
         closed = sc.last_closed_sprints(self.listing(), BOARD, number) if number is not None else []
         digest = vc.roster_digest(self.roster)
         hits, to_fetch = vc.plan(closed, stored, BOARD, digest)
-        mode = cr.sprint_mode(cur["week"]) if has_sprint else None
+        mode = cr.weekly_sprint_mode(cur) if has_sprint else None
         releases = [s for s in sections if s["kind"] != cr.REFINEMENT]
         many = len(sections) > 1
         names = {"features": {}, "bugs": {}, "ref_spikes": {}}
@@ -1159,10 +1185,11 @@ class WeeklyRun(LegacyRun):
         # Wave B: velocity (only the sprints the store lacks), sprint issues and blocked
         # candidates, each release's rank-ordered features page and bugs, refinement spikes.
         specs = [{"name": f"velocity_{s['number']}", "jql": f"project in ({P['sprint']}) AND sprint = {s['id']}",
-                  "items": field_view(self.w["velocity"].get(s["number"], {}), X["velocity"])} for s in to_fetch]
+                  "items": field_view(in_sprint(self.w["velocity"].get(s["number"], {}), s["number"], "closed"),
+                                      X["velocity"])} for s in to_fetch]
         if has_sprint:
             specs.append({"name": "sprint_issues", "jql": f"project in ({P['sprint']}) AND sprint = {cur['id']}",
-                          "items": field_view(self.w["sprint"], X["sprint_issues"])})
+                          "items": field_view(with_project(self.w["sprint"]), X["sprint_issues"])})
         if mode == "mid-sprint":
             specs.append({"name": "sprint_blocked",
                           "jql": f"(project in ({P['sprint']}) AND sprint = {cur['id']}) "
@@ -1289,9 +1316,7 @@ class WeeklyRun(LegacyRun):
         mentions = self.mentions(sprint, computed, gaps)
         self.steps["slack"]["lookup"] += len(self.owners)
         self.steps["python"]["sandbox"] += 1  # the build block, after the Slack lookups
-        scope = {"chai_report": cr, "sprint": sprint, "computed": computed, "missing": self.missing,
-                 "mentions": mentions, "scrum_master": SCRUM_MASTER, "gaps": gaps}
-        exec(skill_build_snippet(), {}, scope)  # noqa: S102 - our own SKILL text
+        scope = build(sprint, computed, self.missing, mentions, SCRUM_MASTER, gaps)
         if scope["failure"] is not None:  # sprint health incomplete: nothing is posted
             self.status = scope["failure"]  # the run ends with the SKILL's step-6 end steps
             self.final_steps = end_steps(scope["failure"], self.w["interactive"])
@@ -1334,45 +1359,74 @@ def _unchanged(today, active):
 
 
 def _left_out(posted):
-    return next((ln for ln in posted[-1].splitlines() if ln.startswith("Left out: ")), "")
+    return next((ln for ln in posted[-1].splitlines() if ln.startswith("_Left out:_ ")), "")
 
 
 EPIC_REPLY = (
-    "*Epic fields* (8 epics: 4 no Target Version, 5 no QA Contact, 1 Target Version ≠ feature, 3 feature closed "
-    "or in backlog, 3 no assignee; ✓ 2 complete). Key: \"Target Version ≠ feature\" = retarget, split or keep?\n"
-    "• <@U000TEST3>: no assignee for TEST-102, 103, 108; no Target Version for TEST-103, 112; no QA Contact for "
-    "TEST-102, 103; TEST-106 (no QA Contact, feature has none, feature closed) +1 more problem(s)\n"
-    "• <@U000TEST1>: no Target Version for TEST-104, 107; TEST-104 (no QA Contact, feature has none, feature "
-    "closed); TEST-107 (feature in backlog); TEST-101 (Target Version ≠ feature)")
-# The normal week-2 report (development) as Slack receives it: the top post, then each reply.
+    '*:books: Epic fields*\n'
+    '> 8 of 10 epics need fixes: 4 no Target Version · 5 no QA Contact · 1 Target Version ≠ feature · 3 feature closed or in backlog · 3 no assignee\n'
+    '> "Target Version ≠ feature": retarget, split or keep?\n'
+    '\n'
+    '*Owners*\n'
+    '• <@U000TEST3>\n'
+    '    ◦ <https://redhat.atlassian.net/browse/TEST-103|TEST-103>: no Target Version, no QA Contact, no assignee\n'
+    '    ◦ <https://redhat.atlassian.net/browse/TEST-102|TEST-102>: no QA Contact, no assignee\n'
+    '    ◦ <https://redhat.atlassian.net/browse/TEST-106|TEST-106>: no QA Contact, feature has none, feature closed\n'
+    '    ◦ <https://redhat.atlassian.net/browse/TEST-108|TEST-108>: no QA Contact, feature could not be read, no assignee\n'
+    '    ◦ <https://redhat.atlassian.net/browse/TEST-112|TEST-112>: no Target Version\n'
+    '• <@U000TEST1>\n'
+    '    ◦ <https://redhat.atlassian.net/browse/TEST-104|TEST-104>: no Target Version, no QA Contact, feature has none, feature closed\n'
+    '    ◦ <https://redhat.atlassian.net/browse/TEST-107|TEST-107>: no Target Version, feature in backlog\n'
+    '    ◦ <https://redhat.atlassian.net/browse/TEST-101|TEST-101>: Target Version ≠ feature'
+)
 NORMAL_WEEK_2 = (
-    ("🔴 Edge weekly health: Test Sprint 14 (week 2, mid-sprint); 9.2 development\n"
-     "Biggest risk: 1 sprint issue(s) blocked\n"
-     "2 people have items: <@U000TEST1>, <@U000TEST3>"),
-    ("*Sprint health: Test Sprint 14* (week 2, mid-sprint): 5 of 8 SP done, 3.3 expected (On Track); "
-     "✓ 1 open issues not blocked\n"
-     "• <@U000TEST1>: TEST-12 (blocked by TEST-99)"),
-    ("*9.2 release health* (development): scope 8 SP vs capacity 21 SP; 25% of development expected done; "
-     "✓ 0 of 3 feature(s) on track\n"
-     "• Leads, assign SMEs (<@U000TEST3>): 1 feature(s) have no SME: FEAT-10\n"
-     "• <@U000TEST1>: FEAT-20 (refinement overdue, behind schedule: 0% done vs 25% expected), "
-     "FEAT-30 (blocked by BUG-77)"),
-    (EPIC_REPLY + "\n"
-     "Left out: Target Version and parent status checks for 1 epic(s) under FEAT-9: parent could not be read: "
-     "not returned by Jira (restricted, deleted or no permission)"),
+    (
+        '🔴 *Edge weekly health · Test Sprint 14, week 2 · 9.2 development*\n'
+        '*Biggest risk:* 1 sprint issue(s) blocked\n'
+        "2 people have items · everyone's items, filterable by name, in the thread"
+    ),
+    (
+        '*:dart: Sprint health · Test Sprint 14, week 2*\n'
+        '> *5 of 8 SP* done, 3.3 expected (On Track)\n'
+        '> 1 open issue not blocked\n'
+        '\n'
+        '*Owners*\n'
+        '• <@U000TEST1>\n'
+        '    ◦ <https://redhat.atlassian.net/browse/TEST-12|TEST-12>: blocked by TEST-99'
+    ),
+    (
+        '*:rocket: 9.2 release health · development*\n'
+        '> Scope *8 SP* vs capacity *21 SP* · 25% of development expected done\n'
+        '> 0 of 3 features on track\n'
+        '\n'
+        '*Team action*\n'
+        '• Assign SMEs to 1 feature (<@U000TEST3>): <https://redhat.atlassian.net/browse/FEAT-10|FEAT-10>\n'
+        '\n'
+        '*Owners*\n'
+        '• <@U000TEST1>\n'
+        '    ◦ <https://redhat.atlassian.net/browse/FEAT-20|FEAT-20>: refinement overdue, behind schedule: 0% done vs 25% expected\n'
+        '    ◦ <https://redhat.atlassian.net/browse/FEAT-30|FEAT-30>: blocked by BUG-77'
+    ),
+    (EPIC_REPLY +
+        '\n'
+        '\n'
+        '_Left out:_ Target Version and parent status checks for 1 epic(s) under FEAT-9: parent could not be read: not returned by Jira (restricted, deleted or no permission)'
+    ),
 )
 # The same week with the features fetch failed after its retry: posted without the release section.
 SECTION_FAILED_WEEK_2 = (
-    ("🔴 Edge weekly health: Test Sprint 14 (week 2, mid-sprint)\n"
-     "Biggest risk: 1 sprint issue(s) blocked\n"
-     "2 people have items: <@U000TEST3>, <@U000TEST1>"),
+    (
+        '🔴 *Edge weekly health · Test Sprint 14, week 2*\n'
+        '*Biggest risk:* 1 sprint issue(s) blocked\n'
+        "2 people have items · everyone's items, filterable by name, in the thread"
+    ),
     NORMAL_WEEK_2[1],
-    (EPIC_REPLY + "\n"
-     "Left out: 9.2 release section: features fetch incomplete: fetch: page 1: query_jira call failed: tool call "
-     "failed; Target Version and parent status checks for 1 epic(s) under FEAT-9: parent could not be read: not "
-     "returned by Jira (restricted, deleted or no permission)"),
+    (EPIC_REPLY +
+        '\n'
+        '\n'
+        '_Left out:_ 9.2 release section: features fetch incomplete: fetch: page 1: query_jira call failed: tool call failed; Target Version and parent status checks for 1 epic(s) under FEAT-9: parent could not be read: not returned by Jira (restricted, deleted or no permission)'
+    ),
 )
-
 
 # ---------------------------------------------------------------- tests
 
@@ -1397,52 +1451,52 @@ class SprintWeekTest(unittest.TestCase):
     def test_week_1_capacity(self):
         posted, _ = weekly(day(13, 1), 13)
         self.assertTrue(posted[0].startswith(("🔴", "🟡")))
-        self.assertIn("Test Sprint 13 (week 1, capacity); 9.2 development", posted[0])
+        self.assertIn("Test Sprint 13, week 1 · 9.2 development", posted[0])
         sprint = posted[1]
-        self.assertIn("committed 8 SP in 3 issues; capacity 8 SP (velocity 8 × availability 1.00)", sprint)
-        self.assertIn("• <@U000TEST2>: TEST-13 (unpointed, no epic)", sprint)
+        self.assertIn("Committed *8 SP* in 3 issues · capacity *8 SP* (velocity 8 × availability 1.00)", sprint)
+        self.assertIn("• <@U000TEST2>\n    ◦ <https://redhat.atlassian.net/browse/TEST-13|TEST-13>: unpointed, no epic", sprint)
 
     def test_week_2_mid_sprint_explicit_blocks(self):
         posted, _ = weekly(day(14, 2), 14)
-        self.assertIn("(week 2, mid-sprint)", posted[1])
-        self.assertIn("• <@U000TEST1>: TEST-12 (blocked by TEST-99)", posted[1])
+        self.assertIn("Sprint health · Test Sprint 14, week 2*", posted[1])
+        self.assertIn("• <@U000TEST1>\n    ◦ <https://redhat.atlassian.net/browse/TEST-12|TEST-12>: blocked by TEST-99", posted[1])
 
     def test_final_week_view(self):
         posted, _ = weekly(day(14, 3), 14)
-        self.assertIn("Test Sprint 14 (final week); 9.2 development", posted[0])
+        self.assertIn("Test Sprint 14, final week · 9.2 development", posted[0])
         self.assertNotIn("mid-sprint", posted[0] + posted[1])  # "final week" replaces it in both
         self.assertTrue(posted[1].startswith(
-            "*Sprint health: Test Sprint 14* (final week): 5 of 8 SP done, 5.8 expected (Slightly Behind); "
-            "2 still open (3 SP): 0 in review or testing (0 SP), 2 in progress or to do (3 SP)"))
+            "*:dart: Sprint health · Test Sprint 14, final week*\n> *5 of 8 SP* done, 5.8 expected (Slightly Behind)\n"
+            "> 2 still open (3 SP): 0 in review or testing (0 SP), 2 in progress or to do (3 SP)"))
         self.assertNotIn("carry-over", "\n".join(posted))
         self.assertNotIn("delivered", posted[1])
-        self.assertIn("TEST-12 (blocked by TEST-99)", posted[1])  # a genuine blocker stays
+        self.assertIn("|TEST-12>: blocked by TEST-99", posted[1])  # a genuine blocker stays
         self.assertNotIn("TEST-13", posted[1])  # its only item was carry-over
         self.assertNotIn("<@U000TEST2>", posted[0])  # no mention for carry-over alone
 
     def test_final_week_stages_and_no_projection(self):
         final, _ = weekly(day(14, 3), 14, final_week_mix)
-        self.assertEqual(final[0].splitlines()[1], "Biggest risk: Burndown behind: 5 of 14 SP done, 10.2 expected")
+        self.assertEqual(final[0].splitlines()[1], "*Biggest risk:* Burndown behind: 5 of 14 SP done, 10.2 expected")
         self.assertIn("6 still open (9 SP): 2 in review or testing (3 SP), 3 in progress or to do (5 SP), "
                       "1 other status (1 SP)", final[1])
         self.assertNotIn("projected", "\n".join(final))
         self.assertNotIn("re-scope", "\n".join(final))
         week2, _ = weekly((_start(14) + dt.timedelta(days=10)).isoformat(), 14, final_week_mix)  # week 2, behind
-        self.assertIn("Biggest risk: Burndown behind: 5 of 14 SP done, 7 expected; projected to finish 9 days after "
+        self.assertIn("*Biggest risk:* Burndown behind: 5 of 14 SP done, 7 expected; projected to finish 9 days after "
                       "the sprint ends", week2[0])  # unchanged before the final week
-        self.assertIn("re-scope the sprint", week2[1])
-        self.assertIn("(week 2, mid-sprint)", week2[0])
+        self.assertIn("Re-scope the sprint", week2[1])
+        self.assertIn("Test Sprint 14, week 2", week2[0])
 
 
 class ReleasePhaseTest(unittest.TestCase):
     def test_development_runs_every_feature_check(self):
         posted, _ = weekly(day(14, 2), 14)
         release = posted[2]
-        self.assertTrue(release.startswith("*9.2 release health* (development): scope 8 SP vs capacity 21 SP"))
-        self.assertIn("25% of development expected done; ✓ 0 of 3 feature(s) on track", release)
-        self.assertIn("• Leads, assign SMEs (<@U000TEST3>): 1 feature(s) have no SME: FEAT-10", release)
-        self.assertIn("FEAT-20 (refinement overdue, behind schedule: 0% done vs 25% expected)", release)
-        self.assertIn("FEAT-30 (blocked by BUG-77)", release)
+        self.assertTrue(release.startswith("*:rocket: 9.2 release health · development*\n> Scope *8 SP* vs capacity *21 SP*"))
+        self.assertIn("25% of development expected done\n> 0 of 3 features on track", release)
+        self.assertIn("• Assign SMEs to 1 feature (<@U000TEST3>): <https://redhat.atlassian.net/browse/FEAT-10|FEAT-10>", release)
+        self.assertIn("|FEAT-20>: refinement overdue, behind schedule: 0% done vs 25% expected", release)
+        self.assertIn("|FEAT-30>: blocked by BUG-77", release)
         self.assertNotIn("9.2", _left_out(posted))  # nothing of the release section left out
 
     def test_refinement_week_1_and_velocity_not_measured(self):
@@ -1450,8 +1504,8 @@ class ReleasePhaseTest(unittest.TestCase):
         self.assertIn("9.2 refinement", posted[0])
         refinement = posted[2]
         self.assertTrue(refinement.startswith(
-            "*9.2 refinement* (refinement sprint 12): 3 feature(s) checked; ✓ 1 ready"))
-        self.assertIn("• <@U000TEST2>: FEAT-20 (test plan spike missing)", refinement)
+            "*:clipboard: 9.2 refinement · refinement sprint 12*\n> 3 features checked · 1 ready"))
+        self.assertIn("• <@U000TEST2>\n    ◦ <https://redhat.atlassian.net/browse/FEAT-20|FEAT-20>: test plan spike missing", refinement)
         # Two closed sprints only: capacity is left out with the reason, never estimated.
         self.assertIn("capacity not available", posted[1])
         self.assertIn("sprint capacity: only 2 closed sprint(s) measured, 3 needed", _left_out(posted))
@@ -1459,7 +1513,7 @@ class ReleasePhaseTest(unittest.TestCase):
     def test_pencils_down_sprint(self):
         posted, _ = weekly(day(15, 2), 15)
         self.assertIn("9.2 pencils-down sprint", posted[0])
-        self.assertTrue(posted[2].startswith("*9.2 release health* (pencils-down sprint)"))
+        self.assertTrue(posted[2].startswith("*:rocket: 9.2 release health · pencils-down sprint*"))
 
     def test_between_releases(self):
         posted, report = weekly(day(11, 2), 11)
@@ -1486,7 +1540,7 @@ class ReleasePhaseTest(unittest.TestCase):
         self.assertNotIn("features_closed", run.calls)
         self.assertEqual(len(run.calls["feature_gate"]), 2)
         self.assertEqual(posted, weekly_run(day(14, 2), 14, change, legacy=True)[0].posted)  # the old key re-fetch
-        self.assertIn("✓ 60 of 60 feature(s) on track", posted[2])
+        self.assertIn("60 of 60 features on track", posted[2])
         self.assertNotIn("below the cut line", "\n".join(posted))
         self.assertIn("9.2 cut line: features did not fit on one rank-ordered page", _left_out(posted))
 
@@ -1504,7 +1558,7 @@ class PartialInputTest(unittest.TestCase):
         self.assert_partial(posted, "9.2 release section",
                             "features fetch incomplete: fetch: page 1: query_jira call failed: tool call failed")
         self.assertNotIn("release health", "\n".join(posted))
-        self.assertTrue(posted[1].startswith("*Sprint health: Test Sprint 14*"))  # the rest is posted
+        self.assertTrue(posted[1].startswith("*:dart: Sprint health · Test Sprint 14,"))  # the rest is posted
         self.assertEqual(budget_problems(report), [])
         self.assertEqual(posted, list(SECTION_FAILED_WEEK_2))
 
@@ -1547,7 +1601,7 @@ class PartialInputTest(unittest.TestCase):
         self.assertIn("bugs fetch incomplete: fetch: page 2: key BUG-159 on the page is not below the key < BUG-110 "
                       "sent (the tool did not apply it)", _left_out(run.posted))  # the actual cause
         self.assertNotIn("release health", "\n".join(run.posted))
-        self.assertTrue(run.posted[1].startswith("*Sprint health: Test Sprint 14*"))  # the rest is posted
+        self.assertTrue(run.posted[1].startswith("*:dart: Sprint health · Test Sprint 14,"))  # the rest is posted
         self.assertEqual(budget_problems(report), [])
 
     def test_paging_reaches_the_last_page(self):
@@ -1594,7 +1648,7 @@ class PartialInputTest(unittest.TestCase):
         def change(w):
             w["fail"] |= {"get_jira_issue TEST-12", "get_jira_issue FEAT-30"}
         posted, _ = weekly(day(14, 2), 14, change)
-        self.assertIn("blocked-by links not checked", posted[1])
+        self.assertIn("Blocked-by links not checked", posted[1])
         self.assertIn("(blocks not checked for 1)", posted[2])
         self.assertIn("9.2 blocks of FEAT-30: FEAT-30: get_jira_issue failed", _left_out(posted))
         self.assertIn("blocked-by links: TEST-12: get_jira_issue failed", _left_out(posted))
@@ -1668,7 +1722,7 @@ class MandatoryFetchTest(unittest.TestCase):
                     continue
                 # Any other failed fetch: posted with sprint health, the failure on the Left out line.
                 self.assertIsNone(run.status)
-                self.assertTrue(run.posted[1].startswith("*Sprint health: Test Sprint 14*"))
+                self.assertTrue(run.posted[1].startswith("*:dart: Sprint health · Test Sprint 14,"))
                 self.assertFalse(run.posted[0].splitlines()[2].startswith("0 people"))
                 self.assertNotEqual(_left_out(run.posted), _left_out(NORMAL_WEEK_2))  # the failure is added
 
@@ -1703,7 +1757,7 @@ class PagingChainTest(unittest.TestCase):
                           "ref_spikes": 1, "sprint_issues": 3})
         self.assertEqual(run.pages["sprint_issues"], 3)  # TESTA 2 pages, TESTB 1; the split page is dropped
         self.assertIsNone(run.status)
-        self.assertIn("committed 65 SP in 65 issues", run.posted[1])  # every issue of both projects
+        self.assertIn("Committed *65 SP* in 65 issues", run.posted[1])  # every issue of both projects
         self.assertNotIn("sprint issue", _left_out(run.posted))
         self.assertEqual(budget_problems(report), [])
 
@@ -1721,7 +1775,7 @@ class PagingChainTest(unittest.TestCase):
                 self.assertEqual(len(run.calls[name]), len(set(run.calls[name])))  # each page sent once
         self.assertEqual(run.pages["bugs"], 2)
         self.assertNotIn("fetch incomplete", _left_out(run.posted))
-        self.assertIn("*9.2 release health*", run.posted[2])
+        self.assertIn("9.2 release health ·", run.posted[2])
 
 
 class ReleaseGateChainTest(unittest.TestCase):
@@ -1733,7 +1787,7 @@ class ReleaseGateChainTest(unittest.TestCase):
         self.assertIn("Release sections: release Feature gate incomplete: fetch: page 1: query_jira call failed",
                       _left_out(posted))
         self.assertNotIn("no release in progress", _left_out(posted))  # unknown, not zero
-        self.assertTrue(posted[1].startswith("*Sprint health: Test Sprint 14*"))
+        self.assertTrue(posted[1].startswith("*:dart: Sprint health · Test Sprint 14,"))
         self.assertEqual(budget_problems(report), [])
 
     def test_release_without_edge_features_is_omitted_silently(self):
@@ -1750,8 +1804,8 @@ class ReleaseGateChainTest(unittest.TestCase):
     def test_product_pages_lookup_failure_leaves_only_that_section_out(self):
         posted, _ = weekly(day(14, 2), 14, lambda w: w.update(schedules={"9.2": {"error": "lookup failed"}}))
         self.assertIn("9.2 release section: release phase unknown: Product Pages lookup failed", _left_out(posted))
-        self.assertTrue(posted[1].startswith("*Sprint health: Test Sprint 14*"))  # the rest goes on
-        self.assertTrue(posted[2].startswith("*Epic fields*"))
+        self.assertTrue(posted[1].startswith("*:dart: Sprint health · Test Sprint 14,"))  # the rest goes on
+        self.assertTrue(posted[2].startswith("*:books: Epic fields*"))
 
     def test_every_links_read_requests_issuelinks_and_the_report_is_whole(self):
         run, report = weekly_run(day(14, 2), 14)
@@ -1763,11 +1817,11 @@ class ReleaseGateChainTest(unittest.TestCase):
         self.assertEqual(len(run.posted), 4)
         self.assertTrue(all(isinstance(m, str) for m in run.posted))
         self.assertTrue(run.posted[0].startswith(
-            "🔴 Edge weekly health: Test Sprint 14 (week 2, mid-sprint); 9.2 development"))
-        self.assertTrue(run.posted[2].startswith("*9.2 release health* (development)"))
-        self.assertIn("FEAT-30 (blocked by BUG-77)", run.posted[2])  # read from the set issuelinks field
+            "🔴 *Edge weekly health · Test Sprint 14, week 2 · 9.2 development*"))
+        self.assertTrue(run.posted[2].startswith("*:rocket: 9.2 release health · development*"))
+        self.assertIn("|FEAT-30>: blocked by BUG-77", run.posted[2])  # read from the set issuelinks field
         self.assertIn("refinement overdue", run.posted[2])  # spike links read from the set field
-        self.assertTrue(run.posted[3].startswith("*Epic fields*"))
+        self.assertTrue(run.posted[3].startswith("*:books: Epic fields*"))
         self.assertEqual(budget_problems(report), [])
 
     def test_product_pages_listing_follows_every_cursor(self):
@@ -1775,22 +1829,18 @@ class ReleaseGateChainTest(unittest.TestCase):
         self.assertEqual(run.pp_calls, [{"kind": "release", "public_parent_id": 990001},
                                         {"kind": "release", "public_parent_id": 990001, "cursor": "1"}])
 
-    def test_skills_request_the_issuelinks_field(self):
-        chai = os.path.join(BIN, "..", "chai")
-        for skill, reads in (("release-health", 2), ("sprint-health", 1)):
-            with self.subTest(skill=skill), open(os.path.join(chai, skill, "SKILL.md"), encoding="utf-8") as fh:
-                text = fh.read()
-                self.assertGreaterEqual(text.count('fields="issuelinks"'), reads)
+    def test_the_script_reads_links_with_the_issuelinks_field(self):
+        with open(os.path.join(BIN, "weekly_report_files.py"), encoding="utf-8") as fh:
+            self.assertIn('{"issue_key": key, "fields": "issuelinks"}', fh.read())
 
-    def test_gate_query_is_the_skill_query(self):
-        with open(WEEKLY_SKILL, encoding="utf-8") as fh:
-            self.assertIn(f"`{GATE_JQL}`", fh.read())
+    def test_gate_query_is_the_script_query(self):
+        self.assertEqual(GATE_JQL, wr.GATE_JQL)
 
     def test_product_pages_listing_failure_leaves_release_sections_out(self):
         posted, _ = weekly(day(14, 2), 14, lambda w: w.update(pp_fails=True))
         self.assertIn("9.2 release section: release phase unknown: Product Pages lookup failed: the call failed "
                       "again after its retry: tool call failed", _left_out(posted))  # names the terminal error
-        self.assertTrue(posted[1].startswith("*Sprint health: Test Sprint 14*"))
+        self.assertTrue(posted[1].startswith("*:dart: Sprint health · Test Sprint 14,"))
 
     def test_lookup_without_dates_is_not_a_lookup_failure(self):
         posted, _ = weekly(day(14, 2), 14, lambda w: w.update(schedules={"9.2": []}))
@@ -1805,7 +1855,7 @@ class ReleaseGateChainTest(unittest.TestCase):
     def test_future_release_refinement_is_inferred_from_the_previous_release(self):
         posted, _ = weekly(day(17, 1), 17, self._future)
         self.assertIn("9.3 refinement", posted[0])
-        self.assertTrue(posted[2].startswith("*9.3 refinement* (refinement sprint 17): 1 feature(s) checked"))
+        self.assertTrue(posted[2].startswith("*:clipboard: 9.3 refinement · refinement sprint 17*\n> 1 feature checked"))
 
     def test_future_release_is_not_forced_into_refinement_early(self):
         posted, _ = weekly(day(16, 2), 16, self._future)
@@ -1846,7 +1896,7 @@ class ReleaseGateChainTest(unittest.TestCase):
                     self.assertIn("(blocks not checked)", run.posted[2])
                     self.assertNotIn("blocked by BUG-77", run.posted[2])
                 else:
-                    self.assertIn("blocked-by links not checked", run.posted[1])  # never claimed unblocked
+                    self.assertIn("Blocked-by links not checked", run.posted[1])  # never claimed unblocked
                     self.assertNotIn("TEST-12 (blocked by", run.posted[1])
 
     def test_cut_off_issue_response_without_links_is_not_read_as_unblocked(self):
@@ -1973,10 +2023,11 @@ def duplicates_only(w):
 
 def final_week_mix(w):
     """Open sprint issues in every stage: review or testing (Review, ON_QA), in progress
-    or to do (In Progress, To Do, one unpointed), and a status law 07 does not name."""
+    or to do (In Progress, To Do, one unpointed), and a status no workflow of the three
+    projects has ("Testing")."""
     cur = sprint_value(14, "active")
     for key, status, sp in (("TEST-14", "Review", "2.0"), ("TEST-15", "ON_QA", "1.0"), ("TEST-16", "To Do", "2.0"),
-                            ("TEST-17", "Code Review", "1.0")):
+                            ("TEST-17", "Testing", "1.0")):
         w["sprint"][key] = block(key, status=status, fields=[f"customfield_10020: {cur}", f"customfield_10028: {sp}"])
 
 
@@ -2049,7 +2100,7 @@ class SharedPlanEquivalenceTest(unittest.TestCase):
         self.assertEqual(new.calls["parents"], ["(key in (FEAT-1, FEAT-2, FEAT-3, FEAT-4, FEAT-9)) ORDER BY key DESC"])
         # TEST-121 (its parent's row came from the gate) and TEST-300 (a release epic, in the
         # epic fields too) are both flagged; later keys of a project are shortened to the number.
-        self.assertIn("no Target Version for TEST-104, 107, 121, 300", new.posted[3])
+        self.assertIn("<https://redhat.atlassian.net/browse/TEST-121|TEST-121>, <https://redhat.atlassian.net/browse/TEST-300|TEST-300>: no Target Version", new.posted[3])
         # The decision 0024 epics stay their own query: another predicate, never partitioned.
         self.assertEqual((len(new.calls["epics"]), len(new.calls["field_epics"])), (1, 1))
         self.assertEqual((len(old.calls["epics"]), len(old.calls["field_epics"])), (1, 1))
@@ -2057,15 +2108,15 @@ class SharedPlanEquivalenceTest(unittest.TestCase):
 
     def test_each_release_and_check_keeps_its_own_scope(self):
         no_features = cached_run("development with only Duplicate features")
-        self.assertIn("✓ 0 of 0 feature(s) on track\n", no_features.posted[2] + "\n")  # no block check left out
+        self.assertIn("> 0 of 0 features on track\n", no_features.posted[2] + "\n")  # no block check left out
         self.assertNotIn("blocks", _left_out(no_features.posted))
         no_epics = cached_run("a release with no epics while the stories fetch fails")
-        self.assertIn("*9.2 release health*", no_epics.posted[2])  # needed no story: still posted
+        self.assertIn("9.2 release health ·", no_epics.posted[2])  # needed no story: still posted
         self.assertNotIn("9.2 release section", _left_out(no_epics.posted))
         self.assertIn("9.3 empty-epic check: epic issues not fetched (fetch: page 1: query_jira call failed",
                       _left_out(no_epics.posted))
         changed = cached_run("a parent changed after the gate read")
-        self.assertIn("no QA Contact, feature has none for TEST-104, 121", changed.posted[3])  # the current FEAT-20
+        self.assertIn("|TEST-121>: no Target Version, no QA Contact, feature has none", changed.posted[3])  # the current FEAT-20
 
     def test_the_features_fixture_serves_what_the_documented_query_matches(self):
         w, clause = world(14), "(resolution is EMPTY OR resolution not in (Duplicate, Obsolete))"
@@ -2085,7 +2136,7 @@ class SharedPlanEquivalenceTest(unittest.TestCase):
         for legacy in (False, True):  # both plans send it, and only Duplicate features: none to check
             run = cached_run("development with only Duplicate features", legacy=legacy)
             self.assertEqual(run.calls["features"][0], f"({release}) ORDER BY Rank ASC")
-            self.assertIn("✓ 0 of 0 feature(s) on track\n", run.posted[2] + "\n")
+            self.assertIn("> 0 of 0 features on track\n", run.posted[2] + "\n")
 
     def test_an_epic_block_candidate_reaches_the_release_reply(self):
         def epic_block(w):  # TEST-200 (FEAT-20's epic) is blocked; FEAT-30 (a feature) stays blocked too
@@ -2093,7 +2144,7 @@ class SharedPlanEquivalenceTest(unittest.TestCase):
             w["issue_links"]["TEST-200"] = issue_text("TEST-200", [("is blocked by", "BUG-88", "New")])
         new, _ = weekly(day(14, 2), 14, epic_block)
         self.assertIn("epic TEST-200 blocked by BUG-88", new[2])
-        self.assertIn("FEAT-30 (blocked by BUG-77)", new[2])
+        self.assertIn("|FEAT-30>: blocked by BUG-77", new[2])
         self.assertEqual(new, weekly_run(day(14, 2), 14, epic_block, legacy=True)[0].posted)
 
     def test_a_shortened_value_read_whole_on_its_retry_is_used(self):
@@ -2104,7 +2155,7 @@ class SharedPlanEquivalenceTest(unittest.TestCase):
                                                    "whole": "Labels: Parked, Blocked", **spec}}
         run, _ = weekly_run(day(14, 2), 14, lambda w: shortened(w, fail_first=True))
         self.assertIsNone(run.status)  # posted: the second read was whole
-        self.assertIn("TEST-13 (Blocked label, Parked)", run.posted[1])  # the whole labels, no stale omission
+        self.assertIn("|TEST-13>: Blocked label, Parked", run.posted[1])  # the whole labels, no stale omission
         self.assertNotIn("value shortened", "\n".join(run.posted))
         self.assertEqual(run.steps["whole values"]["detail"], 2)  # read, sent again once
         failed, _ = weekly_run(day(14, 2), 14, lambda w: shortened(w, fail=True))
@@ -2127,7 +2178,7 @@ class SharedPlanEquivalenceTest(unittest.TestCase):
 
     def test_two_release_filters_stay_apart(self):
         run, _ = weekly_run(day(15, 2), 15, two_releases)
-        self.assertIn("9.2 pencils-down sprint; 9.3 refinement", run.posted[0])
+        self.assertIn("9.2 pencils-down sprint · 9.3 refinement", run.posted[0])
         self.assertEqual(len(run.calls["epics"]), 1)  # one release epics fetch for both releases
         self.assertEqual(len(cached_run("two releases", legacy=True).calls["epics"]), 2)  # one per release before
         self.assertEqual(len(run.calls["stories"]), 1)  # one stories fetch for both releases
@@ -2223,7 +2274,7 @@ class IncompleteSprintEndTest(unittest.TestCase):
                               ("epic fields failed", lambda w: w["fail"].add("field_epics"))):
             with self.subTest(title):
                 run, _ = weekly_run(day(14, 2), 14, change)
-                self.assertTrue(run.posted[0].startswith(("🔴 Edge weekly health:", "🟡 Edge weekly health:")))
+                self.assertTrue(run.posted[0].startswith(("🔴 *Edge weekly health ·", "🟡 *Edge weekly health ·")))
                 self.assertIn("Left out:", run.posted[-1])
                 self.assertEqual((run.status, run.final_steps), (None, None))
 
@@ -2290,7 +2341,7 @@ class SharedFetchFailureTest(unittest.TestCase):
         self.assertIn(f"Epic Target Version and QA Contact checks: open-epic fetch incomplete ({error})",
                       _left_out(field.posted))
         self.assertNotIn("9.2 release section", _left_out(field.posted))
-        self.assertTrue(run.posted[1].startswith("*Sprint health: Test Sprint 14*"))
+        self.assertTrue(run.posted[1].startswith("*:dart: Sprint health · Test Sprint 14,"))
         self.assertEqual(len(run.calls["epics"]), 2)  # retried once
 
     def test_failed_stories_fetch(self):
@@ -2301,7 +2352,7 @@ class SharedFetchFailureTest(unittest.TestCase):
         # out, naming the failed fetch and its error.
         self.assertIn("9.3 empty-epic check: epic issues not fetched (fetch: page 1: query_jira call failed: "
                       "tool call failed)", _left_out(run.posted))
-        self.assertIn("*9.3 refinement*", run.posted[2])
+        self.assertIn("9.3 refinement ·", run.posted[2])
         old = weekly_run(day(15, 2), 15, lambda w: (two_releases(w), w["fail"].add("stories")), legacy=True)[0]
         self.assertEqual(run.posted, old.posted)
 
