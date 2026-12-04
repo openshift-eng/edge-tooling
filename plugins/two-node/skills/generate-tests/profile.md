@@ -15,7 +15,7 @@ need confirmation against the current repos before use.
 ## Traceability Convention (ADR 0025 draft)
 
 - **Ginkgo**: `Label("<TICKET>", "ac-<n>")` on the `It()` spec —
-  `g.It("should recover API after peer fencing [sig-node]", Label("ocpedge-3272", "ac-1"), func() {...})`.
+  `g.It("should recover API after peer fencing [sig-node]", Label("ocpedge-3272", "ac-1"), func() {...})` — a consolidated scenario covering several ACs lists them all: `Label("ocpedge-3272", "ac-1", "ac-2")`.
   Labels are machine-readable and `--label-filter=<ticket>` gives targeted
   runs. Titles carry intent BDD-style ("should ...") or "Verify that ...".
   Titles must NOT carry Fulfills text — tags are already crowded

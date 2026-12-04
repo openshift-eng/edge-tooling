@@ -20,11 +20,17 @@ confirmation before first real use.
 - **Ginkgo e2e in Go** — openshift-tests / origin `test/extended/` and
   openshift-tests-private, same as the TNF workload/API domain
 - **Traceability convention (ADR 0025 draft)**: `Label("<ticket>",
-  "ac-<n>")` on specs; titles BDD-style; the checker's Ginkgo extractor
-  applies unchanged
+  "ac-<n>")` on specs — a consolidated scenario covering several ACs
+  lists them all: `Label("ocpedge-3272", "ac-1", "ac-2")`; titles
+  BDD-style; the checker's Ginkgo extractor applies unchanged
 - **Deployment**: two-node-toolbox `config_sno.sh` for QE hosts;
   clusterbot with a SNO topology for CI (**unverified**: current
   clusterbot SNO provisioning path)
+- **GitHub repositories** (for the Step 1 PR-search fallback and
+  coverage deep-reads): `openshift/origin` for public extended tests,
+  `openshift/openshift-tests-private` for private ones — search the
+  repo matching where the feature's tests would land per the Framework
+  section above
 
 ## Topology
 

@@ -194,7 +194,7 @@ def _markers_from_labels(call_text):
     return markers
 
 
-SHELL_CHECK = re.compile(r'\b(pass|fail)\s+"([^"]+)"')
+SHELL_CHECK = re.compile(r'\b(pass|fail)\s+["\']([^"\']+)["\']')
 
 
 def extract_shell(path):
@@ -226,11 +226,17 @@ def extract_shell(path):
             manifest = json.load(mf)
         by_name = {t.name: t for t in tests}
         for name, entry in manifest.get("checks", {}).items():
+            ac = entry["ac"]
+            if not isinstance(ac, int):
+                raise ValueError(
+                    f"manifest AC for {name!r} is not an integer: {ac!r} — "
+                    "fractional values would silently misreport coverage")
             if name in by_name:
-                by_name[name].markers = [(str(entry["ticket"]).upper(), int(entry["ac"]))]
+                by_name[name].markers = [(str(entry["ticket"]).upper(), ac)]
             else:
                 # manifest names a check the script does not contain
-                tests.append(Test(name, "", [], [], manifest_path, 1, kind="shell-phantom"))
+                tests.append(Test(name, "", [], [(str(entry["ticket"]).upper(), ac)],
+                                  manifest_path, 1, kind="shell-phantom"))
     return tests
 
 
@@ -299,29 +305,32 @@ def check_c2_c7(report, tests):
             continue
         for ticket, ac in t.markers:
             by_marker.setdefault((ticket, ac), []).append(t)
-    # C7 duplicate suspects: same (ticket, ac) claimed by tests with similar names
+    # C7 duplicate suspects: same (ticket, ac) claimed by tests with similar
+    # names — only the tests forming a similar pair fail; an unrelated test
+    # claiming the same AC warns as intentional-sharing candidate
     for (ticket, ac), group in by_marker.items():
         if len(group) > 1:
-            names = [g.name.lower() for g in group]
-            if _similar(names):
-                for g in group:
+            members = _similar_members([g.name.lower() for g in group])
+            for idx, g in enumerate(group):
+                if idx in members:
                     report.fail(g, "C7", f"duplicate suspect: also claims {ticket} AC #{ac}")
-            else:
-                for g in group:
+                else:
                     report.warn(g, "C7", f"multiple tests claim {ticket} AC #{ac} — confirm intentional")
     return by_marker
 
 
-def _similar(names):
+def _similar_members(names):
+    """Return the set of indices belonging to any similar-name pair."""
     def tokens(n):
         return set(re.findall(r"[a-z0-9]+", n))
     toks = [tokens(n) for n in names]
+    members = set()
     for i in range(len(toks)):
         for j in range(i + 1, len(toks)):
             overlap = len(toks[i] & toks[j]) / max(1, len(toks[i] | toks[j]))
             if overlap > 0.4:
-                return True
-    return False
+                members.update((i, j))
+    return members
 
 
 TRANSITION = re.compile(
@@ -432,14 +441,20 @@ def main():
 
 
 def _iter_files(paths):
+    seen = set()
+    def yield_once(path):
+        canonical = os.path.realpath(path)
+        if canonical not in seen:
+            seen.add(canonical)
+            yield path
     for p in paths:
         if os.path.isfile(p):
-            yield p
+            yield from yield_once(p)
         elif os.path.isdir(p):
             for root, _dirs, files in os.walk(p):
                 for f in sorted(files):
                     if os.path.splitext(f)[1] in EXTRACTORS:
-                        yield os.path.join(root, f)
+                        yield from yield_once(os.path.join(root, f))
 
 
 if __name__ == "__main__":

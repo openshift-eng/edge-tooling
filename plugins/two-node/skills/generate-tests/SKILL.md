@@ -56,7 +56,7 @@ Walk the ticket's context **top-down**, not just its direct links:
 - Find GitHub PR links from linked tickets or the analyzed ticket
 - **If no PR links were found in Jira**, search GitHub as a fallback (the
   Jira development panel is often empty):
-  `gh pr list --repo <target-repo-per-profile> --search "<ticket-key>"`, and also
+  `gh pr list --repo <target-repo-per-profile> --state all --search "<ticket-key>"` (open PRs only is the default and misses merged implementations), and also
   search PR titles/bodies for the feature name. Record which PRs were found
   by which method
 - **Re-read the analyzed ticket's acceptance criteria after the walk**: ACs
@@ -146,8 +146,10 @@ test-case or coverage document (glob for `test-cases*.md`,
 `coverage*.md`). If one exists, **verify it actually covers this feature/ticket first** —
 check its title, ticket references, or coverage scope; an unrelated
 `COVERAGE.md` anywhere in the workspace must not capture this run's
-output. Then, **before writing to it**, check the document for unstaged
-edits and staged changes — stop and ask the user how to handle them;
+output. Then, **before writing to it**, check the document: (a) is it
+**untracked** (never committed)? Its content is unprotected by any
+staged/unstaged guard — stop and ask how to handle it; (b) does it have
+**unstaged edits or staged changes**? Stop and ask;
 the run must never sweep pre-existing document edits into its changes.
 (This check runs here, before the run's own edits exist, which is why
 the Step 5.1 guard excludes the coverage document.) Only then: **append
@@ -225,12 +227,18 @@ story under a *different* epic than the one walked — before declaring an AC
 a gap, search Jira for the AC's topic (e.g. its metric, command, or config
 key) to find cross-epic implementing stories and PRs.
 
-**No-scenarios completion**: if the gap analysis finds no missing
-scenarios — existing coverage is complete — the run is a **success**.
-Skip Steps 4 and 5 entirely (no branch, no test files, no validation)
-and complete the Step 6 summary with the coverage map and flagged gaps.
-Zero generated tests is a correct outcome, not a failure; only
-"files that should have parsed didn't" is a failure.
+**No-scenarios completion**: two distinct outcomes both skip Steps 4
+and 5 (no branch, no test files, no validation) and complete the Step 6
+summary with the coverage map —
+- **coverage complete**: the gap analysis found no missing scenarios —
+  the run is a clean success
+- **all gaps untestable or blocked**: gaps exist, but every candidate
+  scenario was rejected by the testability check or blocked — the run
+  completes, and the summary must say so explicitly: the untestable
+  gaps are findings to report (harness limitations, upstream blockers),
+  not silence
+Zero generated tests is a correct outcome in both cases, not a failure;
+only "files that should have parsed didn't" is a failure.
 
 ### Step 4: Create Test Files (framework and conventions per the profile)
 
@@ -299,7 +307,12 @@ Ask user for confirmation:
 
 1. Ask user for the target repository path on their system
 2. Navigate to the target repository
-3. Check current git status — stop and ask the user before proceeding
+3. Check current git status — including which branch is checked out:
+   the new branch is created from the **current HEAD**, so if the
+   repository is on an unrelated feature branch, confirm the base with
+   the user first (switch to the default branch, or name the intended
+   base) before creating the test branch. Then stop and ask the user
+   before proceeding
    if any condition holds. The guard covers test files, the helper and
    resource files Step 4 may extend, and any other file the run will
    modify — **except the coverage document, which Step 3 checks before
@@ -371,7 +384,9 @@ before reporting completion.
 - A lint-clean file can still fail the format check — run both
 - Doc-convention lint (per the profile's traceability convention — e.g.
   sig/feature tags in test titles for Ginkgo): exactly one traceability
-  marker per scenario, no duplicated marker blocks
+  marker block per scenario, which may claim multiple ACs when the
+  scenario covers them (e.g. Label("ticket", "ac-1", "ac-2"), as
+  consolidation produces), and no duplicated marker blocks
 - **Criteria check**: run the criteria checker over the touched files —
   resolve its path from the edge-tooling checkout *before* changing into
   the target repository (the relative path
@@ -429,12 +444,15 @@ case's status there (e.g., "Written (not run)") and record, per test: file,
 line, verification done (dry-run/lint/format check/behavioral repro), and
 verification still needed (real-host run). The coverage document is the
 single authority — the summary report must not be the only place the state
-lives. **Restage it** (`git add <coverage-document>`) only when Step 5 ran
-and its validation passed — the Step 5.3 staging happened before these
-writes, so the index would otherwise hold the pre-update version. When
-validation could not run or did not pass, or on the no-scenarios path
-(Step 5 skipped entirely), leave the document unstaged and say so in
-the summary — never stage a document the run's guards did not cover.
+lives. **Restage it** (`git add <coverage-document>`) only when the
+document lives **inside the target repository** *and* Step 5 ran and its
+validation passed — the Step 5.3 staging happened before these writes,
+so the index would otherwise hold the pre-update version. A document
+elsewhere in the workspace is not staged by this flow; note its
+location in the summary instead. When validation could not run or did
+not pass, or on the no-scenarios path (Step 5 skipped entirely), leave
+the document unstaged and say so — never stage a document the run's
+guards did not cover.
 
 **Emit knowledge candidates**: for every manual fix, validation surprise, or
 harness constraint discovered during the run, emit a candidate entry for the
