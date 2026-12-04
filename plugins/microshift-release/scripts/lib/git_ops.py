@@ -6,6 +6,8 @@ repo root). Subsequent calls fetch updates instead of re-cloning.
 """
 
 import base64
+import contextlib
+import fcntl
 import logging
 import os
 import re
@@ -85,6 +87,53 @@ def get_gh_username():
         )
     _gh_username = result.stdout.strip()
     return _gh_username
+
+
+def gh_identity():
+    """Classify the gh CLI authentication.
+
+    Returns:
+        ("user", login) for a user token, ("bot", None) for a GitHub App
+        installation token, or ("unknown", reason) when the lookup
+        failed for any other reason (network error, bad credentials,
+        gh missing).
+
+    A failed lookup is never treated as a bot: only the integration
+    identity error positively identifies an App installation, and
+    misclassifying a transient failure would push directly to the
+    upstream repository.
+    """
+    result = subprocess.run(
+        ["gh", "api", "user", "-q", ".login"],
+        capture_output=True, text=True,
+    )
+    if result.returncode == 0 and result.stdout.strip():
+        return "user", result.stdout.strip()
+    detail = (result.stderr.strip() or result.stdout.strip()
+              or f"exit {result.returncode}")
+    if "not accessible by integration" in detail.lower():
+        return "bot", None
+    return "unknown", detail
+
+
+@contextlib.contextmanager
+def clone_mutation_lock():
+    """Serialize branch mutations in the shared MicroShift clone.
+
+    Concurrent workers (threads in one executor run, or separate
+    processes) share a single clone; interleaved checkout/commit/push
+    sequences would commit and push one version's branch onto another's.
+    The flock is released automatically if the holder dies.
+    """
+    lock_path = os.path.join(_get_edge_tooling_root(), "_output",
+                             "microshift-clone.lock")
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    fh = open(lock_path, "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+    finally:
+        fh.close()
 
 
 def ensure_fork_remote():
@@ -177,12 +226,10 @@ def push_branch(branch):
         RuntimeError: On push failure or missing authentication.
     """
     repo_dir = ensure_microshift_repo()
-    try:
-        username = get_gh_username()
-    except RuntimeError:
-        username = None
+    identity, detail = gh_identity()
 
-    if username:
+    if identity == "user":
+        username = detail
         remote = ensure_fork_remote()
         result = subprocess.run(
             ["git", "push", remote, branch],
@@ -192,6 +239,13 @@ def push_branch(branch):
             raise RuntimeError(
                 f"git push to fork failed: {result.stderr.strip()}")
         return f"{username}:{branch}"
+
+    if identity != "bot":
+        # A transient gh failure is not a bot identity: refuse to push
+        # rather than push directly to the upstream repository.
+        raise RuntimeError(
+            f"Cannot determine the GitHub identity ({detail}); refusing "
+            "to push a release-testing branch")
 
     token = (os.environ.get("GH_TOKEN")
              or os.environ.get("GITHUB_TOKEN") or "").strip()

@@ -219,12 +219,18 @@ def get_build_info(version, release_type):
     matches = _parse_build_matches(html, brew_version)
 
     # Fallback: search Brew directly for older builds
+    search_html = ""
     if not matches:
         logger.info("NVR not on package page, searching Brew for %s...", brew_version)
         search_html = _search_brew(brew_version)
         matches = _parse_build_matches(search_html, brew_version)
 
     if not matches:
+        if not html and not search_html:
+            # Both lookups produced nothing — a connectivity failure,
+            # not a confirmed miss. None keeps the result unknown for
+            # callers that distinguish (e.g. the z-stream executor).
+            return {"found": None}
         return {"found": False}
 
     first_nvr, date_str, commit = matches[0]

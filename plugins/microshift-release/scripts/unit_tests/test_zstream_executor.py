@@ -21,7 +21,8 @@ from zstream_executor import (  # noqa: E402
     _preflight_cache_miss, active_versions, classify_validation,
     deadline_for, default_since, diagnose, extract_art_key,
     extract_qe_version, job_statuses_all_terminal, new_entry,
-    release_weekday, wait_for_ci, worker_count,
+    release_weekday, scenario_failure_details, supported_stream,
+    wait_for_ci, worker_count,
 )
 
 _IST = ZoneInfo("Asia/Kolkata")
@@ -287,6 +288,61 @@ class TestWorkerCount(unittest.TestCase):
     def test_explicit_request_is_honored(self):
         self.assertEqual(worker_count(1, 5), 1)   # serial
         self.assertEqual(worker_count(4, 2), 4)   # idle workers cost nothing
+
+
+class TestScenarioFailureDetails(unittest.TestCase):
+    @staticmethod
+    def _scen(jobs):
+        return {"jobs": jobs}
+
+    def test_failed_jobs_with_scenario_names(self):
+        scen = self._scen([
+            {"job": "e2e-aws-tests-release", "failed": 2,
+             "failed_scenarios": ["sigstore", "greenboot"]},
+            {"job": "e2e-aws-tests-release-arm", "failed": 0},
+            {"job": "e2e-aws-tests-bootc-release-el9", "failed": 1,
+             "failed_scenarios": ["iscsi"]},
+        ])
+        self.assertEqual(
+            scenario_failure_details(scen),
+            "e2e-aws-tests-release: sigstore, greenboot; "
+            "e2e-aws-tests-bootc-release-el9: iscsi")
+
+    def test_scenario_names_capped_at_three(self):
+        scen = self._scen([
+            {"job": "e2e-aws-tests-release", "failed": 5,
+             "failed_scenarios": ["a", "b", "c", "d", "e"]},
+        ])
+        self.assertEqual(
+            scenario_failure_details(scen),
+            "e2e-aws-tests-release: a, b, c (+2 more)")
+
+    def test_job_without_scenario_names(self):
+        scen = self._scen([{"job": "e2e-aws-tests-release", "failed": 1}])
+        self.assertEqual(scenario_failure_details(scen),
+                         "e2e-aws-tests-release")
+
+    def test_no_failures_or_garbage(self):
+        self.assertEqual(scenario_failure_details(
+            self._scen([{"job": "x", "failed": 0}])), "")
+        self.assertEqual(scenario_failure_details({}), "")
+        self.assertEqual(scenario_failure_details(None), "")
+
+
+class TestSupportedStream(unittest.TestCase):
+    def test_supported_streams(self):
+        for version in ("4.21.44", "4.22.24", "5.0.3", "5.1.0"):
+            self.assertTrue(supported_stream(version), version)
+
+    def test_pre_4_21_streams_are_excluded(self):
+        # Older streams release-test on Jenkins, not Prow.
+        for version in ("4.20.1", "4.19.12", "4.18.30", "4.16.5"):
+            self.assertFalse(supported_stream(version), version)
+
+    def test_garbage(self):
+        self.assertFalse(supported_stream(""))
+        self.assertFalse(supported_stream(None))
+        self.assertFalse(supported_stream("not-a-version"))
 
 
 class TestWaitForCi(unittest.TestCase):

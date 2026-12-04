@@ -94,7 +94,15 @@ def _jira_search(jql, fields="summary,status,resolution,labels", max_results=50,
                            page + 1, exc)
             return None
 
-        issues.extend(data.get("issues", []))
+        # A malformed page (not an object, or no issues list) must not
+        # be treated as a complete result: an explicit empty list is a
+        # valid final page, a missing field is a failure.
+        if not isinstance(data, dict) or not isinstance(data.get("issues"), list):
+            logger.warning("Jira search returned a malformed page %d; "
+                           "treating as a failure", page + 1)
+            return None
+
+        issues.extend(data["issues"])
 
         if data.get("isLast") is True:
             return issues

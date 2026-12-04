@@ -475,6 +475,30 @@ class TestJiraSearch(unittest.TestCase):
 
     @patch("lib.jira_client.requests.post")
     @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_malformed_page_returns_none(self, mock_post):
+        from lib.jira_client import _jira_search
+        for body in (
+            {"issues": "not-a-list"},          # issues not a list
+            {"isLast": True},                  # issues field missing
+            ["not", "an", "object"],           # page not an object
+        ):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.raise_for_status = MagicMock()
+            resp.json.return_value = body
+            mock_post.return_value = resp
+            with self.assertLogs("lib.jira_client", level="WARNING"):
+                self.assertIsNone(_jira_search("project = OCPBUGS"))
+
+    @patch("lib.jira_client.requests.post")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_explicit_empty_final_page_is_complete(self, mock_post):
+        from lib.jira_client import _jira_search
+        mock_post.return_value = self._page([], is_last=True)
+        self.assertEqual(_jira_search("project = OCPBUGS"), [])
+
+    @patch("lib.jira_client.requests.post")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
     def test_page_cap_returns_none(self, mock_post):
         from lib.jira_client import _jira_search
         # isLast never arrives: every page offers another cursor.

@@ -398,7 +398,10 @@ def run_rpm_checks(version_info, meta=None):
         ]
 
     if meta is not None:
-        meta["build_found"] = bool(build_info.get("found"))
+        found = build_info.get("found")
+        # Preserve None (lookup failure): only a completed lookup that
+        # found no match records False.
+        meta["build_found"] = None if found is None else bool(found)
         meta["build_nvr"] = build_info.get("nvr")
 
     def _run():

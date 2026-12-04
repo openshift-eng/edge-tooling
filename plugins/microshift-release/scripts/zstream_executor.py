@@ -179,6 +179,21 @@ def default_since(today):
     return today - timedelta(days=days_back)
 
 
+# Prow release testing supports 4.21+ only; older streams release-test
+# on Jenkins. A pre-4.21 ticket would otherwise sit inconclusive forever
+# (bootc checks do not apply below 4.19) until its deadline.
+_MIN_SUPPORTED_STREAM = (4, 21)
+
+
+def supported_stream(version):
+    """True when the stream can be release-tested on Prow (4.21+)."""
+    try:
+        parts = tuple(int(x) for x in version.split(".")[:2])
+    except (ValueError, AttributeError):
+        return False
+    return parts >= _MIN_SUPPORTED_STREAM
+
+
 def extract_qe_version(summary):
     """Extract the X.Y.Z version from a QE tracking ticket summary.
 
@@ -290,6 +305,27 @@ def diagnose(entry):
     if fails:
         return "builds exist but validation failed: " + ", ".join(fails)
     return "builds not validated in time"
+
+
+def scenario_failure_details(scen):
+    """Job and scenario names behind a failed scenario validation.
+
+    Builds the actionable detail for the test-failed notification:
+    each job with failures, plus up to three of its failed scenario
+    names, so a debugger knows where to look before opening the PR.
+    Returns "" when no per-job failures are present.
+    """
+    parts = []
+    for job in (scen or {}).get("jobs") or []:
+        if not isinstance(job, dict) or not job.get("failed"):
+            continue
+        names = job.get("failed_scenarios") or []
+        detail = ", ".join(names[:3])
+        if len(names) > 3:
+            detail += f" (+{len(names) - 3} more)"
+        parts.append(f"{job.get('job', '?')}: {detail}" if detail
+                     else job.get("job", "?"))
+    return "; ".join(parts)
 
 
 def _preflight_cache_miss(preflight_json):
@@ -417,6 +453,12 @@ def discover_tickets(since_date):
         version = extract_qe_version(fields.get("summary", ""))
         if not version:
             continue
+        if not supported_stream(version):
+            # Older streams release-test on Jenkins, not Prow: skip them
+            # instead of letting them sit inconclusive until a deadline.
+            logger.info("Skipping %s (%s): Prow release testing supports "
+                        "4.21+ only", version, issue.get("key", "?"))
+            continue
         tickets.append({
             "ushift_key": issue.get("key", ""),
             "version": version,
@@ -429,7 +471,13 @@ def discover_tickets(since_date):
 
 def _run_script(cmd, timeout=_SCRIPT_TIMEOUT):
     logger.info("$ %s", " ".join(cmd))
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        logger.warning("timed out after %ss: %s", timeout,
+                       " ".join(cmd)[:120])
+        return 124, "", "timed out"
     if proc.returncode != 0:
         logger.warning("exit %d: %s", proc.returncode,
                        proc.stderr.strip()[-500:])
@@ -464,13 +512,13 @@ def run_validation(version):
         return None
 
 
-def run_ci(action, version, execute):
+def run_ci(action, version, execute, timeout=None):
     """Run a run_ci-testing.sh action. Returns (rc, parsed_json_or_None)."""
     cmd = ["bash", str(SCRIPTS_DIR / "run_ci-testing.sh"), action, version,
            "--json"]
     if action in _MUTATING_CI_ACTIONS and execute:
         cmd.append("--execute")
-    rc, out, _ = _run_script(cmd)
+    rc, out, _ = _run_script(cmd, timeout=timeout or _SCRIPT_TIMEOUT)
     try:
         return rc, (json.loads(out) if out.strip() else None)
     except (json.JSONDecodeError, ValueError):
@@ -486,21 +534,39 @@ def wait_for_ci(version, poll_interval, timeout):
     """
     deadline = time.monotonic() + timeout
     while True:
-        rc, status_json = run_ci("status", version, execute=False)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        # Cap the status call by the remaining budget so a slow call
+        # cannot outlive it.
+        rc, status_json = run_ci("status", version, execute=False,
+                                 timeout=max(remaining, 1))
         if rc == 0 and job_statuses_all_terminal(status_json):
             return status_json
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return None
         logger.info("%s: CI jobs still running; next poll in %ss",
                     version, poll_interval)
-        time.sleep(poll_interval)
+        # Never sleep past the budget: return control to the reconciler
+        # rather than waiting or polling again.
+        time.sleep(min(poll_interval, remaining))
+
+
+# Notifications are delivered only by --execute runs; plan-only runs log
+# them instead, so a dry run can never post to the team channel.
+_DELIVER_NOTIFICATIONS = True
 
 
 def notify(text):
     """Post to Slack (#team-edge-notifications webhook).
 
-    Returns True when posted; when no webhook is configured the message
-    is logged instead (and callers should not record it as sent)."""
+    Returns True when posted; when no webhook is configured (or this is
+    a plan-only run) the message is logged instead, and callers should
+    not record it as sent."""
+    if not _DELIVER_NOTIFICATIONS:
+        logger.info("[dry run — not delivered] %s", text)
+        return False
     url = (os.environ.get("SLACK_WEBHOOK_URL_NOTIFICATIONS", "").strip()
            or os.environ.get("SLACK_WEBHOOK_URL", "").strip())
     if not url:
@@ -574,15 +640,20 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
         elif deadline_reached:
             # not ready (or broken) at the deadline — hand over, with the
             # diagnosis drawn from the validation we just ran.
-            notify_once(
-                entry, "deadline",
-                f"MicroShift {version}: builds are still not available "
-                f"(deadline {deadline:%A %Y-%m-%d %H:%M %Z} reached).\n"
-                f"Diagnosis: {diagnose(entry)}.\n"
-                f"Tracking: {entry['ushift_key']}"
-                + (f" / {entry['art_key']}" if entry.get("art_key") else "")
-                + ". Please take action — pipeline will not act further."
-            )
+            if not notify_once(
+                    entry, "deadline",
+                    f"MicroShift {version}: builds are still not available "
+                    f"(deadline {deadline:%A %Y-%m-%d %H:%M %Z} reached).\n"
+                    f"Diagnosis: {diagnose(entry)}.\n"
+                    f"Tracking: {entry['ushift_key']}"
+                    + (f" / {entry['art_key']}" if entry.get("art_key") else "")
+                    + ". Please take action — pipeline will not act further."):
+                # Delivery failed: keep the version active so the next run
+                # retries the handover (validation is read-only) instead of
+                # excluding it with its only notification undelivered.
+                logger.warning("%s: deadline handover not delivered; "
+                               "retrying on the next run", version)
+                return
             entry["status"] = NEEDS_HUMAN
             record_event(entry, "deadline breached → NEEDS_HUMAN")
             return
@@ -668,6 +739,15 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
             # already-existing PR reports {"status": "exists", "pr": {url}}.
             # The latter must be treated as success, or a run that lost its
             # state (e.g. an ephemeral Prow pod) would loop on create-pr.
+            if rc == 0 and (out or {}).get("status") == "completed":
+                # Durable completion record: a closed PR carrying the
+                # completion comment. A stateless run that rediscovers the
+                # Jira ticket must not recreate the PR and resubmit tests
+                # for an already-completed release.
+                entry["status"] = DONE
+                record_event(entry, "already completed (durable record: "
+                             + (out or {}).get("pr", {}).get("url", "closed PR") + ")")
+                return
             pr_url = ((out or {}).get("url")
                       or (out or {}).get("pr", {}).get("url"))
             if rc != 0 or not pr_url:
@@ -718,8 +798,9 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
                 logger.info("%s: CI jobs not all terminal "
                             "(dry-run: not waiting)", version)
                 return
-            if wait_for_ci(version, poll_interval,
-                           ci_deadline - time.monotonic()) is None:
+            status_json = wait_for_ci(version, poll_interval,
+                                      ci_deadline - time.monotonic())
+            if status_json is None:
                 notify_once(
                     entry, "error_ci_budget",
                     f"MicroShift {version}: CI jobs did not finish within "
@@ -730,21 +811,45 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
                                "resuming on the next run", version)
                 return
 
+        # Publishing requires every required job to have succeeded: an
+        # aborted or errored job is skipped by scenario validation and
+        # must not be published over. The terminal check above only
+        # stopped polling; this is the decision to publish.
+        unsuccessful = [
+            j.get("short_name") or j.get("job") or "?"
+            for j in (status_json or {}).get("jobs") or []
+            if isinstance(j, dict) and j.get("status") != "SUCCESS"
+        ]
+        if unsuccessful:
+            notify_once(
+                entry, "test_failed",
+                f"MicroShift {version}: release testing failed."
+                f"\nFailed: {', '.join(unsuccessful)} did not succeed."
+                f"\nPR: {entry['pr_url']}. Tracking: {entry['ushift_key']}. "
+                "Please debug — pipeline will not act further.")
+            entry["status"] = FAILED
+            record_event(entry, "jobs not successful → FAILED: "
+                         + ", ".join(unsuccessful))
+            return
+
         rc, scen = run_ci("scenarios", version, execute)
         if rc == 0:
             entry["status"] = PUBLISHING
             record_event(entry, "scenarios passed → PUBLISHING")
             # fall through to the publishing phase below
         else:
+            details = scenario_failure_details(scen)
             summary = (scen or {}).get("message", "scenario validation failed")
             notify_once(
                 entry, "test_failed",
-                f"MicroShift {version}: release testing failed ({summary}). "
-                f"PR: {entry['pr_url']}. Tracking: {entry['ushift_key']}. "
+                f"MicroShift {version}: release testing failed."
+                + (f"\nFailed: {details}." if details else f" ({summary})")
+                + f"\nPR: {entry['pr_url']}. Tracking: {entry['ushift_key']}. "
                 "Please debug — pipeline will not act further."
             )
             entry["status"] = FAILED
-            record_event(entry, f"test failure → FAILED ({summary})")
+            record_event(entry, f"test failure → FAILED ({summary})"
+                                   + (f" — {details}" if details else ""))
             return
 
     # --- Publishing phase ---------------------------------------------------
@@ -815,9 +920,15 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
 # ---------------------------------------------------------------------------
 
 def cmd_run(args):
+    global _DELIVER_NOTIFICATIONS
+    _DELIVER_NOTIFICATIONS = args.execute
+
     since = args.since or default_since(date.today()).isoformat()
-    state = load_state(args.state_file)
+    # Acquire the run lock before loading state: a run that loads before
+    # locking can reconcile from stale state and clobber a concurrent
+    # run's saved changes.
     lock = _acquire_lock(args.state_file)
+    state = load_state(args.state_file)
 
     try:
         tickets = discover_tickets(since)

@@ -4,12 +4,35 @@ import base64
 import os
 import sys
 import unittest
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from lib.git_ops import (  # noqa: E402
-    MICROSHIFT_REMOTE, _bot_push_env, _sanitize, pr_head_arg,
+    MICROSHIFT_REMOTE, _bot_push_env, _sanitize, gh_identity, pr_head_arg,
 )
+
+
+class TestGhIdentity(unittest.TestCase):
+    @patch("lib.git_ops.subprocess.run")
+    def test_user_token(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="knarra\n")
+        self.assertEqual(gh_identity(), ("user", "knarra"))
+
+    @patch("lib.git_ops.subprocess.run")
+    def test_app_installation_is_bot(self, mock_run):
+        mock_run.return_value = MagicMock(
+            returncode=1,
+            stderr="gh: Resource not accessible by integration (HTTP 403)\n")
+        self.assertEqual(gh_identity(), ("bot", None))
+
+    @patch("lib.git_ops.subprocess.run")
+    def test_transient_failure_is_unknown_not_bot(self, mock_run):
+        mock_run.return_value = MagicMock(
+            returncode=1, stderr="gh: Connection refused\n")
+        identity, detail = gh_identity()
+        self.assertEqual(identity, "unknown")
+        self.assertIn("Connection refused", detail)
 
 
 class TestPushTargetIsCredentialFree(unittest.TestCase):

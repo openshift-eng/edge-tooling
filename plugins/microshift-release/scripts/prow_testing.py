@@ -558,6 +558,68 @@ def cmd_preflight(args):
         sys.exit(1)
 
 
+def _completed_release_pr(pr_title, version):
+    """Durable completion record: a closed PR with our completion comment.
+
+    A stateless run that rediscovers the Jira ticket must not recreate
+    the PR and resubmit tests for an already-completed release.
+    """
+    closed = prow.find_release_testing_pr(pr_title, state="closed")
+    if not closed or isinstance(closed, list):
+        return None
+    view = subprocess.run(
+        ["gh", "pr", "view", str(closed["number"]),
+         "--repo", prow.GH_REPO,
+         "--json", "comments", "-q", '[.comments[].body] | join("\\n")'],
+        capture_output=True, text=True,
+    )
+    marker = f"Automated release testing for {version} completed"
+    if view.returncode == 0 and marker in view.stdout:
+        return closed
+    return None
+
+
+def _reusable_remote_branch(repo_dir, branch, version):
+    """Reuse a branch pushed by a prior failed attempt, if it is ours.
+
+    A prior attempt may have pushed the branch but failed to create the
+    PR; not reusing it would wedge create-pr (pushing a recreated
+    branch is a non-fast-forward). The branch is reused only after
+    verifying its tip commit is this version's empty commit. Returns
+    the gh --head argument, or None.
+    """
+    username = None
+    try:
+        username = git_ops.get_gh_username()
+    except RuntimeError:
+        pass
+    candidates = [("origin", None)]
+    if username:
+        candidates.append((f"https://github.com/{username}/microshift.git",
+                           username))
+    for remote_url, owner in candidates:
+        ls = subprocess.run(
+            ["git", "ls-remote", remote_url, f"refs/heads/{branch}"],
+            cwd=repo_dir, capture_output=True, text=True,
+        )
+        if ls.returncode != 0 or not ls.stdout.strip():
+            continue
+        subprocess.run(
+            ["git", "fetch", "--quiet", remote_url, branch],
+            cwd=repo_dir, capture_output=True, text=True, check=True,
+        )
+        subj = subprocess.run(
+            ["git", "log", "-1", "--format=%s", "FETCH_HEAD"],
+            cwd=repo_dir, capture_output=True, text=True,
+        )
+        if subj.returncode == 0 and \
+                subj.stdout.strip() == f"Release testing for {version}":
+            if owner:
+                return f"{owner}:{branch}"
+            return branch
+    return None
+
+
 def cmd_create_pr(args):
     """Create a draft PR with an empty commit for release testing."""
     v = prow.parse_version(args.version)
@@ -584,12 +646,21 @@ def cmd_create_pr(args):
         }))
         sys.exit(1)
 
+    completed = _completed_release_pr(v["pr_title"], v["version"])
+    if completed:
+        print(json.dumps({
+            "action": "create-pr",
+            "status": "completed",
+            "pr": completed,
+            "message": (f"Release testing for {v['version']} already "
+                        f"completed (PR #{completed['number']})."),
+        }))
+        return
+
     head_branch = f"release-testing-{v['version']}"
 
-    try:
-        gh_username = git_ops.get_gh_username()
-    except RuntimeError:
-        gh_username = None  # bot identity: same-repo branch, no fork
+    identity, detail = git_ops.gh_identity()
+    gh_username = detail if identity == "user" else None
 
     if not args.execute:
         print(json.dumps({
@@ -610,28 +681,39 @@ def cmd_create_pr(args):
     repo_dir = git_ops.ensure_microshift_repo()
     git_ops.fetch_branch(v["branch"])
 
-    logger.info("Creating branch %s from origin/%s...", head_branch, v["branch"])
-    subprocess.run(
-        ["git", "checkout", "-b", head_branch, f"origin/{v['branch']}"],
-        cwd=repo_dir, capture_output=True, text=True, check=True,
-    )
+    # One lock across checkout/commit/push: concurrent workers share the
+    # clone, and interleaved checkouts would push the wrong version's
+    # branch.
+    with git_ops.clone_mutation_lock():
+        head_arg = _reusable_remote_branch(repo_dir, head_branch, v["version"])
+        if head_arg:
+            logger.info("Reusing existing remote branch %s", head_arg)
+        else:
+            logger.info("Creating branch %s from origin/%s...",
+                        head_branch, v["branch"])
+            subprocess.run(
+                ["git", "checkout", "-B", head_branch,
+                 f"origin/{v['branch']}"],
+                cwd=repo_dir, capture_output=True, text=True, check=True,
+            )
 
-    logger.info("Creating empty commit...")
-    subprocess.run(
-        ["git", "commit", "--allow-empty", "-m", f"Release testing for {v['version']}"],
-        cwd=repo_dir, capture_output=True, text=True, check=True,
-    )
+            logger.info("Creating empty commit...")
+            subprocess.run(
+                ["git", "commit", "--allow-empty",
+                 "-m", f"Release testing for {v['version']}"],
+                cwd=repo_dir, capture_output=True, text=True, check=True,
+            )
 
-    logger.info("Pushing %s...", head_branch)
-    try:
-        head_arg = git_ops.push_branch(head_branch)
-    except RuntimeError as exc:
-        print(json.dumps({
-            "action": "create-pr",
-            "status": "error",
-            "message": str(exc),
-        }))
-        sys.exit(1)
+            logger.info("Pushing %s...", head_branch)
+            try:
+                head_arg = git_ops.push_branch(head_branch)
+            except RuntimeError as exc:
+                print(json.dumps({
+                    "action": "create-pr",
+                    "status": "error",
+                    "message": str(exc),
+                }))
+                sys.exit(1)
 
     logger.info("Creating draft PR...")
     body = (
@@ -670,14 +752,27 @@ def cmd_create_pr(args):
 _CACHE_JOBS = ["e2e-aws-tests-cache", "e2e-aws-tests-cache-arm"]
 
 
+_MARKER_READ_ERROR = "marker-read-error"  # sentinel: the read itself failed
+
+
 def _cache_last_marker(cache_base):
-    """Read a build-cache 'last' marker, or None when absent/unreadable."""
+    """Read a build-cache 'last' marker.
+
+    Returns the marker value, None when the marker is confirmed absent
+    (key not found), or _MARKER_READ_ERROR when the read itself failed
+    (e.g. access denied) — the caller must not treat that as an absent
+    marker.
+    """
     result = subprocess.run(
         ["aws", "s3", "cp", f"{cache_base}/last", "-"],
         capture_output=True, text=True,
     )
     if result.returncode != 0:
-        return None
+        err = (result.stderr or "").lower()
+        if ("404" in err or "nosuchkey" in err or "not found" in err
+                or "keydoesnotexist" in err):
+            return None
+        return _MARKER_READ_ERROR
     return result.stdout.strip() or None
 
 
@@ -735,6 +830,13 @@ def cmd_refresh_cache(args):
     for arch in _BUILD_CACHE_ARCHES:
         base = f"{prow.S3_BUILD_CACHE}/release-{v['minor']}/{arch}"
         current = _cache_last_marker(base)
+        if current is _MARKER_READ_ERROR:
+            # The read failed (e.g. access denied): skipping deletion
+            # here would report a refresh that never happened.
+            failed_archs.append(arch)
+            cache_log.append(f"{arch}: could not read the 'last' marker "
+                             "(aws error); refresh aborted for this arch")
+            continue
         if current == build_id:
             # Already deleted and repointed by a previous attempt (or
             # the cache job already set it): repeating dellast would
@@ -994,6 +1096,30 @@ def cmd_complete(args):
             return state_result.stdout.strip()
         return ""
 
+    def _head_branch_exists():
+        # A close can succeed while the branch deletion fails; the
+        # completion is only complete when the head branch is gone.
+        owner = subprocess.run(
+            ["gh", "pr", "view", str(pr["number"]), "--repo", prow.GH_REPO,
+             "--json", "headRepositoryOwner,headRefName",
+             "-q", ".headRepositoryOwner.login + \"/\" + .headRefName"],
+            capture_output=True, text=True,
+        )
+        if owner.returncode != 0 or not owner.stdout.strip():
+            return False  # cannot determine: assume gone
+        ref = (f"repos/{owner.stdout.strip()}"
+               f"/git/refs/heads/{head_branch}")
+        check = subprocess.run(["gh", "api", ref],
+                               capture_output=True, text=True)
+        if check.returncode != 0:
+            return False  # branch absent
+        delete = subprocess.run(
+            ["gh", "api", "-X", "DELETE", ref],
+            capture_output=True, text=True)
+        recheck = subprocess.run(["gh", "api", ref],
+                                 capture_output=True, text=True)
+        return recheck.returncode == 0
+
     if _pr_state() == "CLOSED":
         # A previous attempt (or a human) already closed it.
         logger.info("PR #%s is already closed; skipping close", pr["number"])
@@ -1017,6 +1143,15 @@ def cmd_complete(args):
                 "message": f"gh pr close failed: {close_result.stderr.strip()}",
             }))
             sys.exit(1)
+
+    if _head_branch_exists():
+        print(json.dumps({
+            "action": "complete",
+            "status": "error",
+            "message": (f"PR #{pr['number']} is closed but branch "
+                        f"{head_branch} could not be deleted."),
+        }))
+        sys.exit(1)
 
     print(json.dumps({
         "action": "complete",
