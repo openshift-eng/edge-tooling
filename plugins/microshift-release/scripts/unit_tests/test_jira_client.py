@@ -5,6 +5,8 @@ import os
 import unittest
 from unittest.mock import patch, MagicMock
 
+import requests
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from lib.jira_client import (  # noqa: E402
@@ -407,22 +409,82 @@ class TestFindMicroshiftComponentCves(unittest.TestCase):
 
 class TestJiraSearch(unittest.TestCase):
 
+    @staticmethod
+    def _page(issues, is_last, token=None):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = MagicMock()
+        body = {"issues": issues, "isLast": is_last}
+        if token:
+            body["nextPageToken"] = token
+        resp.json.return_value = body
+        return resp
+
     @patch("lib.jira_client.requests.post")
     @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
-    def test_pagination_warning(self, mock_post):
+    def test_single_page(self, mock_post):
         from lib.jira_client import _jira_search
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.json.return_value = {
-            "issues": [_mock_issue("OCPBUGS-1", "bug", "New")] * 50,
-            "total": 120,
-        }
-        mock_post.return_value = mock_resp
-        with self.assertLogs("lib.jira_client", level="WARNING") as cm:
+        issues = [_mock_issue("OCPBUGS-1", "bug", "New")]
+        mock_post.return_value = self._page(issues, is_last=True)
+        result = _jira_search("project = OCPBUGS")
+        self.assertEqual(result, issues)
+        self.assertEqual(mock_post.call_count, 1)
+
+    @patch("lib.jira_client.requests.post")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_follows_next_page_token_until_is_last(self, mock_post):
+        from lib.jira_client import _jira_search
+        page1 = [_mock_issue("OCPBUGS-1", "bug", "New")]
+        page2 = [_mock_issue("OCPBUGS-2", "bug", "New")]
+        mock_post.side_effect = [
+            self._page(page1, is_last=False, token="cursor-1"),
+            self._page(page2, is_last=True),
+        ]
+        result = _jira_search("project = OCPBUGS")
+        self.assertEqual(result, page1 + page2)
+        # The second request must carry the cursor.
+        self.assertEqual(
+            mock_post.call_args_list[1].kwargs["json"]["nextPageToken"],
+            "cursor-1")
+
+    @patch("lib.jira_client.requests.post")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_later_page_failure_returns_none(self, mock_post):
+        from lib.jira_client import _jira_search
+        failing = MagicMock()
+        failing.status_code = 500
+        failing.raise_for_status.side_effect = requests.HTTPError("500")
+        mock_post.side_effect = [
+            self._page([_mock_issue("OCPBUGS-1", "bug", "New")],
+                       is_last=False, token="cursor-1"),
+            failing,
+        ]
+        with self.assertLogs("lib.jira_client", level="WARNING"):
             result = _jira_search("project = OCPBUGS")
-        self.assertEqual(len(result), 50)
-        self.assertTrue(any("120" in msg for msg in cm.output))
+        self.assertIsNone(result)
+
+    @patch("lib.jira_client.requests.post")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_missing_token_with_is_last_false_returns_none(self, mock_post):
+        from lib.jira_client import _jira_search
+        mock_post.return_value = self._page(
+            [_mock_issue("OCPBUGS-1", "bug", "New")], is_last=False)
+        with self.assertLogs("lib.jira_client", level="WARNING"):
+            result = _jira_search("project = OCPBUGS")
+        self.assertIsNone(result)
+
+    @patch("lib.jira_client.requests.post")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_page_cap_returns_none(self, mock_post):
+        from lib.jira_client import _jira_search
+        # isLast never arrives: every page offers another cursor.
+        page = self._page([_mock_issue("OCPBUGS-1", "bug", "New")],
+                          is_last=False, token="cursor")
+        mock_post.return_value = page
+        with self.assertLogs("lib.jira_client", level="WARNING"):
+            result = _jira_search("project = OCPBUGS", max_pages=3)
+        self.assertIsNone(result)
+        self.assertEqual(mock_post.call_count, 3)
 
     @patch("lib.jira_client.requests.post")
     @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})

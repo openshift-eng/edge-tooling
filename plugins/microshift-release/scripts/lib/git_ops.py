@@ -5,6 +5,7 @@ the repo is cloned into _output/microshift (relative to the edge-tooling
 repo root). Subsequent calls fetch updates instead of re-cloning.
 """
 
+import base64
 import logging
 import os
 import re
@@ -130,9 +131,6 @@ def get_repo_root():
     return ensure_microshift_repo()
 
 
-_BOT_REMOTE = "release-bot-origin"
-
-
 def _sanitize(text, token):
     """Strip an embedded credential from git output before it is logged."""
     return text.replace(token, "***") if token else text
@@ -143,15 +141,34 @@ def pr_head_arg(username, branch):
     return f"{username}:{branch}" if username else branch
 
 
+def _bot_push_env(token):
+    """Git environment authenticating a bot push via an HTTP header.
+
+    The token is passed through git's environment-based configuration
+    (``GIT_CONFIG_*``, git >= 2.31) as an ``http.extraheader`` basic
+    credential — the documented GitHub App mechanism. It therefore never
+    appears in process arguments, in the repository's ``.git/config``,
+    or in exception text, and the push target stays a clean,
+    credential-free URL.
+    """
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    return dict(
+        os.environ,
+        GIT_CONFIG_COUNT="1",
+        GIT_CONFIG_KEY_0="http.extraheader",
+        GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {basic}",
+    )
+
+
 def push_branch(branch):
     """Push a release-testing branch and return the gh ``--head`` value.
 
     Humans push to their fork (``username:branch``). Bots — GitHub App
     installation tokens — have no ``gh api user`` identity and cannot
-    own forks, so the branch is pushed directly to openshift/microshift
-    over a temporary x-access-token remote, the same pattern as the
-    MicroShift auto-rebase automation; the PR then uses the same-repo
-    branch. The credential-bearing remote is always removed afterwards.
+    own forks, so the branch is pushed directly to openshift/microshift,
+    authenticated via the environment (see ``_bot_push_env``); the PR
+    then uses the same-repo branch, the same approach as the MicroShift
+    auto-rebase automation.
 
     Returns:
         str: the ``--head`` argument for ``gh pr create``.
@@ -183,31 +200,15 @@ def push_branch(branch):
             "Not authenticated as a user and GH_TOKEN/GITHUB_TOKEN is not "
             "set; cannot push a release-testing branch")
 
-    repo_path = MICROSHIFT_REMOTE.removeprefix("https://")
-    bot_url = f"https://x-access-token:{token}@{repo_path}"
-    try:
-        subprocess.run(
-            ["git", "remote", "remove", _BOT_REMOTE],
-            cwd=repo_dir, capture_output=True, text=True,
-        )
-        subprocess.run(
-            ["git", "remote", "add", _BOT_REMOTE, bot_url],
-            cwd=repo_dir, capture_output=True, text=True, check=True,
-        )
-        result = subprocess.run(
-            ["git", "push", _BOT_REMOTE, branch],
-            cwd=repo_dir, capture_output=True, text=True,
-        )
-        if result.returncode != 0:
-            raise RuntimeError("git push to the repository failed: "
-                               + _sanitize(result.stderr, token))
-        return branch
-    finally:
-        # Remove the credential-bearing remote whatever happened.
-        subprocess.run(
-            ["git", "remote", "remove", _BOT_REMOTE],
-            cwd=repo_dir, capture_output=True, text=True,
-        )
+    result = subprocess.run(
+        ["git", "push", MICROSHIFT_REMOTE, branch],
+        cwd=repo_dir, capture_output=True, text=True,
+        env=_bot_push_env(token),
+    )
+    if result.returncode != 0:
+        raise RuntimeError("git push to the repository failed: "
+                           + _sanitize(result.stderr, token))
+    return branch
 
 
 def list_release_branches():

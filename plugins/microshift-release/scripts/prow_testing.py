@@ -670,14 +670,30 @@ def cmd_create_pr(args):
 _CACHE_JOBS = ["e2e-aws-tests-cache", "e2e-aws-tests-cache-arm"]
 
 
+def _cache_last_marker(cache_base):
+    """Read a build-cache 'last' marker, or None when absent/unreadable."""
+    result = subprocess.run(
+        ["aws", "s3", "cp", f"{cache_base}/last", "-"],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
+
+
 def cmd_refresh_cache(args):
     """Clear the stale build-cache entry and retrigger the cache jobs.
 
     Follows the manual procedure: run ``manage_build_cache.sh dellast``
-    from the MicroShift repo for both architectures — it deletes the
-    data the 'last' marker points at and repoints 'last' to the current
-    version's Brew build — then post the /test cache-job comments on the
-    release-testing PR so the cache is rebuilt from current tags.
+    from the MicroShift repo — it deletes the data the 'last' marker
+    points at and repoints 'last' to the current version's Brew build —
+    then post the /test cache-job comments on the release-testing PR so
+    the cache is rebuilt from current tags. Idempotent per
+    architecture: an arch whose 'last' already points at this build (a
+    previous attempt, or the cache job itself) is skipped, so a retry
+    resumes the unfinished arch without repeating — and re-deleting — a
+    successful deletion. A failed deletion fails the command, naming
+    the affected architecture, before any /test comments are posted.
     """
     v = prow.parse_version(args.version)
     pr = _require_pr(v)
@@ -715,7 +731,23 @@ def cmd_refresh_cache(args):
                AWS_BUCKET_NAME=prow.S3_BUILD_CACHE.removeprefix("s3://"))
 
     cache_log = []
+    failed_archs = []
     for arch in _BUILD_CACHE_ARCHES:
+        base = f"{prow.S3_BUILD_CACHE}/release-{v['minor']}/{arch}"
+        current = _cache_last_marker(base)
+        if current == build_id:
+            # Already deleted and repointed by a previous attempt (or
+            # the cache job already set it): repeating dellast would
+            # delete the current, correct data.
+            cache_log.append(f"{arch}: 'last' already points at "
+                             f"{build_id}; nothing to delete")
+            continue
+        if current is None:
+            # No marker at all: nothing to delete, and the retriggered
+            # cache job creates it.
+            cache_log.append(f"{arch}: no 'last' marker; the cache job "
+                             "will create it")
+            continue
         cmd = ["bash", script, "dellast",
                "-b", v["branch"], "-t", build_id, "-a", arch]
         if not args.execute:
@@ -724,11 +756,25 @@ def cmd_refresh_cache(args):
         result = subprocess.run(cmd, capture_output=True, text=True,
                                 cwd=repo_dir, env=env)
         if result.returncode == 0:
-            cache_log.append(f"{arch}: stale entry deleted, "
-                             f"last -> {build_id}")
+            cache_log.append(f"{arch}: stale entry deleted (was "
+                             f"{current}), last -> {build_id}")
         else:
+            failed_archs.append(arch)
             cache_log.append(f"{arch}: dellast failed: "
                              f"{result.stderr.strip()[-200:]}")
+
+    if failed_archs:
+        # The cache for these architectures was not repaired: do not
+        # post /test comments or report a refresh.
+        print(json.dumps({
+            "action": "refresh-cache",
+            "status": "error",
+            "message": ("build-cache deletion failed for: "
+                        + ", ".join(failed_archs)),
+            "build_id": build_id,
+            "cache": cache_log,
+        }))
+        sys.exit(1)
 
     comment_body = "\n".join(f"/test {job}" for job in _CACHE_JOBS)
 
@@ -865,9 +911,42 @@ def cmd_status(args):
 
 
 def cmd_complete(args):
-    """Post completion comment, close PR, and delete branch."""
+    """Post completion comment, close PR, and delete branch (idempotent).
+
+    Retries after a partially-successful completion are tolerated: a PR
+    that is already closed is reported as completed, and a close that
+    raced with another attempt is re-checked before failing.
+    """
     v = prow.parse_version(args.version)
-    pr = _require_pr(v)
+    pr = prow.find_release_testing_pr(v["pr_title"])
+    if pr is None:
+        # A retry whose close already succeeded: the PR is no longer
+        # open. Treat an already-closed matching PR as completed.
+        closed = prow.find_release_testing_pr(v["pr_title"], state="closed")
+        if closed and not isinstance(closed, list):
+            print(json.dumps({
+                "action": "complete",
+                "status": "completed",
+                "pr_number": closed["number"],
+                "url": closed["url"],
+                "message": (f"PR #{closed['number']} is already closed — "
+                            "completion already done."),
+            }))
+            return
+        print(json.dumps({
+            "action": "error",
+            "message": (f"No release testing PR found for {v['version']} "
+                        "(open or closed). Run 'create-pr' to create one "
+                        "first."),
+        }))
+        sys.exit(1)
+    if isinstance(pr, list):
+        print(json.dumps({
+            "action": "error",
+            "message": "Multiple matching PRs found.",
+            "prs": pr,
+        }))
+        sys.exit(1)
     head_branch = f"release-testing-{v['version']}"
     comment_body = (
         f"Automated release testing for {v['version']} completed. "
@@ -905,22 +984,39 @@ def cmd_complete(args):
         }))
         sys.exit(1)
 
-    logger.info("Closing PR #%s and deleting branch %s...", pr["number"], head_branch)
-    close_result = subprocess.run(
-        [
-            "gh", "pr", "close", str(pr["number"]),
-            "--repo", prow.GH_REPO,
-            "--delete-branch",
-        ],
-        capture_output=True, text=True,
-    )
-    if close_result.returncode != 0:
-        print(json.dumps({
-            "action": "complete",
-            "status": "error",
-            "message": f"gh pr close failed: {close_result.stderr.strip()}",
-        }))
-        sys.exit(1)
+    def _pr_state():
+        state_result = subprocess.run(
+            ["gh", "pr", "view", str(pr["number"]),
+             "--repo", prow.GH_REPO, "--json", "state", "-q", ".state"],
+            capture_output=True, text=True,
+        )
+        if state_result.returncode == 0:
+            return state_result.stdout.strip()
+        return ""
+
+    if _pr_state() == "CLOSED":
+        # A previous attempt (or a human) already closed it.
+        logger.info("PR #%s is already closed; skipping close", pr["number"])
+    else:
+        logger.info("Closing PR #%s and deleting branch %s...",
+                    pr["number"], head_branch)
+        close_result = subprocess.run(
+            [
+                "gh", "pr", "close", str(pr["number"]),
+                "--repo", prow.GH_REPO,
+                "--delete-branch",
+            ],
+            capture_output=True, text=True,
+        )
+        if close_result.returncode != 0 and _pr_state() != "CLOSED":
+            # Tolerate a close that raced with another attempt: if the
+            # PR is now closed, the outcome is what we wanted.
+            print(json.dumps({
+                "action": "complete",
+                "status": "error",
+                "message": f"gh pr close failed: {close_result.stderr.strip()}",
+            }))
+            sys.exit(1)
 
     print(json.dumps({
         "action": "complete",
@@ -983,6 +1079,10 @@ def cmd_download(args):
         }))
         return
 
+    # Each attempt starts clean: leftovers from a previous, possibly
+    # partial attempt must not leak into this attempt's upload archive.
+    if os.path.isdir(download_dir):
+        shutil.rmtree(download_dir)
     os.makedirs(download_dir, exist_ok=True)
 
     results = []

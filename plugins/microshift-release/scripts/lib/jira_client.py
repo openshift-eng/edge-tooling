@@ -40,8 +40,21 @@ def _get_auth():
     return (user, token)
 
 
-def _jira_search(jql, fields="summary,status,resolution,labels", max_results=50):
-    """Run a JQL search against Jira Cloud.
+def _jira_search(jql, fields="summary,status,resolution,labels", max_results=50,
+                 max_pages=20):
+    """Run a JQL search against Jira Cloud, following pagination.
+
+    Uses the cursor-based ``/search/jql`` endpoint: pages are fetched
+    until ``isLast`` is true, so the result set is always complete. A
+    failing later page, an incomplete pagination response (``isLast``
+    false without a ``nextPageToken``), or exceeding ``max_pages``
+    returns None — partial results are never reported as complete.
+
+    Args:
+        jql: JQL query string.
+        fields: Comma-separated Jira fields to request.
+        max_results: Page size.
+        max_pages: Safety cap on the number of pages fetched.
 
     Returns:
         list[dict] of issues, or None on failure.
@@ -50,32 +63,54 @@ def _jira_search(jql, fields="summary,status,resolution,labels", max_results=50)
     if auth is None:
         return None
 
-    try:
-        resp = requests.post(
-            f"{_JIRA_API}/search/jql",
-            json={
-                "jql": jql,
-                "fields": fields.split(","),
-                "maxResults": max_results,
-            },
-            auth=auth,
-            headers={"Content-Type": "application/json"},
-            timeout=30,
-        )
-        if resp.status_code == 401:
-            logger.warning("Jira auth failed (HTTP 401) — check JIRA_API_TOKEN")
+    issues = []
+    token = None
+    for page in range(max_pages):
+        body = {
+            "jql": jql,
+            "fields": fields.split(","),
+            "maxResults": max_results,
+        }
+        if token:
+            body["nextPageToken"] = token
+        try:
+            resp = requests.post(
+                f"{_JIRA_API}/search/jql",
+                json=body,
+                auth=auth,
+                headers={"Content-Type": "application/json"},
+                timeout=30,
+            )
+            if resp.status_code == 401:
+                logger.warning("Jira auth failed (HTTP 401) — check JIRA_API_TOKEN")
+                return None
+            resp.raise_for_status()
+            data = resp.json()
+        except requests.RequestException as exc:
+            logger.warning("Jira search failed (page %d): %s", page + 1, exc)
             return None
-        resp.raise_for_status()
-        data = resp.json()
-        issues = data.get("issues", [])
-        total = data.get("total", len(issues))
-        if total > max_results:
-            logger.warning("Jira search returned %d of %d results — "
-                           "some may be missing", len(issues), total)
-        return issues
-    except requests.RequestException as exc:
-        logger.warning("Jira search failed: %s", exc)
-        return None
+        except ValueError as exc:
+            logger.warning("Jira search returned non-JSON (page %d): %s",
+                           page + 1, exc)
+            return None
+
+        issues.extend(data.get("issues", []))
+
+        if data.get("isLast") is True:
+            return issues
+        token = data.get("nextPageToken")
+        if not token:
+            logger.warning(
+                "Jira search pagination incomplete: no nextPageToken after "
+                "page %d (%d issues fetched); treating as a failure",
+                page + 1, len(issues))
+            return None
+
+    logger.warning(
+        "Jira search exceeded %d pages (%d issues fetched); treating as a "
+        "failure rather than returning partial results",
+        max_pages, len(issues))
+    return None
 
 
 def search_jql(jql, fields="summary,status,resolution,labels", max_results=50):
@@ -87,8 +122,8 @@ def search_jql(jql, fields="summary,status,resolution,labels", max_results=50):
     Args:
         jql: JQL query string.
         fields: Comma-separated Jira fields to request.
-        max_results: Page size (a truncation warning is logged if the
-            result set is larger).
+        max_results: Page size; all pages are fetched, so the returned
+            result set is complete (or the call fails).
 
     Returns:
         list[dict] of issues, or None on failure / missing credentials.

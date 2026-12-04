@@ -457,7 +457,13 @@ def run_bootc_checks(version_info, meta=None):
     logger.info("Fetching shipment MR for %s...", version)
     shipment = artifacts.fetch_shipment_mr(version)
     if meta is not None:
-        meta["shipment_found"] = bool(shipment.get("found"))
+        if shipment.get("skipped"):
+            # A skipped lookup is not a missing shipment: keep None so
+            # consumers can distinguish "not checked" from "searched and
+            # absent".
+            meta["shipment_found"] = None
+        else:
+            meta["shipment_found"] = bool(shipment.get("found"))
 
     _SHIPMENT_DEPENDENT = {"bootc_shipment_mr", "bootc_shipment_yaml_count",
                            "bootc_shipment_xy0_type", "bootc_shipment_xy0_release_notes",

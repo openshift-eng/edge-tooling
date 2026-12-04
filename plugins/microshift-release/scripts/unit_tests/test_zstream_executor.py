@@ -188,7 +188,11 @@ class TestClassifyValidation(unittest.TestCase):
         self.assertEqual(classify_validation(out), "failed")
 
     def test_vpn_down_is_inconclusive(self):
-        out = _validation(vpn_ok=False,
+        # The producer's combined VPN-down flags: it cannot query Brew,
+        # so it reports build_found=False alongside vpn_ok=False. That
+        # combination must be inconclusive, not "not built yet".
+        out = _validation(vpn_ok=False, build_found=False,
+                          shipment_found=False,
                           rpm=[{"check": "rpm_packages_list", "status": "WARN"}])
         self.assertEqual(classify_validation(out), "inconclusive")
 
@@ -211,6 +215,11 @@ class TestClassifyValidation(unittest.TestCase):
 
 
 class TestDiagnose(unittest.TestCase):
+    def test_vpn_down_reports_connectivity_not_missing_build(self):
+        entry = {"last_validation": {"vpn_ok": False, "build_found": False}}
+        self.assertIn("unreachable", diagnose(entry))
+        self.assertNotIn("ART", diagnose(entry))
+
     def test_no_build(self):
         entry = {"last_validation": {"build_found": False}}
         self.assertIn("no Brew build", diagnose(entry))

@@ -1,12 +1,25 @@
 """Unit tests for git_ops pure helpers (bot vs fork PR-head selection)."""
 
+import base64
 import os
 import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from lib.git_ops import _sanitize, pr_head_arg  # noqa: E402
+from lib.git_ops import (  # noqa: E402
+    MICROSHIFT_REMOTE, _bot_push_env, _sanitize, pr_head_arg,
+)
+
+
+class TestPushTargetIsCredentialFree(unittest.TestCase):
+    def test_remote_url_has_no_userinfo(self):
+        # The bot push target must stay a clean URL: the credential
+        # travels in the GIT_CONFIG environment, never in the URL that
+        # appears in process arguments, .git/config, or exceptions.
+        self.assertTrue(MICROSHIFT_REMOTE.startswith("https://github.com/"))
+        self.assertNotIn("@", MICROSHIFT_REMOTE)
+        self.assertNotIn(":", MICROSHIFT_REMOTE.removeprefix("https://"))
 
 
 class TestPrHeadArg(unittest.TestCase):
@@ -37,6 +50,21 @@ class TestSanitize(unittest.TestCase):
     def test_empty_token(self):
         self.assertEqual(_sanitize("https://x-access-token:X@github.com", ""),
                          "https://x-access-token:X@github.com")
+
+
+class TestBotPushEnv(unittest.TestCase):
+    def test_header_encodes_the_x_access_token_scheme(self):
+        env = _bot_push_env("SECRET")
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "http.extraheader")
+        decoded = base64.b64decode(
+            env["GIT_CONFIG_VALUE_0"].split("basic ", 1)[1]).decode()
+        self.assertEqual(decoded, "x-access-token:SECRET")
+
+    def test_inherits_the_current_environment(self):
+        env = _bot_push_env("SECRET")
+        for key in ("PATH", "HOME"):
+            self.assertEqual(env.get(key), os.environ.get(key))
 
 
 if __name__ == "__main__":

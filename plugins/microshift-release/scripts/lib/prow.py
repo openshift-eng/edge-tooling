@@ -108,11 +108,12 @@ def parse_version(version_str):
     }
 
 
-def find_release_testing_pr(pr_title):
-    """Find an open release testing PR by title.
+def find_release_testing_pr(pr_title, state="open"):
+    """Find a release testing PR by title in the given state.
 
     Args:
         pr_title: Exact PR title to match.
+        state: PR state to search, e.g. "open" (default) or "closed".
 
     Returns:
         dict with number, title, url, headRefName — or None if not found.
@@ -122,7 +123,7 @@ def find_release_testing_pr(pr_title):
         [
             "gh", "pr", "list",
             "--repo", GH_REPO,
-            "--state", "open",
+            "--state", state,
             "--limit", "100",
             "--json", "number,title,url,headRefName",
         ],

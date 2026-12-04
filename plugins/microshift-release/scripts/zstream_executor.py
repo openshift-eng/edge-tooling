@@ -79,7 +79,9 @@ already use; nothing new is invented here:
 
 Mutating actions (create-pr, trigger, download, upload, complete) are
 planned but not executed unless --execute is given, mirroring
-run_ci-testing.sh's own safety convention.
+run_ci-testing.sh's own safety convention — and plan-only runs never
+write the state file, so a dry run cannot commit checkpoints (a later
+--execute run re-derives and re-checks everything).
 """
 
 import argparse
@@ -239,12 +241,17 @@ def classify_validation(out):
     build_found = out.get("build_found")
     shipment_found = out.get("shipment_found")
 
-    # Flags first, before FAIL statuses: a missing build produces FAIL
+    # Connectivity first: when the VPN is down the producer reports
+    # build_found=False because it cannot query Brew — that is an
+    # unavailable lookup, not a confirmed absence, and must not be
+    # classified as "not built yet".
+    if out.get("vpn_ok") is False or build_found is None or shipment_found is None:
+        return "inconclusive"
+
+    # Flags next, before FAIL statuses: a missing build produces FAIL
     # checks ("no build found"), but the flag says "wait", not "broken".
     if build_found is False or shipment_found is False:
         return "not_ready"
-    if out.get("vpn_ok") is False or build_found is None or shipment_found is None:
-        return "inconclusive"
 
     statuses = [c.get("status") for c in
                 out.get("rpm_checks", []) + out.get("bootc_checks", [])
@@ -267,8 +274,13 @@ def failing_checks(out):
 
 def diagnose(entry):
     """Human-readable reason why a version is not testable, for the
-    Monday-morning handover. Points at who to chase."""
+    deadline handover. Points at who to chase."""
     lv = entry.get("last_validation") or {}
+    if lv.get("vpn_ok") is False:
+        # The lookups could not run: an unreachable Brew is not a missing
+        # build, and chasing ART would point at the wrong team.
+        return ("Brew/GitLab unreachable (VPN down) — connectivity "
+                "issue, not a missing build")
     if lv.get("build_found") is False:
         return "no Brew build found — chase ART"
     if lv.get("shipment_found") is False:
@@ -366,6 +378,7 @@ def new_entry(ticket):
         "pr_created": False,
         "pr_url": None,
         "s3_url": None,
+        "upload_done": False,
         "notifications": {},
         "history": [],
     }
@@ -498,7 +511,12 @@ def notify(text):
         resp.raise_for_status()
         return True
     except requests.RequestException as exc:
-        logger.warning("Slack post failed: %s", exc)
+        # The exception text can embed the webhook URL, which carries the
+        # secret in its path — log only the exception class and a safe
+        # status code, never the exception itself.
+        status = getattr(exc.response, "status_code", None)
+        logger.warning("Slack post failed: %s (status: %s)",
+                       type(exc).__name__, status)
         return False
 
 
@@ -534,6 +552,7 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
     if status in (AWAITING_BUILDS, ARTIFACTS_FAILED):
         out = run_validation(version)
         entry["last_validation"] = {
+            "vpn_ok": (out or {}).get("vpn_ok"),
             "build_found": (out or {}).get("build_found"),
             "build_nvr": (out or {}).get("build_nvr"),
             "shipment_found": (out or {}).get("shipment_found"),
@@ -601,14 +620,30 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
                               or (out or {}).get("pr", {}).get("url"))
                     if pr_url:
                         entry["pr_url"] = pr_url
-                        entry["pr_created"] = True
+                        # Note: pr_created stays unset — the PR exists, but
+                        # the test jobs were not submitted (only the cache
+                        # jobs were retriggered). The next run re-enters
+                        # preflight with the fresh cache, reuses this PR
+                        # ("exists") and triggers the tests then.
                         record_event(entry, f"release-testing PR: {pr_url}")
-                        run_ci("refresh-cache", version, execute)
-                        notify_once(
-                            entry, "cache_refresh",
-                            f"MicroShift {version}: RPMs not in the S3 build "
-                            f"cache — cache jobs retriggered on {pr_url}. "
-                            "Testing will be reattempted on the next run.")
+                        rc3, _ = run_ci("refresh-cache", version, execute)
+                        if rc3 == 0:
+                            record_event(entry, "cache refresh triggered; "
+                                         "testing resumes on the next run")
+                            notify_once(
+                                entry, "cache_refresh",
+                                f"MicroShift {version}: RPMs not in the S3 "
+                                f"build cache — cache jobs retriggered on "
+                                f"{pr_url}. Testing will be reattempted on "
+                                "the next run.")
+                        else:
+                            record_event(entry, "cache refresh failed")
+                            notify_once(
+                                entry, "error_cache_refresh",
+                                f"MicroShift {version}: refreshing the "
+                                f"stale S3 build cache failed. PR: {pr_url}. "
+                                "The pipeline will retry on the next run — "
+                                "someone may want to take a look.")
                     else:
                         if execute:
                             notify_once(
@@ -647,9 +682,26 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
                 logger.warning("%s: create-pr did not produce a PR", version)
                 return
             entry["pr_url"] = pr_url
-            entry["pr_created"] = True
             record_event(entry, f"release-testing PR: {entry['pr_url']}")
-            run_ci("trigger", version, execute)
+            rc, trig = run_ci("trigger", version, execute)
+            if rc != 0:
+                # The /test comments failed: the jobs were never submitted.
+                # Keep the submission pending (pr_created unset) so the
+                # next run reuses the existing PR ("exists") and triggers
+                # again, instead of waiting on jobs that never started.
+                if execute:
+                    notify_once(
+                        entry, "error_trigger",
+                        f"MicroShift {version}: triggering the release "
+                        f"tests failed on {entry['pr_url']}. The pipeline "
+                        "will retry on the next run — someone may want "
+                        "to take a look.")
+                logger.warning("%s: trigger failed", version)
+                return
+            # Success: the jobs were submitted, or CI confirmed that no
+            # submission was needed (the "skip" case — all jobs already
+            # terminal or in progress).
+            entry["pr_created"] = True
             if not execute:
                 return  # jobs were only planned; wait for a real run
 
@@ -700,27 +752,52 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
         # download/upload/complete, then the handoff notification asking
         # for the errata REL_PREP move and the docs docs_approved label —
         # both human actions by design (Errata enforces its own entry
-        # criteria; docs owns the label).
-        rc, _ = run_ci("download", version, execute)
+        # criteria; docs owns the label). The successful upload is
+        # persisted (upload_done) so a completion retry does not repeat
+        # it, and DONE is only reached once the PR completion succeeded.
+        if not entry.get("upload_done"):
+            rc, dl = run_ci("download", version, execute)
+            dl_status = (dl or {}).get("status")
+            if rc != 0 or (execute and dl_status != "completed"):
+                # A 'partial' download exits 0 but must not be uploaded:
+                # only a fully successful attempt proceeds. Each retry
+                # starts from a clean download directory (cmd_download),
+                # so the archive holds only that attempt's files.
+                notify_once(
+                    entry, "error_download",
+                    f"MicroShift {version}: downloading the CI artifacts "
+                    f"failed (PR: {entry['pr_url']}"
+                    + (f", status: {dl_status}" if dl_status else "")
+                    + "). The pipeline will retry on the next run — "
+                    "someone may want to take a look.")
+                logger.warning("%s: artifact download failed (status: %s)",
+                               version, dl_status)
+                return
+            rc, up = run_ci("upload", version, execute)
+            if rc != 0:
+                notify_once(
+                    entry, "error_upload",
+                    f"MicroShift {version}: uploading results to S3 failed "
+                    f"(PR: {entry['pr_url']}). The pipeline will retry on "
+                    "the next run — someone may want to take a look.")
+                logger.warning("%s: S3 upload failed", version)
+                return
+            entry["s3_url"] = (up or {}).get("public_url")
+            if execute:
+                # Only a real upload may short-circuit future uploads;
+                # a dry-run plan uploaded nothing.
+                entry["upload_done"] = True
+            record_event(entry, f"results uploaded (s3: {entry['s3_url']})")
+        rc, comp = run_ci("complete", version, execute)
         if rc != 0:
-            notify_once(
-                entry, "error_download",
-                f"MicroShift {version}: downloading the CI artifacts failed "
-                f"(PR: {entry['pr_url']}). The pipeline will retry on the "
-                "next run — someone may want to take a look.")
-            logger.warning("%s: artifact download failed", version)
+            if execute:
+                notify_once(
+                    entry, "error_complete",
+                    f"MicroShift {version}: closing the release-testing PR "
+                    f"failed ({entry['pr_url']}). The pipeline will retry "
+                    "on the next run — someone may want to take a look.")
+            logger.warning("%s: PR completion failed", version)
             return
-        rc, up = run_ci("upload", version, execute)
-        if rc != 0:
-            notify_once(
-                entry, "error_upload",
-                f"MicroShift {version}: uploading results to S3 failed "
-                f"(PR: {entry['pr_url']}). The pipeline will retry on the "
-                "next run — someone may want to take a look.")
-            logger.warning("%s: S3 upload failed", version)
-            return
-        entry["s3_url"] = (up or {}).get("public_url")
-        run_ci("complete", version, execute)
         notify(
             f"MicroShift {version}: release testing passed. "
             f"Results: {entry['s3_url']}. PR: {entry['pr_url']}. "
@@ -747,7 +824,8 @@ def cmd_run(args):
     except RuntimeError as exc:
         state["run_errors"]["last"] = f"{now_iso()}: {exc}"
         _heartbeat_run_error(state, args.execute)
-        save_state(state, args.state_file)
+        if args.execute:
+            save_state(state, args.state_file)
         logger.error("%s", exc)
         sys.exit(1)
 
@@ -794,7 +872,14 @@ def cmd_run(args):
 
     _notify_run_summary(active)
 
-    save_state(state, args.state_file)
+    if args.execute:
+        save_state(state, args.state_file)
+    else:
+        # Plan-only runs must not commit authoritative checkpoints: a
+        # dry run must never mark a version NEEDS_HUMAN / FAILED / DONE
+        # and thereby block a later --execute run from processing it.
+        # Planned transitions stay in memory only.
+        logger.info("dry run: state not saved")
     lock.close()
 
     summary = {
@@ -841,8 +926,8 @@ def _notify_run_summary(active):
         if entry.get("pr_created"):
             triggered.append(f"{version} ({entry.get('pr_url')})")
         elif entry["status"] == TESTING:
-            pending.append(f"{version} — release-testing preflight blocked "
-                           "(S3 RPM cache or credentials)")
+            pending.append(f"{version} — release-testing not yet started "
+                           "(preflight, cache or /test trigger issue)")
         elif entry["status"] in (AWAITING_BUILDS, ARTIFACTS_FAILED):
             pending.append(f"{version} — {diagnose(entry)}")
     if not pending:
