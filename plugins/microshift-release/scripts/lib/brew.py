@@ -323,8 +323,17 @@ def get_build_id(version, release_type):
     try:
         html = _fetch_brew_page()
     except requests.RequestException:
-        return None
-    return _extract_build_id_for_nvr(html, nvr)
+        html = ""
+    build_id = _extract_build_id_for_nvr(html, nvr)
+    if not build_id:
+        # The NVR may have been found via Brew search rather than the
+        # package page (older builds are no longer listed there): the
+        # search results carry the buildID links too.
+        brew_version = (version.replace("-", "~")
+                        if release_type in ("RC", "EC") else version)
+        search_html = _search_brew(brew_version)
+        build_id = _extract_build_id_for_nvr(search_html, nvr)
+    return build_id
 
 
 def get_build_packages(nvr):

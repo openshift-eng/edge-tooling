@@ -83,6 +83,17 @@ class TestExtractQeVersion(unittest.TestCase):
     def test_art_request_is_rejected(self):
         self.assertIsNone(extract_qe_version("Create MicroShift zstream for 4.21.8"))
 
+    def test_patch_zero_ga_release_is_rejected(self):
+        # X.Y.0 is a GA (X/Y) release, not a z-stream: part 2 must not
+        # pick it up.
+        self.assertIsNone(
+            extract_qe_version("[QE] 4.22.0 MicroShift Release Testing"))
+
+    def test_patch_one_is_kept(self):
+        self.assertEqual(
+            extract_qe_version("[QE] 4.22.1 MicroShift Release Testing"),
+            "4.22.1")
+
     def test_empty(self):
         self.assertIsNone(extract_qe_version(""))
         self.assertIsNone(extract_qe_version(None))
@@ -224,6 +235,13 @@ class TestDiagnose(unittest.TestCase):
     def test_no_build(self):
         entry = {"last_validation": {"build_found": False}}
         self.assertIn("no Brew build", diagnose(entry))
+
+    def test_unknown_build_result_reports_unknown(self):
+        # A lookup that did not complete is neither a missing build nor
+        # a present one: the handover must not claim artifacts exist.
+        entry = {"last_validation": {"vpn_ok": True, "build_found": None}}
+        self.assertIn("unknown", diagnose(entry))
+        self.assertNotIn("ART", diagnose(entry))
 
     def test_shipment_missing(self):
         entry = {"last_validation": {"build_found": True,
@@ -371,6 +389,21 @@ class TestWaitForCi(unittest.TestCase):
                    return_value=pending), \
              patch("zstream_executor.time.sleep"):
             self.assertIsNone(wait_for_ci("4.21.8", 300, 0))
+
+    def test_sleep_capped_by_remaining_budget(self):
+        # 60s of budget, 1200s poll interval: the sleep must be capped
+        # at the remaining budget and no second status call may follow.
+        # monotonic reads: deadline base, pre-check, post-check (sleep
+        # happens here), then the expired next-iteration check.
+        pending = (0, {"jobs": [{"status": "PENDING"}]})
+        with patch("zstream_executor.run_ci",
+                   return_value=pending) as mock_ci, \
+             patch("zstream_executor.time.sleep") as mock_sleep, \
+             patch("zstream_executor.time.monotonic",
+                   side_effect=[0.0, 0.0, 0.0, 60.5]):
+            self.assertIsNone(wait_for_ci("4.21.8", 1200, 60))
+        mock_sleep.assert_called_once_with(60)
+        mock_ci.assert_called_once()
 
 
 class TestNewEntry(unittest.TestCase):

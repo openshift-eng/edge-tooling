@@ -44,19 +44,23 @@ def ensure_microshift_repo():
 
     output_dir = os.path.join(_get_edge_tooling_root(), "_output", "microshift")
 
-    if os.path.isdir(os.path.join(output_dir, ".git")):
-        logger.info("Updating MicroShift repo at %s...", output_dir)
-        subprocess.run(
-            ["git", "fetch", "--all", "--tags", "--prune"],
-            cwd=output_dir, capture_output=True, text=True,
-        )
-    else:
-        logger.info("Cloning MicroShift repo to %s...", output_dir)
-        os.makedirs(os.path.dirname(output_dir), exist_ok=True)
-        subprocess.run(
-            ["git", "clone", "--filter=blob:none", MICROSHIFT_REMOTE, output_dir],
-            capture_output=True, text=True, check=True,
-        )
+    # Serialize clone initialization and fetching: concurrent workers
+    # (or processes) checking/creating the same clone would race — two
+    # clones into one directory corrupt it.
+    with clone_mutation_lock():
+        if os.path.isdir(os.path.join(output_dir, ".git")):
+            logger.info("Updating MicroShift repo at %s...", output_dir)
+            subprocess.run(
+                ["git", "fetch", "--all", "--tags", "--prune"],
+                cwd=output_dir, capture_output=True, text=True,
+            )
+        else:
+            logger.info("Cloning MicroShift repo to %s...", output_dir)
+            os.makedirs(os.path.dirname(output_dir), exist_ok=True)
+            subprocess.run(
+                ["git", "clone", "--filter=blob:none", MICROSHIFT_REMOTE, output_dir],
+                capture_output=True, text=True, check=True,
+            )
 
     _microshift_dir = output_dir
     return _microshift_dir
@@ -103,10 +107,13 @@ def gh_identity():
     misclassifying a transient failure would push directly to the
     upstream repository.
     """
-    result = subprocess.run(
-        ["gh", "api", "user", "-q", ".login"],
-        capture_output=True, text=True,
-    )
+    try:
+        result = subprocess.run(
+            ["gh", "api", "user", "-q", ".login"],
+            capture_output=True, text=True,
+        )
+    except OSError as exc:
+        return "unknown", f"could not launch gh: {exc}"
     if result.returncode == 0 and result.stdout.strip():
         return "user", result.stdout.strip()
     detail = (result.stderr.strip() or result.stdout.strip()
@@ -201,12 +208,21 @@ def _bot_push_env(token):
     credential-free URL.
     """
     basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-    return dict(
-        os.environ,
+    # Strip inherited tracing variables: GIT_CURL_VERBOSE would print
+    # the AUTHORIZATION header, and GIT_TRACE* can log credential-
+    # bearing values. GIT_TRACE_REDACT is belt-and-braces in case a
+    # trace is re-enabled some other way.
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith("GIT_TRACE") and k != "GIT_CURL_VERBOSE"
+    }
+    env.update(
         GIT_CONFIG_COUNT="1",
         GIT_CONFIG_KEY_0="http.extraheader",
         GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {basic}",
+        GIT_TRACE_REDACT="1",
     )
+    return env
 
 
 def push_branch(branch):
@@ -260,8 +276,11 @@ def push_branch(branch):
         env=_bot_push_env(token),
     )
     if result.returncode != 0:
-        raise RuntimeError("git push to the repository failed: "
-                           + _sanitize(result.stderr, token))
+        # Redact both credential forms: the raw token and the base64
+        # value embedded in the Authorization header.
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        msg = result.stderr.replace(token, "***").replace(basic, "***")
+        raise RuntimeError("git push to the repository failed: " + msg)
     return branch
 
 

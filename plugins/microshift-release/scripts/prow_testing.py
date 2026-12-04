@@ -558,25 +558,52 @@ def cmd_preflight(args):
         sys.exit(1)
 
 
-def _completed_release_pr(pr_title, version):
+def _completion_comment_body(version):
+    """The durable completion marker comment for a release version."""
+    return (f"Automated release testing for {version} completed. "
+            "Artifacts uploaded to S3.")
+
+
+def _completed_release_pr(pr_title, version, trusted_login=None):
     """Durable completion record: a closed PR with our completion comment.
 
     A stateless run that rediscovers the Jira ticket must not recreate
-    the PR and resubmit tests for an already-completed release.
+    the PR and resubmit tests for an already-completed release. Every
+    matching closed PR is inspected; the marker comment counts only
+    when authored by a trusted release-automation identity (the current
+    user, or a GitHub App bot) — a human's comment must not mark a
+    release completed.
+
+    Returns:
+        ("completed", pr) — a completion record exists
+        ("none", None) — the search succeeded, no record exists
+        ("error", reason) — the check itself failed (unresolved)
     """
     closed = prow.find_release_testing_pr(pr_title, state="closed")
-    if not closed or isinstance(closed, list):
-        return None
-    view = subprocess.run(
-        ["gh", "pr", "view", str(closed["number"]),
-         "--repo", prow.GH_REPO,
-         "--json", "comments", "-q", '[.comments[].body] | join("\\n")'],
-        capture_output=True, text=True,
-    )
+    if not closed:
+        return "none", None
+    candidates = closed if isinstance(closed, list) else [closed]
     marker = f"Automated release testing for {version} completed"
-    if view.returncode == 0 and marker in view.stdout:
-        return closed
-    return None
+    for pr in candidates:
+        view = subprocess.run(
+            ["gh", "pr", "view", str(pr["number"]),
+             "--repo", prow.GH_REPO, "--json", "comments"],
+            capture_output=True, text=True,
+        )
+        if view.returncode != 0:
+            return "error", (f"gh pr view failed for PR #{pr['number']}: "
+                             f"{view.stderr.strip()}")
+        try:
+            comments = json.loads(view.stdout).get("comments", [])
+        except ValueError:
+            return "error", f"non-JSON comment data for PR #{pr['number']}"
+        for comment in comments:
+            author = (comment.get("author") or {}).get("login", "")
+            trusted = author.endswith("[bot]") or (
+                trusted_login and author == trusted_login)
+            if marker in (comment.get("body") or "") and trusted:
+                return "completed", pr
+    return "none", None
 
 
 def _reusable_remote_branch(repo_dir, branch, version):
@@ -585,18 +612,26 @@ def _reusable_remote_branch(repo_dir, branch, version):
     A prior attempt may have pushed the branch but failed to create the
     PR; not reusing it would wedge create-pr (pushing a recreated
     branch is a non-fast-forward). The branch is reused only after
-    verifying its tip commit is this version's empty commit. Returns
-    the gh --head argument, or None.
+    verifying its tip commit is this version's empty commit. The lookup
+    follows the confirmed identity — a user's fork for users, the
+    upstream repository for bots — and an unknown identity is an error,
+    mirroring the identity guard in push_branch(). Returns the gh
+    --head argument, or None.
     """
-    username = None
-    try:
-        username = git_ops.get_gh_username()
-    except RuntimeError:
-        pass
-    candidates = [("origin", None)]
-    if username:
-        candidates.append((f"https://github.com/{username}/microshift.git",
-                           username))
+    identity, detail = git_ops.gh_identity()
+    if identity == "user":
+        candidates = [(f"https://github.com/{detail}/microshift.git", detail)]
+    elif identity == "bot":
+        candidates = [("origin", None)]
+    else:
+        raise RuntimeError(
+            f"Cannot determine the GitHub identity ({detail}); refusing "
+            "branch reuse")
+
+    # A ref private to this version: the shared clone's FETCH_HEAD can
+    # be overwritten by a concurrent worker's fetch between this
+    # worker's fetch and its log check.
+    check_ref = f"refs/zstream-reuse/{version}"
     for remote_url, owner in candidates:
         ls = subprocess.run(
             ["git", "ls-remote", remote_url, f"refs/heads/{branch}"],
@@ -605,15 +640,23 @@ def _reusable_remote_branch(repo_dir, branch, version):
         if ls.returncode != 0 or not ls.stdout.strip():
             continue
         subprocess.run(
-            ["git", "fetch", "--quiet", remote_url, branch],
+            ["git", "fetch", "--quiet", remote_url,
+             f"refs/heads/{branch}:{check_ref}"],
             cwd=repo_dir, capture_output=True, text=True, check=True,
         )
         subj = subprocess.run(
-            ["git", "log", "-1", "--format=%s", "FETCH_HEAD"],
+            ["git", "log", "-1", "--format=%s", check_ref],
             cwd=repo_dir, capture_output=True, text=True,
         )
-        if subj.returncode == 0 and \
-                subj.stdout.strip() == f"Release testing for {version}":
+        # The tip must be this version's empty commit: same subject and
+        # an identical tree to its parent (no smuggled changes).
+        empty = subprocess.run(
+            ["git", "diff", "--quiet", f"{check_ref}^", check_ref],
+            cwd=repo_dir, capture_output=True, text=True,
+        )
+        if (subj.returncode == 0
+                and subj.stdout.strip() == f"Release testing for {version}"
+                and empty.returncode == 0):
             if owner:
                 return f"{owner}:{branch}"
             return branch
@@ -646,21 +689,32 @@ def cmd_create_pr(args):
         }))
         sys.exit(1)
 
-    completed = _completed_release_pr(v["pr_title"], v["version"])
-    if completed:
-        print(json.dumps({
-            "action": "create-pr",
-            "status": "completed",
-            "pr": completed,
-            "message": (f"Release testing for {v['version']} already "
-                        f"completed (PR #{completed['number']})."),
-        }))
-        return
-
     head_branch = f"release-testing-{v['version']}"
 
     identity, detail = git_ops.gh_identity()
     gh_username = detail if identity == "user" else None
+
+    record_status, record = _completed_release_pr(
+        v["pr_title"], v["version"], trusted_login=gh_username)
+    if record_status == "completed":
+        print(json.dumps({
+            "action": "create-pr",
+            "status": "completed",
+            "pr": record,
+            "message": (f"Release testing for {v['version']} already "
+                        f"completed (PR #{record['number']})."),
+        }))
+        return
+    if record_status == "error":
+        # Unresolved completion check: block creation rather than risk
+        # resubmitting tests for a completed release.
+        print(json.dumps({
+            "action": "create-pr",
+            "status": "error",
+            "message": (f"Could not verify whether release testing for "
+                        f"{v['version']} already completed: {record}"),
+        }))
+        sys.exit(1)
 
     if not args.execute:
         print(json.dumps({
@@ -1023,9 +1077,42 @@ def cmd_complete(args):
     pr = prow.find_release_testing_pr(v["pr_title"])
     if pr is None:
         # A retry whose close already succeeded: the PR is no longer
-        # open. Treat an already-closed matching PR as completed.
+        # open. Reconcile the durable completion record (the marker
+        # comment) before reporting success — a closed PR without it
+        # would be recreated by a stateless create-pr.
         closed = prow.find_release_testing_pr(v["pr_title"], state="closed")
         if closed and not isinstance(closed, list):
+            marker = (f"Automated release testing for {v['version']} "
+                      "completed")
+            view = subprocess.run(
+                ["gh", "pr", "view", str(closed["number"]),
+                 "--repo", prow.GH_REPO, "--json", "comments"],
+                capture_output=True, text=True,
+            )
+            has_record = False
+            if view.returncode == 0:
+                try:
+                    has_record = any(
+                        marker in (c.get("body") or "")
+                        for c in json.loads(view.stdout).get("comments", []))
+                except ValueError:
+                    pass
+            if not has_record:
+                comment_result = subprocess.run(
+                    ["gh", "pr", "comment", str(closed["number"]),
+                     "--repo", prow.GH_REPO,
+                     "--body", _completion_comment_body(v["version"])],
+                    capture_output=True, text=True,
+                )
+                if comment_result.returncode != 0:
+                    print(json.dumps({
+                        "action": "complete",
+                        "status": "error",
+                        "message": ("PR is closed without a completion "
+                                    "record and posting it failed: "
+                                    f"{comment_result.stderr.strip()}"),
+                    }))
+                    sys.exit(1)
             print(json.dumps({
                 "action": "complete",
                 "status": "completed",
@@ -1050,10 +1137,6 @@ def cmd_complete(args):
         }))
         sys.exit(1)
     head_branch = f"release-testing-{v['version']}"
-    comment_body = (
-        f"Automated release testing for {v['version']} completed. "
-        "Artifacts uploaded to S3."
-    )
 
     if not args.execute:
         print(json.dumps({
@@ -1074,7 +1157,7 @@ def cmd_complete(args):
         [
             "gh", "pr", "comment", str(pr["number"]),
             "--repo", prow.GH_REPO,
-            "--body", comment_body,
+            "--body", _completion_comment_body(v["version"]),
         ],
         capture_output=True, text=True,
     )
@@ -1096,29 +1179,47 @@ def cmd_complete(args):
             return state_result.stdout.strip()
         return ""
 
-    def _head_branch_exists():
-        # A close can succeed while the branch deletion fails; the
-        # completion is only complete when the head branch is gone.
-        owner = subprocess.run(
+    def _head_ref_absent():
+        """True only when the API confirms the head branch is gone.
+
+        False when it is present (after a deletion attempt). None when
+        the verification itself failed — a connection error is a
+        retryable unknown, not a confirmed absence, so the release must
+        not be marked complete on it.
+        """
+        info = subprocess.run(
             ["gh", "pr", "view", str(pr["number"]), "--repo", prow.GH_REPO,
-             "--json", "headRepositoryOwner,headRefName",
-             "-q", ".headRepositoryOwner.login + \"/\" + .headRefName"],
+             "--json", "headRepositoryOwner,headRepository,headRefName",
+             "-q", '.headRepositoryOwner.login + " " '
+                   '+ .headRepository.name + " " + .headRefName'],
             capture_output=True, text=True,
         )
-        if owner.returncode != 0 or not owner.stdout.strip():
-            return False  # cannot determine: assume gone
-        ref = (f"repos/{owner.stdout.strip()}"
-               f"/git/refs/heads/{head_branch}")
+        if info.returncode != 0:
+            return None
+        parts = info.stdout.split()
+        if len(parts) != 3 or "null" in parts:
+            return None
+        owner, repo_name, ref_name = parts
+        # The documented singular ref route; the slash in "heads/…"
+        # is percent-encoded in the path.
+        ref = f"repos/{owner}/{repo_name}/git/ref/heads%2F{ref_name}"
+
+        def _absent(check):
+            err = (check.stderr or "")
+            return "404" in err or "Not Found" in err
+
         check = subprocess.run(["gh", "api", ref],
                                capture_output=True, text=True)
-        if check.returncode != 0:
-            return False  # branch absent
-        delete = subprocess.run(
-            ["gh", "api", "-X", "DELETE", ref],
-            capture_output=True, text=True)
-        recheck = subprocess.run(["gh", "api", ref],
-                                 capture_output=True, text=True)
-        return recheck.returncode == 0
+        if check.returncode == 0:
+            # Branch present: delete it, then confirm.
+            subprocess.run(["gh", "api", "-X", "DELETE", ref],
+                           capture_output=True, text=True)
+            recheck = subprocess.run(["gh", "api", ref],
+                                     capture_output=True, text=True)
+            if recheck.returncode == 0:
+                return False  # still present
+            return True if _absent(recheck) else None
+        return True if _absent(check) else None
 
     if _pr_state() == "CLOSED":
         # A previous attempt (or a human) already closed it.
@@ -1144,12 +1245,15 @@ def cmd_complete(args):
             }))
             sys.exit(1)
 
-    if _head_branch_exists():
+    absent = _head_ref_absent()
+    if absent is not True:
+        detail = ("could not be deleted" if absent is False
+                  else "could not be verified (API error)")
         print(json.dumps({
             "action": "complete",
             "status": "error",
             "message": (f"PR #{pr['number']} is closed but branch "
-                        f"{head_branch} could not be deleted."),
+                        f"{head_branch} {detail}."),
         }))
         sys.exit(1)
 

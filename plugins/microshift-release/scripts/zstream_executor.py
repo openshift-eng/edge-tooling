@@ -115,9 +115,11 @@ REPO_ROOT = SCRIPTS_DIR.parents[2]
 DEFAULT_STATE_FILE = REPO_ROOT / "_output" / "zstream_executor" / "state.json"
 
 # --- Conventions from request_release-to-art.sh ---------------------------
-# QE summary: "[QE] 4.21.8 MicroShift Release Testing (2026-Dec-04)"
+# QE summary: "[QE] 4.21.8 MicroShift Release Testing (2026-Dec-04)".
+# The patch must be >= 1: X.Y.0 is a GA (X/Y) release, not a z-stream.
 _QE_SUMMARY_RE = re.compile(
-    r"^\[QE\]\s+(\d+\.\d+\.\d+)\s+MicroShift Release Testing", re.IGNORECASE
+    r"^\[QE\]\s+(\d+\.\d+\.[1-9]\d*)\s+MicroShift Release Testing",
+    re.IGNORECASE
 )
 
 # --- Deadline --------------------------------------------------------------
@@ -296,6 +298,10 @@ def diagnose(entry):
         # build, and chasing ART would point at the wrong team.
         return ("Brew/GitLab unreachable (VPN down) — connectivity "
                 "issue, not a missing build")
+    if "build_found" in lv and lv["build_found"] is None:
+        # The lookup ran but did not complete — distinct from having no
+        # validation data at all.
+        return "build status unknown (Brew lookup did not complete)"
     if lv.get("build_found") is False:
         return "no Brew build found — chase ART"
     if lv.get("shipment_found") is False:
@@ -491,13 +497,18 @@ def _warm_script_venv():
     (``_output/release_testing``); two simultaneous first-run pip
     installs into one venv can corrupt it, so create it once up front
     when more than one worker will invoke scripts concurrently.
+
+    Returns True when the venv is ready for concurrent use.
     """
     rc, _, _ = _run_script(
         ["bash", str(SCRIPTS_DIR / "check_artifacts.sh"), "--help"],
         timeout=600,
     )
     if rc != 0:
-        logger.warning("venv warm-up failed; continuing anyway")
+        logger.warning("venv warm-up failed; falling back to serial "
+                       "advancement so dependency setup cannot race")
+        return False
+    return True
 
 
 def run_validation(version):
@@ -596,6 +607,39 @@ def notify_once(entry, key, text):
     return False
 
 
+def _deliver_or_queue(entry, key, text):
+    """Deliver a notification, or queue it for retry on a later run.
+
+    Used at terminal transitions (test failure, completion): the status
+    change stands regardless — tests are not rerun — but an undelivered
+    notification is retried by ``_retry_pending_notifications`` instead
+    of being silently lost.
+    """
+    if notify_once(entry, key, text):
+        entry["pending_notification"] = None
+        return True
+    if key in entry.get("notifications", {}):
+        return False  # already delivered earlier
+    entry["pending_notification"] = {"key": key, "text": text}
+    return False
+
+
+def _retry_pending_notifications(state):
+    """Retry notifications that failed to deliver in earlier runs.
+
+    Terminal versions are skipped by normal advancement, so their
+    pending deliveries are retried here rather than in advance_version.
+    """
+    for entry in state.get("versions", {}).values():
+        pend = entry.get("pending_notification")
+        if not pend:
+            continue
+        if notify(pend["text"]):
+            entry.setdefault("notifications", {})[pend["key"]] = now_iso()
+            entry["pending_notification"] = None
+            record_event(entry, "pending notification delivered")
+
+
 # ---------------------------------------------------------------------------
 # Reconcile one version
 # ---------------------------------------------------------------------------
@@ -637,6 +681,14 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
             entry["status"] = TESTING
             record_event(entry, "artifacts validated → TESTING")
             # fall through to the testing phase below
+        elif deadline_reached and outcome == "inconclusive":
+            # Infrastructure failure (VPN, degraded lookups) at the
+            # deadline stays retryable: handing over on it would exclude
+            # the version on a connectivity problem the next run may not
+            # have. Only a confirmed blocker escalates.
+            logger.warning("%s: validation inconclusive at deadline; "
+                           "retrying on the next run", version)
+            return
         elif deadline_reached:
             # not ready (or broken) at the deadline — hand over, with the
             # diagnosis drawn from the validation we just ran.
@@ -763,25 +815,39 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
                 return
             entry["pr_url"] = pr_url
             record_event(entry, f"release-testing PR: {entry['pr_url']}")
-            rc, trig = run_ci("trigger", version, execute)
-            if rc != 0:
-                # The /test comments failed: the jobs were never submitted.
-                # Keep the submission pending (pr_created unset) so the
-                # next run reuses the existing PR ("exists") and triggers
-                # again, instead of waiting on jobs that never started.
-                if execute:
-                    notify_once(
-                        entry, "error_trigger",
-                        f"MicroShift {version}: triggering the release "
-                        f"tests failed on {entry['pr_url']}. The pipeline "
-                        "will retry on the next run — someone may want "
-                        "to take a look.")
-                logger.warning("%s: trigger failed", version)
-                return
-            # Success: the jobs were submitted, or CI confirmed that no
-            # submission was needed (the "skip" case — all jobs already
-            # terminal or in progress).
-            entry["pr_created"] = True
+
+            # Recover the prior job-attempt state before triggering: a
+            # stateless run that finds an existing PR must not re-submit
+            # jobs that already ran — retrying confirmed failures is a
+            # human decision, not the pipeline's.
+            rc, pre_status = run_ci("status", version, execute)
+            prior_builds = any(
+                isinstance(j, dict) and j.get("build_id")
+                for j in (pre_status or {}).get("jobs") or [])
+            if prior_builds:
+                logger.info("%s: existing PR already has job attempts; "
+                            "not retriggering", version)
+                entry["pr_created"] = True
+            else:
+                rc, trig = run_ci("trigger", version, execute)
+                if rc != 0:
+                    # The /test comments failed: the jobs were never
+                    # submitted. Keep the submission pending (pr_created
+                    # unset) so the next run reuses the existing PR
+                    # ("exists") and triggers again, instead of waiting
+                    # on jobs that never started.
+                    if execute:
+                        notify_once(
+                            entry, "error_trigger",
+                            f"MicroShift {version}: triggering the release "
+                            f"tests failed on {entry['pr_url']}. The "
+                            "pipeline will retry on the next run — "
+                            "someone may want to take a look.")
+                    logger.warning("%s: trigger failed", version)
+                    return
+                # Success: the jobs were submitted, or CI confirmed that
+                # no submission was needed (the "skip" case).
+                entry["pr_created"] = True
             if not execute:
                 return  # jobs were only planned; wait for a real run
 
@@ -814,19 +880,29 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
         # Publishing requires every required job to have succeeded: an
         # aborted or errored job is skipped by scenario validation and
         # must not be published over. The terminal check above only
-        # stopped polling; this is the decision to publish.
+        # stopped polling; this is the decision to publish. A job whose
+        # status is ERROR without a build ID is an unresolved lookup
+        # (GCS glitch), not a confirmed failure — retry it next run.
+        jobs = [j for j in (status_json or {}).get("jobs") or []
+                if isinstance(j, dict)]
+        unresolved = [j.get("short_name") or "?"
+                      for j in jobs
+                      if not j.get("build_id") and j.get("status") == "ERROR"]
+        if unresolved:
+            logger.warning("%s: job status unresolved (no build for %s); "
+                           "retrying on the next run", version,
+                           ", ".join(unresolved))
+            return
         unsuccessful = [
             j.get("short_name") or j.get("job") or "?"
-            for j in (status_json or {}).get("jobs") or []
-            if isinstance(j, dict) and j.get("status") != "SUCCESS"
+            for j in jobs if j.get("status") != "SUCCESS"
         ]
         if unsuccessful:
-            notify_once(
-                entry, "test_failed",
-                f"MicroShift {version}: release testing failed."
-                f"\nFailed: {', '.join(unsuccessful)} did not succeed."
-                f"\nPR: {entry['pr_url']}. Tracking: {entry['ushift_key']}. "
-                "Please debug — pipeline will not act further.")
+            msg = (f"MicroShift {version}: release testing failed."
+                   f"\nFailed: {', '.join(unsuccessful)} did not succeed."
+                   f"\nPR: {entry['pr_url']}. Tracking: {entry['ushift_key']}. "
+                   "Please debug — pipeline will not act further.")
+            _deliver_or_queue(entry, "test_failed", msg)
             entry["status"] = FAILED
             record_event(entry, "jobs not successful → FAILED: "
                          + ", ".join(unsuccessful))
@@ -834,19 +910,29 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
 
         rc, scen = run_ci("scenarios", version, execute)
         if rc == 0:
+            retrieval_errors = [
+                j.get("job", "?")
+                for j in (scen or {}).get("jobs") or []
+                if isinstance(j, dict) and j.get("status") == "error"]
+            if retrieval_errors:
+                # Results could not be retrieved for these jobs: not a
+                # confirmed pass — retry validation next run without
+                # retriggering CI.
+                logger.warning("%s: scenario results unavailable for %s; "
+                               "retrying on the next run", version,
+                               ", ".join(retrieval_errors))
+                return
             entry["status"] = PUBLISHING
             record_event(entry, "scenarios passed → PUBLISHING")
             # fall through to the publishing phase below
         else:
             details = scenario_failure_details(scen)
             summary = (scen or {}).get("message", "scenario validation failed")
-            notify_once(
-                entry, "test_failed",
-                f"MicroShift {version}: release testing failed."
-                + (f"\nFailed: {details}." if details else f" ({summary})")
-                + f"\nPR: {entry['pr_url']}. Tracking: {entry['ushift_key']}. "
-                "Please debug — pipeline will not act further."
-            )
+            msg = (f"MicroShift {version}: release testing failed."
+                   + (f"\nFailed: {details}." if details else f" ({summary})")
+                   + f"\nPR: {entry['pr_url']}. Tracking: {entry['ushift_key']}. "
+                   "Please debug — pipeline will not act further.")
+            _deliver_or_queue(entry, "test_failed", msg)
             entry["status"] = FAILED
             record_event(entry, f"test failure → FAILED ({summary})"
                                    + (f" — {details}" if details else ""))
@@ -903,7 +989,7 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
                     "on the next run — someone may want to take a look.")
             logger.warning("%s: PR completion failed", version)
             return
-        notify(
+        success_msg = (
             f"MicroShift {version}: release testing passed. "
             f"Results: {entry['s3_url']}. PR: {entry['pr_url']}. "
             f"Tracking: {entry['ushift_key']}.\n"
@@ -911,6 +997,16 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
             "cc docs team: please add the docs_approved label to the "
             "release ticket."
         )
+        if not notify(success_msg):
+            # The completion itself succeeded (idempotent on retry), but
+            # the handoff was not delivered: stay in PUBLISHING so the
+            # next run redelivers without repeating the upload.
+            entry["pending_notification"] = {"key": "success",
+                                             "text": success_msg}
+            logger.warning("%s: success handover not delivered; "
+                           "retrying on the next run", version)
+            return
+        entry["pending_notification"] = None
         entry["status"] = DONE
         record_event(entry, f"published → DONE (s3: {entry['s3_url']})")
 
@@ -923,7 +1019,17 @@ def cmd_run(args):
     global _DELIVER_NOTIFICATIONS
     _DELIVER_NOTIFICATIONS = args.execute
 
-    since = args.since or default_since(date.today()).isoformat()
+    since = args.since
+    if since:
+        try:
+            # Canonicalize: a valid calendar date only — invalid input
+            # must fail here, not as a confusing Jira search error.
+            since = date.fromisoformat(since).isoformat()
+        except ValueError:
+            raise ValueError(f"Invalid --since date: {args.since!r} "
+                             "(expected YYYY-MM-DD)")
+    else:
+        since = default_since(date.today()).isoformat()
     # Acquire the run lock before loading state: a run that loads before
     # locking can reconcile from stale state and clobber a concurrent
     # run's saved changes.
@@ -966,9 +1072,12 @@ def cmd_run(args):
         return entry["status"] != before
 
     # Concurrent script invocations share one lazily-created venv: make
-    # sure it exists before the pool starts.
+    # sure it exists before the pool starts; if setup cannot be
+    # verified, fall back to serial advancement rather than letting
+    # dependency setup race.
     if active and workers > 1:
-        _warm_script_venv()
+        if not _warm_script_venv():
+            workers = 1
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(_advance, entry): version
@@ -984,6 +1093,9 @@ def cmd_run(args):
     _notify_run_summary(active)
 
     if args.execute:
+        # Retry notifications that earlier runs failed to deliver
+        # (terminal versions are skipped by normal advancement).
+        _retry_pending_notifications(state)
         save_state(state, args.state_file)
     else:
         # Plan-only runs must not commit authoritative checkpoints: a
@@ -1034,7 +1146,12 @@ def _notify_run_summary(active):
     """
     triggered, pending = [], []
     for version, entry in active:
-        if entry.get("pr_created"):
+        if entry.get("pending_notification"):
+            pending.append(f"{version} — notification delivery pending")
+        elif entry["status"] == PUBLISHING:
+            pending.append(f"{version} — publishing "
+                           "(upload/completion in progress)")
+        elif entry.get("pr_created"):
             triggered.append(f"{version} ({entry.get('pr_url')})")
         elif entry["status"] == TESTING:
             pending.append(f"{version} — release-testing not yet started "
@@ -1110,6 +1227,8 @@ def main():
 
     args = parser.parse_args()
     if args.command == "run":
+        if args.ci_poll_interval < 0:
+            parser.error("--ci-poll-interval must be zero or positive")
         cmd_run(args)
     else:
         cmd_status(args)
