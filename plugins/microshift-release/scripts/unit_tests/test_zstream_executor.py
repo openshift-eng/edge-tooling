@@ -1,0 +1,326 @@
+"""Unit tests for the z-stream executor's pure logic.
+
+Covers the discovery window math, ticket parsing, deadline computation,
+validation classification, CI wait and state transitions. No network
+access (pytest runs with --disable-socket); external calls are mocked.
+"""
+
+import sys
+import os
+import unittest
+from datetime import date, datetime
+from pathlib import Path
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from zstream_executor import (  # noqa: E402
+    AWAITING_BUILDS, ARTIFACTS_FAILED, DONE, FAILED, NEEDS_HUMAN,
+    PUBLISHING, TESTING,
+    _preflight_cache_miss, active_versions, classify_validation,
+    deadline_for, default_since, diagnose, extract_art_key,
+    extract_qe_version, job_statuses_all_terminal, new_entry,
+    release_weekday, wait_for_ci, worker_count,
+)
+
+_IST = ZoneInfo("Asia/Kolkata")
+
+
+def _validation(build_found=True, shipment_found=True, vpn_ok=True,
+                rpm=None, bootc=None):
+    """Build a validate_artifacts.py --json fixture."""
+    return {
+        "build_found": build_found,
+        "build_nvr": "microshift-4.21.8-1.el9" if build_found else None,
+        "vpn_ok": vpn_ok,
+        "shipment_found": shipment_found,
+        "shipment_skipped": shipment_found is None,
+        "rpm_checks": rpm if rpm is not None else [{"check": "rpm_ok", "status": "PASS"}],
+        "bootc_checks": bootc if bootc is not None else [{"check": "bootc_ok", "status": "PASS"}],
+    }
+
+
+class TestDefaultSince(unittest.TestCase):
+    def test_saturday_run_sees_friday(self):
+        # 2026-12-05 Sat → window opens on Fri 2026-12-04
+        self.assertEqual(default_since(date(2026, 12, 5)), date(2026, 12, 4))
+
+    def test_sunday_run(self):
+        self.assertEqual(default_since(date(2026, 12, 6)), date(2026, 12, 4))
+
+    def test_monday_run(self):
+        self.assertEqual(default_since(date(2026, 12, 7)), date(2026, 12, 4))
+
+    def test_friday_is_inclusive(self):
+        self.assertEqual(default_since(date(2026, 12, 4)), date(2026, 12, 4))
+
+    def test_midweek_uses_previous_friday(self):
+        # 2026-12-03 Thu → previous Friday is 6 days back
+        self.assertEqual(default_since(date(2026, 12, 3)), date(2026, 11, 27))
+
+
+class TestExtractQeVersion(unittest.TestCase):
+    def test_zstream(self):
+        self.assertEqual(
+            extract_qe_version("[QE] 4.21.8 MicroShift Release Testing (2026-Dec-04)"),
+            "4.21.8")
+
+    def test_major_version(self):
+        self.assertEqual(
+            extract_qe_version("[QE] 5.0.2 MicroShift Release Testing (2026-Nov-17)"),
+            "5.0.2")
+
+    def test_schedule_story_is_rejected(self):
+        self.assertIsNone(extract_qe_version("Release 4.21.18 [2026-Jun-03]"))
+
+    def test_ec_version_is_rejected(self):
+        # part 2 is z-stream only; EC/RC tickets must not be picked up
+        self.assertIsNone(
+            extract_qe_version("[QE] 4.22.0-ec.5 MicroShift Release Testing"))
+
+    def test_art_request_is_rejected(self):
+        self.assertIsNone(extract_qe_version("Create MicroShift zstream for 4.21.8"))
+
+    def test_empty(self):
+        self.assertIsNone(extract_qe_version(""))
+        self.assertIsNone(extract_qe_version(None))
+
+
+class TestExtractArtKey(unittest.TestCase):
+    def test_finds_art_link(self):
+        links = [
+            {"type": {"name": "Relates"},
+             "inwardIssue": {"key": "USHIFT-6945"},
+             "outwardIssue": {"key": "ART-12345"}},
+            {"type": {"name": "Cloners"},
+             "inwardIssue": {"key": "USHIFT-6945"}},
+        ]
+        self.assertEqual(extract_art_key(links), "ART-12345")
+
+    def test_no_art_link(self):
+        self.assertIsNone(extract_art_key([]))
+        self.assertIsNone(extract_art_key(None))
+
+    def test_art_on_inward_side(self):
+        links = [{"inwardIssue": {"key": "ART-999"}}]
+        self.assertEqual(extract_art_key(links), "ART-999")
+
+
+class TestReleaseWeekday(unittest.TestCase):
+    def test_tuesday_streams(self):
+        for version in ("5.0.3", "4.22.24", "4.21.44"):
+            self.assertEqual(release_weekday(version), 1, version)
+
+    def test_wednesday_streams(self):
+        for version in ("4.20.1", "4.19.12"):
+            self.assertEqual(release_weekday(version), 2, version)
+
+    def test_thursday_streams(self):
+        for version in ("4.18.30", "4.16.5"):
+            self.assertEqual(release_weekday(version), 3, version)
+
+    def test_unknown_stream_defaults_to_tuesday(self):
+        self.assertEqual(release_weekday("6.1.0"), 1)
+
+    def test_garbage_defaults(self):
+        self.assertEqual(release_weekday(""), 1)
+        self.assertEqual(release_weekday(None), 1)
+
+
+class TestDeadline(unittest.TestCase):
+    def test_friday_created_tuesday_stream_due_tuesday(self):
+        # 2026-11-27 is a Friday; 4.21 ships Tuesdays → 2026-12-01
+        deadline = deadline_for("2026-11-27", "4.21.9")
+        self.assertEqual(deadline, datetime(2026, 12, 1, 9, tzinfo=_IST))
+
+    def test_friday_created_wednesday_stream_due_wednesday(self):
+        deadline = deadline_for("2026-11-27", "4.19.12")
+        self.assertEqual(deadline, datetime(2026, 12, 2, 9, tzinfo=_IST))
+
+    def test_friday_created_thursday_stream_due_thursday(self):
+        deadline = deadline_for("2026-11-27", "4.18.30")
+        self.assertEqual(deadline, datetime(2026, 12, 3, 9, tzinfo=_IST))
+
+    def test_late_ticket_gets_the_following_week(self):
+        # Ticket created Monday 2026-11-30 for a Tuesday stream → the
+        # Tuesday after (2026-12-01 is the very next day)
+        deadline = deadline_for("2026-11-30", "4.21.9")
+        self.assertEqual(deadline, datetime(2026, 12, 1, 9, tzinfo=_IST))
+
+
+class TestPreflightCacheMiss(unittest.TestCase):
+    def test_cache_miss_detected(self):
+        pre = {"checks": [
+            {"check": "gh_auth", "status": "PASS"},
+            {"check": "s3_rpms", "status": "FAIL",
+             "reason": "brew-rpms.tar does not contain RPMs"},
+        ]}
+        self.assertTrue(_preflight_cache_miss(pre))
+
+    def test_other_failures_are_not_cache_misses(self):
+        pre = {"checks": [{"check": "gh_auth", "status": "FAIL"}]}
+        self.assertFalse(_preflight_cache_miss(pre))
+
+    def test_garbage(self):
+        self.assertFalse(_preflight_cache_miss(None))
+        self.assertFalse(_preflight_cache_miss({}))
+
+
+class TestClassifyValidation(unittest.TestCase):
+    def test_ready(self):
+        self.assertEqual(classify_validation(_validation()), "ready")
+
+    def test_no_build_is_not_ready_not_failed(self):
+        # A missing build produces FAIL checks, but the flag says wait.
+        out = _validation(build_found=False, shipment_found=False,
+                          rpm=[{"check": "rpm_packages_list", "status": "FAIL"}])
+        self.assertEqual(classify_validation(out), "not_ready")
+
+    def test_rpm_built_but_shipment_mr_missing_is_not_ready(self):
+        out = _validation(shipment_found=False,
+                          bootc=[{"check": "bootc_shipment_mr", "status": "FAIL"}])
+        self.assertEqual(classify_validation(out), "not_ready")
+
+    def test_built_but_failing_checks_is_failed(self):
+        out = _validation(rpm=[{"check": "rpm_commit_id", "status": "FAIL"},
+                               {"check": "rpm_ok", "status": "PASS"}])
+        self.assertEqual(classify_validation(out), "failed")
+
+    def test_vpn_down_is_inconclusive(self):
+        out = _validation(vpn_ok=False,
+                          rpm=[{"check": "rpm_packages_list", "status": "WARN"}])
+        self.assertEqual(classify_validation(out), "inconclusive")
+
+    def test_warns_are_inconclusive(self):
+        out = _validation(bootc=[{"check": "bootc_shipment_mr", "status": "WARN"}])
+        self.assertEqual(classify_validation(out), "inconclusive")
+
+    def test_shipment_uncheckable_is_inconclusive(self):
+        out = _validation(shipment_found=None)
+        self.assertEqual(classify_validation(out), "inconclusive")
+
+    def test_garbage_is_inconclusive(self):
+        self.assertEqual(classify_validation(None), "inconclusive")
+        self.assertEqual(classify_validation({"unexpected": 1}), "inconclusive")
+
+    def test_skips_do_not_block_ready(self):
+        out = _validation(bootc=[{"check": "bootc_mirror_ec", "status": "SKIP"},
+                                 {"check": "bootc_ok", "status": "PASS"}])
+        self.assertEqual(classify_validation(out), "ready")
+
+
+class TestDiagnose(unittest.TestCase):
+    def test_no_build(self):
+        entry = {"last_validation": {"build_found": False}}
+        self.assertIn("no Brew build", diagnose(entry))
+
+    def test_shipment_missing(self):
+        entry = {"last_validation": {"build_found": True,
+                                     "build_nvr": "microshift-4.21.8-1.el9",
+                                     "shipment_found": False}}
+        self.assertIn("shipment MR is missing", diagnose(entry))
+
+    def test_failing_checks(self):
+        entry = {"last_validation": {"build_found": True, "shipment_found": True,
+                                     "failing": ["rpm_commit_id"]}}
+        self.assertIn("rpm_commit_id", diagnose(entry))
+
+    def test_no_data(self):
+        self.assertIn("not validated", diagnose({}))
+
+
+class TestJobStatuses(unittest.TestCase):
+    def test_all_terminal(self):
+        data = {"jobs": [{"status": "SUCCESS"}, {"status": "FAILURE"}]}
+        self.assertTrue(job_statuses_all_terminal(data))
+
+    def test_pending(self):
+        data = {"jobs": [{"status": "SUCCESS"}, {"status": "PENDING"}]}
+        self.assertFalse(job_statuses_all_terminal(data))
+
+    def test_not_started(self):
+        data = {"jobs": [{"status": "--"}]}
+        self.assertFalse(job_statuses_all_terminal(data))
+
+    def test_empty_is_not_terminal(self):
+        self.assertFalse(job_statuses_all_terminal({"jobs": []}))
+        self.assertFalse(job_statuses_all_terminal(None))
+
+
+class TestActiveVersions(unittest.TestCase):
+    def test_only_non_terminal_in_version_order(self):
+        state = {"versions": {
+            "5.0.3": {"version": "5.0.3", "status": DONE},
+            "4.21.44": {"version": "4.21.44", "status": TESTING},
+            "4.22.24": {"version": "4.22.24", "status": NEEDS_HUMAN},
+            "4.19.2": {"version": "4.19.2", "status": AWAITING_BUILDS},
+            "4.21.40": {"version": "4.21.40", "status": FAILED},
+        }}
+        self.assertEqual([v for v, _ in active_versions(state)],
+                         ["4.19.2", "4.21.44"])
+
+    def test_empty(self):
+        self.assertEqual(active_versions({"versions": {}}), [])
+
+
+class TestWorkerCount(unittest.TestCase):
+    def test_auto_is_one_per_active_version(self):
+        self.assertEqual(worker_count(0, 3), 3)
+        self.assertEqual(worker_count(0, 1), 1)
+
+    def test_auto_is_capped(self):
+        self.assertEqual(worker_count(0, 12), 8)
+
+    def test_auto_with_no_active_versions(self):
+        self.assertEqual(worker_count(0, 0), 1)
+
+    def test_explicit_request_is_honored(self):
+        self.assertEqual(worker_count(1, 5), 1)   # serial
+        self.assertEqual(worker_count(4, 2), 4)   # idle workers cost nothing
+
+
+class TestWaitForCi(unittest.TestCase):
+    def test_returns_once_all_terminal(self):
+        pending = (0, {"jobs": [{"status": "PENDING"}]})
+        success = (0, {"jobs": [{"status": "SUCCESS"}]})
+        with patch("zstream_executor.run_ci",
+                   side_effect=[pending, success]), \
+             patch("zstream_executor.time.sleep"):
+            out = wait_for_ci("4.21.8", 300, 600)
+        self.assertEqual(out, {"jobs": [{"status": "SUCCESS"}]})
+
+    def test_first_check_terminal_never_sleeps(self):
+        success = (0, {"jobs": [{"status": "SUCCESS"}]})
+        with patch("zstream_executor.run_ci",
+                   return_value=success) as mock_ci, \
+             patch("zstream_executor.time.sleep") as mock_sleep:
+            out = wait_for_ci("4.21.8", 300, 600)
+        self.assertEqual(out, {"jobs": [{"status": "SUCCESS"}]})
+        mock_ci.assert_called_once()
+        mock_sleep.assert_not_called()
+
+    def test_times_out_when_never_terminal(self):
+        pending = (0, {"jobs": [{"status": "PENDING"}]})
+        with patch("zstream_executor.run_ci",
+                   return_value=pending), \
+             patch("zstream_executor.time.sleep"):
+            self.assertIsNone(wait_for_ci("4.21.8", 300, 0))
+
+
+class TestNewEntry(unittest.TestCase):
+    def test_fields(self):
+        ticket = {
+            "ushift_key": "USHIFT-12345", "version": "4.21.8",
+            "created": "2026-12-03", "due_date": "2026-12-07",
+            "art_key": "ART-999",
+        }
+        entry = new_entry(ticket)
+        self.assertEqual(entry["status"], AWAITING_BUILDS)
+        self.assertEqual(entry["ushift_key"], "USHIFT-12345")
+        self.assertEqual(entry["art_key"], "ART-999")
+        self.assertEqual(entry["notifications"], {})
+
+
+if __name__ == "__main__":
+    unittest.main()
