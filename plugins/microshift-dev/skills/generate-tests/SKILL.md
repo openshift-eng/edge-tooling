@@ -289,11 +289,15 @@ Ask user for confirmation:
 
 1. Ask user for the target repository path on their system
 2. Navigate to the target repository
-3. Check current git status — if any file the run will modify (test
-   files *and* the helper/resource files Step 4 may extend) already has
-   unstaged edits, stop and ask the user how to handle them before
-   editing or staging (a later `git add` would sweep them into the
-   commit)
+3. Check current git status — stop and ask the user before proceeding
+   if either condition holds:
+   - any file the run will modify (test files *and* the helper/resource
+     files Step 4 may extend) already has **unstaged edits** — a later
+     `git add` would sweep them into the commit
+   - the **index contains staged changes** (`git diff --cached` is
+     non-empty) — any commit made from the index would include them
+     alongside the generated work; the user must decide whether to
+     commit, stash, or unstage them first
 4. Create new branch: `test-<TICKET-ID>-$(date +%Y%m%d)`
 5. Confirm branch creation and provide branch name
 
