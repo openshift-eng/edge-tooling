@@ -460,10 +460,10 @@ def run_bootc_checks(version_info, meta=None):
     logger.info("Fetching shipment MR for %s...", version)
     shipment = artifacts.fetch_shipment_mr(version)
     if meta is not None:
-        if shipment.get("skipped"):
-            # A skipped lookup is not a missing shipment: keep None so
-            # consumers can distinguish "not checked" from "searched and
-            # absent".
+        if shipment.get("skipped") or shipment.get("search_failed"):
+            # A skipped or failed lookup is not a missing shipment: keep
+            # None so consumers can distinguish "not checked" from
+            # "searched and absent".
             meta["shipment_found"] = None
         else:
             meta["shipment_found"] = bool(shipment.get("found"))
@@ -473,7 +473,7 @@ def run_bootc_checks(version_info, meta=None):
                            "bootc_stage_advisory_url", "bootc_prod_xy0_type",
                            "bootc_prod_advisory_url"}
 
-    if shipment.get("skipped"):
+    if shipment.get("skipped") or shipment.get("search_failed"):
         shipment_results = [_warn(c, shipment["reason"])
                             for c in _BOOTC_CHECKS
                             if c in _SHIPMENT_DEPENDENT]
@@ -484,10 +484,20 @@ def run_bootc_checks(version_info, meta=None):
                              if c in _SHIPMENT_DEPENDENT and c != "bootc_shipment_mr"]
     else:
         shipment_results = [_pass("bootc_shipment_mr", shipment["reason"])]
-        yaml_checks = artifacts.validate_shipment_yaml(shipment, vtype)
-        for yc in yaml_checks:
-            status = "PASS" if yc["valid"] else "FAIL"
-            shipment_results.append(_result(yc["check"], status, yc["reason"]))
+        if shipment.get("changes_failed"):
+            # The MR exists but its /changes lookup was unavailable: the
+            # YAML checks are retryable, not failed — a successful
+            # lookup returning zero YAML files is the real failure.
+            shipment_results += [_warn(c, "Shipment /changes lookup "
+                                       "unavailable — retryable")
+                                 for c in _BOOTC_CHECKS
+                                 if c in _SHIPMENT_DEPENDENT
+                                 and c != "bootc_shipment_mr"]
+        else:
+            yaml_checks = artifacts.validate_shipment_yaml(shipment, vtype)
+            for yc in yaml_checks:
+                status = "PASS" if yc["valid"] else "FAIL"
+                shipment_results.append(_result(yc["check"], status, yc["reason"]))
 
     # Add skips for X/Y-only checks if this is Z/RC/EC
     covered_checks = {r["check"] for r in shipment_results}

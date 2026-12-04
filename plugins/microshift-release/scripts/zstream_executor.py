@@ -586,12 +586,14 @@ def run_validation(version):
         return None
 
 
-def run_ci(action, version, execute, timeout=None):
+def run_ci(action, version, execute, timeout=None, jobs=None):
     """Run a run_ci-testing.sh action. Returns (rc, parsed_json_or_None)."""
     cmd = ["bash", str(SCRIPTS_DIR / "run_ci-testing.sh"), action, version,
            "--json"]
     if action in _MUTATING_CI_ACTIONS and execute:
         cmd.append("--execute")
+    if jobs:
+        cmd += ["--jobs", ",".join(jobs)]
     rc, out, _ = _run_script(cmd, timeout=timeout or _SCRIPT_TIMEOUT)
     try:
         return rc, (json.loads(out) if out.strip() else None)
@@ -692,6 +694,9 @@ def _retry_pending_notifications(state):
 
     Terminal versions are skipped by normal advancement, so their
     pending deliveries are retried here rather than in advance_version.
+    A delivered ``success`` handover completes the version (DONE) in the
+    same update; a delivered ``test_failed`` message leaves the already
+    terminal FAILED status untouched.
     """
     for entry in state.get("versions", {}).values():
         pend = entry.get("pending_notification")
@@ -700,7 +705,11 @@ def _retry_pending_notifications(state):
         if notify(pend["text"]):
             entry.setdefault("notifications", {})[pend["key"]] = now_iso()
             entry["pending_notification"] = None
-            record_event(entry, "pending notification delivered")
+            if pend["key"] == "success" and entry.get("status") == PUBLISHING:
+                entry["status"] = DONE
+                record_event(entry, "published → DONE (handover delivered)")
+            else:
+                record_event(entry, "pending notification delivered")
 
 
 # ---------------------------------------------------------------------------
@@ -830,6 +839,15 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
                     # — the same procedure a human follows. Testing
                     # resumes on the next run.
                     rc2, out = run_ci("create-pr", version, execute)
+                    if rc2 == 0 and (out or {}).get("status") == "completed":
+                        # The release already finished: do not refresh a
+                        # cache on a closed PR or restart anything.
+                        entry["status"] = DONE
+                        record_event(entry, "already completed (durable "
+                                     "record: "
+                                     + (out or {}).get("pr", {}).get(
+                                         "url", "closed PR") + ")")
+                        return
                     pr_url = ((out or {}).get("url")
                               or (out or {}).get("pr", {}).get("url"))
                     if pr_url:
@@ -916,8 +934,32 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
                 isinstance(j, dict) and j.get("build_id")
                 for j in (pre_status or {}).get("jobs") or [])
             if prior_builds:
-                logger.info("%s: existing PR already has job attempts; "
-                            "not retriggering", version)
+                # Submit only jobs confirmed as unstarted; running,
+                # completed and failed jobs are left untouched —
+                # retrying confirmed failures is a human decision.
+                unstarted = [
+                    j.get("short_name")
+                    for j in (pre_status or {}).get("jobs") or []
+                    if isinstance(j, dict) and j.get("status") == "--"]
+                if unstarted:
+                    logger.info("%s: submitting unstarted jobs on the "
+                                "existing PR: %s", version,
+                                ", ".join(unstarted))
+                    rc, trig = run_ci("trigger", version, execute,
+                                      jobs=unstarted)
+                    if rc != 0:
+                        if execute:
+                            notify_once(
+                                entry, "error_trigger",
+                                f"MicroShift {version}: triggering the "
+                                f"release tests failed on {entry['pr_url']}. "
+                                "The pipeline will retry on the next run — "
+                                "someone may want to take a look.")
+                        logger.warning("%s: trigger failed", version)
+                        return
+                else:
+                    logger.info("%s: existing PR already has job attempts; "
+                                "not retriggering", version)
                 entry["pr_created"] = True
             else:
                 rc, trig = run_ci("trigger", version, execute)
@@ -1005,10 +1047,15 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
 
         rc, scen = run_ci("scenarios", version, execute)
         if rc == 0:
+            # A job whose results could not be retrieved (status error)
+            # or parsed zero scenarios (total 0) is unavailable, not a
+            # confirmed pass — retry validation next run without
+            # retriggering CI.
             retrieval_errors = [
                 j.get("job", "?")
                 for j in (scen or {}).get("jobs") or []
-                if isinstance(j, dict) and j.get("status") == "error"]
+                if isinstance(j, dict)
+                and (j.get("status") == "error" or not j.get("total"))]
             if retrieval_errors:
                 # Results could not be retrieved for these jobs: not a
                 # confirmed pass — retry validation next run without
@@ -1145,6 +1192,12 @@ def cmd_run(args):
     lock = _acquire_lock(args.state_file)
     state = load_state(args.state_file)
 
+    if args.execute:
+        # Retry pending notifications (and persist the results) before
+        # discovery: a discovery failure must not lose the delivery.
+        _retry_pending_notifications(state)
+        save_state(state, args.state_file)
+
     try:
         tickets = discover_tickets(since)
     except RuntimeError as exc:
@@ -1171,13 +1224,17 @@ def cmd_run(args):
     advanced = 0
     active = active_versions(state)
     workers = worker_count(args.max_workers, len(active))
+    submitted_now = set()
 
     def _advance(entry):
         """Advance one version (in a worker thread); True if it moved."""
         before = entry["status"]
+        before_pr = bool(entry.get("pr_created"))
         advance_version(entry, args.execute,
                         args.ci_poll_interval, args.ci_timeout)
         entry["last_checked"] = now_iso()
+        if not before_pr and entry.get("pr_created"):
+            submitted_now.add(entry["version"])
         return entry["status"] != before
 
     # Concurrent script invocations share one lazily-created venv: make
@@ -1199,7 +1256,7 @@ def cmd_run(args):
             except Exception:  # one version must not kill the run
                 logger.exception("advance failed for %s", version)
 
-    _notify_run_summary(active)
+    _notify_run_summary(active, submitted_now)
 
     if args.execute:
         # Retry notifications that earlier runs failed to deliver
@@ -1242,17 +1299,18 @@ def _heartbeat_run_error(state, execute):
         state["run_errors"]["last_notified_date"] = today
 
 
-def _notify_run_summary(active):
+def _notify_run_summary(active, submitted_now=None):
     """Post a summary when versions are still pending.
 
     The summary answers "what happened this run" at a glance: which
-    versions had their testing triggered, which are still pending and
-    why, and that pending versions are reattempted on the next run.
-    Posted on every run with pending versions — twice daily under the
-    Mon-Thu 09:00/15:00 IST schedule, where the afternoon post doubles
-    as a status update (it also means the 15:00 reattempt did not clear
-    them).
+    versions had their testing submitted *this run*, which are still
+    waiting on earlier submissions (CI running or wait budget
+    exhausted), which are pending and why, and that pending versions
+    are reattempted on the next run. Posted on every run with pending
+    versions — twice daily under the Mon-Thu 09:00/15:00 IST schedule,
+    where the afternoon post doubles as a status update.
     """
+    submitted_now = submitted_now or set()
     triggered, pending = [], []
     for version, entry in active:
         if entry.get("pending_notification"):
@@ -1261,7 +1319,11 @@ def _notify_run_summary(active):
             pending.append(f"{version} — publishing "
                            "(upload/completion in progress)")
         elif entry.get("pr_created"):
-            triggered.append(f"{version} ({entry.get('pr_url')})")
+            if version in submitted_now:
+                triggered.append(f"{version} ({entry.get('pr_url')})")
+            else:
+                pending.append(f"{version} — tests submitted earlier, "
+                               "awaiting CI results")
         elif entry["status"] == TESTING:
             pending.append(f"{version} — release-testing not yet started "
                            "(preflight, cache or /test trigger issue)")

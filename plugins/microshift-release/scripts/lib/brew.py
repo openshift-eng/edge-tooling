@@ -172,7 +172,8 @@ def _search_brew(brew_version):
     directly for older builds.
 
     Returns:
-        str: HTML content of the search results page, or empty string.
+        str: HTML content of the search results page, or None when the
+        search itself failed (callers must not treat that as "no match").
     """
     terms = f"microshift-{brew_version}-*"
     url = BREW_SEARCH_URL.format(terms=requests.utils.quote(terms, safe="*"))
@@ -182,7 +183,7 @@ def _search_brew(brew_version):
             return resp.text
     except requests.RequestException as exc:
         logger.debug("Brew search failed for %s: %s", brew_version, exc)
-    return ""
+    return None
 
 
 def _parse_build_matches(html, brew_version):
@@ -219,18 +220,17 @@ def get_build_info(version, release_type):
     matches = _parse_build_matches(html, brew_version)
 
     # Fallback: search Brew directly for older builds
-    search_html = ""
     if not matches:
         logger.info("NVR not on package page, searching Brew for %s...", brew_version)
         search_html = _search_brew(brew_version)
+        if search_html is None:
+            # The search itself failed: an unavailable lookup is not a
+            # confirmed miss. None keeps the result unknown for callers
+            # that distinguish (e.g. the z-stream executor).
+            return {"found": None}
         matches = _parse_build_matches(search_html, brew_version)
 
     if not matches:
-        if not html and not search_html:
-            # Both lookups produced nothing — a connectivity failure,
-            # not a confirmed miss. None keeps the result unknown for
-            # callers that distinguish (e.g. the z-stream executor).
-            return {"found": None}
         return {"found": False}
 
     first_nvr, date_str, commit = matches[0]
@@ -275,7 +275,8 @@ def find_latest_rc(minor):
     except requests.RequestException as exc:
         logger.debug("Brew package page unavailable, will search directly: %s", exc)
     search_html = _search_brew(f"{minor}.0~rc*")
-    combined += search_html
+    if search_html:
+        combined += search_html
 
     matches = rc_pattern.findall(combined)
     if not matches:
@@ -332,7 +333,8 @@ def get_build_id(version, release_type):
         brew_version = (version.replace("-", "~")
                         if release_type in ("RC", "EC") else version)
         search_html = _search_brew(brew_version)
-        build_id = _extract_build_id_for_nvr(search_html, nvr)
+        if search_html:
+            build_id = _extract_build_id_for_nvr(search_html, nvr)
     return build_id
 
 

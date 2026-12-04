@@ -564,6 +564,23 @@ def _completion_comment_body(version):
             "Artifacts uploaded to S3.")
 
 
+def _has_trusted_completion_record(comments, version, trusted_login=None):
+    """True when a completion-marker comment has a trusted author.
+
+    Trusted identities are GitHub App bots (login ending in ``[bot]``)
+    and the given trusted login (the current user). A matching comment
+    from any other author must not mark a release completed.
+    """
+    marker = f"Automated release testing for {version} completed"
+    for comment in comments:
+        author = (comment.get("author") or {}).get("login", "")
+        trusted = author.endswith("[bot]") or (
+            trusted_login and author == trusted_login)
+        if marker in (comment.get("body") or "") and trusted:
+            return True
+    return False
+
+
 def _completed_release_pr(pr_title, version, trusted_login=None):
     """Durable completion record: a closed PR with our completion comment.
 
@@ -583,7 +600,6 @@ def _completed_release_pr(pr_title, version, trusted_login=None):
     if not closed:
         return "none", None
     candidates = closed if isinstance(closed, list) else [closed]
-    marker = f"Automated release testing for {version} completed"
     for pr in candidates:
         view = subprocess.run(
             ["gh", "pr", "view", str(pr["number"]),
@@ -597,12 +613,8 @@ def _completed_release_pr(pr_title, version, trusted_login=None):
             comments = json.loads(view.stdout).get("comments", [])
         except ValueError:
             return "error", f"non-JSON comment data for PR #{pr['number']}"
-        for comment in comments:
-            author = (comment.get("author") or {}).get("login", "")
-            trusted = author.endswith("[bot]") or (
-                trusted_login and author == trusted_login)
-            if marker in (comment.get("body") or "") and trusted:
-                return "completed", pr
+        if _has_trusted_completion_record(comments, version, trusted_login):
+            return "completed", pr
     return "none", None
 
 
@@ -989,6 +1001,14 @@ def cmd_trigger(args):
     failed = [s for s in statuses if s["status"] in failed_statuses]
     jobs_to_trigger = not_started + failed
 
+    if args.jobs:
+        # Restricted mode (used by the z-stream executor's recovery
+        # path): submit only the named jobs — e.g. confirmed-unstarted
+        # ones — without retrying confirmed failures.
+        allowed = {j.strip() for j in args.jobs.split(",") if j.strip()}
+        jobs_to_trigger = [s for s in jobs_to_trigger
+                           if s["short_name"] in allowed]
+
     if not jobs_to_trigger:
         print(json.dumps({
             "action": "trigger",
@@ -1077,13 +1097,13 @@ def cmd_complete(args):
     pr = prow.find_release_testing_pr(v["pr_title"])
     if pr is None:
         # A retry whose close already succeeded: the PR is no longer
-        # open. Reconcile the durable completion record (the marker
-        # comment) before reporting success — a closed PR without it
-        # would be recreated by a stateless create-pr.
+        # open. Reconcile the durable completion record (the trusted
+        # marker comment) before reporting success — a closed PR without
+        # it would be recreated by a stateless create-pr.
         closed = prow.find_release_testing_pr(v["pr_title"], state="closed")
         if closed and not isinstance(closed, list):
-            marker = (f"Automated release testing for {v['version']} "
-                      "completed")
+            identity, detail = git_ops.gh_identity()
+            trusted_login = detail if identity == "user" else None
             view = subprocess.run(
                 ["gh", "pr", "view", str(closed["number"]),
                  "--repo", prow.GH_REPO, "--json", "comments"],
@@ -1092,12 +1112,24 @@ def cmd_complete(args):
             has_record = False
             if view.returncode == 0:
                 try:
-                    has_record = any(
-                        marker in (c.get("body") or "")
-                        for c in json.loads(view.stdout).get("comments", []))
+                    comments = json.loads(view.stdout).get("comments", [])
+                    has_record = _has_trusted_completion_record(
+                        comments, v["version"], trusted_login)
                 except ValueError:
                     pass
             if not has_record:
+                if not args.execute:
+                    print(json.dumps({
+                        "action": "complete",
+                        "status": "plan",
+                        "pr_number": closed["number"],
+                        "pr_url": closed["url"],
+                        "actions": [
+                            (f"Post completion-record comment on the "
+                             f"already-closed PR #{closed['number']}"),
+                        ],
+                    }))
+                    return
                 comment_result = subprocess.run(
                     ["gh", "pr", "comment", str(closed["number"]),
                      "--repo", prow.GH_REPO,
@@ -1318,11 +1350,14 @@ def cmd_download(args):
         }))
         return
 
-    # Each attempt starts clean: leftovers from a previous, possibly
-    # partial attempt must not leak into this attempt's upload archive.
-    if os.path.isdir(download_dir):
-        shutil.rmtree(download_dir)
-    os.makedirs(download_dir, exist_ok=True)
+    # Each attempt downloads into a fresh staging directory and replaces
+    # the final one only when every copy succeeds: a partial attempt
+    # must not destroy the previous complete download, and the staging
+    # directory must not contaminate a later archive.
+    staging_dir = f"{download_dir}.staging"
+    if os.path.isdir(staging_dir):
+        shutil.rmtree(staging_dir)
+    os.makedirs(staging_dir, exist_ok=True)
 
     results = []
     for s in completed:
@@ -1330,7 +1365,7 @@ def cmd_download(args):
             f"gs://test-platform-results-public/{prow.GCS_PR_PREFIX}/"
             f"{pr['number']}/{s['job']}/{s['build_id']}/"
         )
-        job_dir = os.path.join(download_dir, s["short_name"])
+        job_dir = os.path.join(staging_dir, s["short_name"])
         os.makedirs(job_dir, exist_ok=True)
         logger.info("Downloading %s → %s", s["short_name"], job_dir)
 
@@ -1341,12 +1376,16 @@ def cmd_download(args):
         results.append({
             "job": s["short_name"],
             "status": s["status"],
-            "path": job_dir,
+            "path": os.path.join(download_dir, s["short_name"]),
             "success": dl_result.returncode == 0,
             "error": dl_result.stderr.strip() if dl_result.returncode != 0 else None,
         })
 
     all_ok = all(r["success"] for r in results)
+    if all_ok:
+        if os.path.isdir(download_dir):
+            shutil.rmtree(download_dir)
+        os.replace(staging_dir, download_dir)
     output = {
         "action": "download",
         "status": "completed" if all_ok else "partial",
@@ -1474,6 +1513,10 @@ def main():
         sp = subparsers.add_parser(name, help=help_text)
         sp.add_argument("version", help="MicroShift version (X.Y.Z, X.Y.Z-rc.N, X.Y.Z-ec.N)")
         sp.add_argument("--json", action="store_true", dest="json_output", help="JSON output")
+        if name == "trigger":
+            sp.add_argument("--jobs", default="",
+                            help="Comma-separated job short names to submit "
+                                 "(default: all not-started and failed)")
         if mutating:
             sp.add_argument("--execute", action="store_true", help="Execute (default: dry-run)")
         sp.set_defaults(func=handler)
