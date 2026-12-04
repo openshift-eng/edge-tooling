@@ -146,9 +146,14 @@ test-case or coverage document (glob for `test-cases*.md`,
 `coverage*.md`). If one exists, **verify it actually covers this feature/ticket first** —
 check its title, ticket references, or coverage scope; an unrelated
 `COVERAGE.md` anywhere in the workspace must not capture this run's
-output. Only then: **append new test cases to it** using its existing ID
-scheme and status vocabulary, and update its coverage summary — do not
-create a parallel document. Only create
+output. Then, **before writing to it**, check the document for unstaged
+edits and staged changes — stop and ask the user how to handle them;
+the run must never sweep pre-existing document edits into its changes.
+(This check runs here, before the run's own edits exist, which is why
+the Step 5.1 guard excludes the coverage document.) Only then: **append
+new test cases to it** using its existing ID scheme and status
+vocabulary, and update its coverage summary — do not create a parallel
+document. Only create
 a new document (named `test_cases_<TICKET-ID>.md` in the current working
 directory) when none exists.
 
@@ -295,10 +300,15 @@ Ask user for confirmation:
 1. Ask user for the target repository path on their system
 2. Navigate to the target repository
 3. Check current git status — stop and ask the user before proceeding
-   if either condition holds:
-   - any file the run will modify (test files *and* the helper/resource
-     files Step 4 may extend) already has **unstaged edits** — a later
-     `git add` would sweep them into the commit
+   if any condition holds. The guard covers test files, the helper and
+   resource files Step 4 may extend, and any other file the run will
+   modify — **except the coverage document, which Step 3 checks before
+   the run first writes it** (see Step 3's merge rule):
+   - a file the run will modify already has **unstaged edits** — a
+     later `git add` would sweep them into the commit
+   - a helper or resource file the run will extend already exists as
+     **untracked** (created but never committed) — staging it would
+     sweep the user's uncommitted work into the generated commit
    - the **index contains staged changes** (`git diff --cached` is
      non-empty) — any commit made from the index would include them
      alongside the generated work; the user must decide whether to
@@ -412,15 +422,17 @@ Provide:
 - **Runtime cost estimate** per generated scenario, with a warning if the
   suite approaches the CI scenario window
 
-**Write results back into the coverage document** (and if it lives in the
-target repository, restage it — `git add <coverage-document>` — because
-the Step 5.3 staging happened before these writes and the index would
-otherwise hold the pre-update version): update each generated test
+**Write results back into the coverage document**: update each generated test
 case's status there (e.g., "Written (not run)") and record, per test: file,
 line, verification done (dry-run/lint/format check/behavioral repro), and
 verification still needed (real-host run). The coverage document is the
 single authority — the summary report must not be the only place the state
-lives.
+lives. **Restage it** (`git add <coverage-document>`) only when Step 5 ran
+and its validation passed — the Step 5.3 staging happened before these
+writes, so the index would otherwise hold the pre-update version. When
+validation could not run or did not pass, or on the no-scenarios path
+(Step 5 skipped entirely), leave the document unstaged and say so in
+the summary — never stage a document the run's guards did not cover.
 
 **Emit knowledge candidates**: for every manual fix, validation surprise, or
 harness constraint discovered during the run, emit a candidate entry for the

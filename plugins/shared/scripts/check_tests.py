@@ -118,7 +118,7 @@ def _flush(tests, current, doc_buf, tag_buf):
 
 
 FULFILLS = re.compile(r"Fulfills?\s+([A-Z][A-Z0-9]+-\d+)\s+AC\s*#?(\d+)", re.IGNORECASE)
-AC_MENTION = re.compile(r"AC\s*#?(\d+)")
+AC_MENTION = re.compile(r"AC\s*#?(\d+)", re.IGNORECASE)
 
 
 def _markers_from_text(text):
