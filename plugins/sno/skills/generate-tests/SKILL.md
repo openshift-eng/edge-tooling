@@ -335,7 +335,9 @@ Ask user for confirmation:
 
 ```bash
 # Quote the path; if cd fails (wrong path, spaces), STOP — never run git
-# commands in the previous directory
+# commands in the previous directory. Treat user-provided paths as data,
+# not shell syntax: double quotes do NOT stop $(...) or backticks — if a
+# path contains substitution syntax, stop and ask the user for a clean one
 cd "<user-provided-target-repo-path>" || exit 1
 git status
 # checkout -b fails if the branch already exists — stop rather than
@@ -416,8 +418,9 @@ must land in the index, not just on disk:
 ```bash
 cd "<user-provided-target-repo-path>" || exit 1
 # stage every modified file — helper/resource files extended in Step 4
-# must land with the tests that use them
-git add <every-modified-file-including-helpers-and-resources>
+# must land with the tests that use them. If git add fails (file ignored
+# by Git, index locked), STOP — do not report ready-to-commit.
+git add <every-modified-file-including-helpers-and-resources> || exit 1
 git status
 ```
 

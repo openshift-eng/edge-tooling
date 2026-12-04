@@ -77,6 +77,9 @@ def extract_robot(path):
             if not in_cases or not stripped:
                 continue
             if not line[0].isspace():
+                if stripped.startswith("#"):
+                    # a comment line, not a test name
+                    continue
                 _flush(tests, current, doc_buf, tag_buf)
                 current = Test(stripped, "", [], [], path, lineno)
                 doc_buf, tag_buf = [], []
@@ -98,6 +101,8 @@ def extract_robot(path):
                     tag_buf.append(stripped[3:].strip())
             else:
                 # a keyword call: the test body starts; docs/tags are done
+                # and later continuations belong to the body, not a setting
+                active_setting = None
                 if doc_buf and current.doc == "":
                     current.doc = " ".join(doc_buf)
                 if tag_buf and not current.tags:
@@ -143,42 +148,90 @@ def _markers_from_text(text):
     return []
 
 
-GINKGO_IT = re.compile(r'(?:^|[\s(])(?:\w+\.)?(?:It|PIt|FIt)\(\s*"((?:[^"\\]|\\.)*)"')
+GINKGO_SPEC = re.compile(
+    r'(?:^|[\s(])(?:\w+\.)?(?:It|PIt|FIt|Entry|PEntry|FEntry)\(\s*'
+    r'(?:"((?:[^"\\]|\\.)*)"|`([^`]*)`)')
+
+
+def _strip_go_comment(line):
+    """Remove a // comment, respecting double-quoted and raw (backtick)
+    strings — a title like "GET https://example.test" keeps its slashes."""
+    out = []
+    in_dq = False
+    in_raw = False
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if in_raw:
+            if c == '`':
+                in_raw = False
+            out.append(c)
+        elif c == '"' and (i == 0 or line[i - 1] != '\\'):
+            in_dq = not in_dq
+            out.append(c)
+        elif c == '`' and not in_dq:
+            in_raw = True
+            out.append(c)
+        elif not in_dq and line[i:i + 2] == '//':
+            break
+        else:
+            out.append(c)
+        i += 1
+    return ''.join(out)
+
+
+def _decode_title(raw):
+    """Decode a title literal: unicode_escape only when escapes are present
+    (it corrupts UTF-8 — 'café' would become 'cafÃ©' without this guard)."""
+    if '\\' in raw:
+        return raw.encode('utf-8').decode('unicode_escape')
+    return raw
 
 
 def extract_ginkgo(path):
-    """Ginkgo extractor: It()/PIt()/FIt() titles; tags are bracket prefixes;
-    traceability markers come from Jira keys + 'AC #n' in the title or the
-    comment line directly above."""
+    """Ginkgo extractor: It()/Entry() titles (double-quoted or raw-string);
+    tags are bracket prefixes; traceability from Label() calls on the spec
+    or the comment line directly above it."""
     tests = []
     with open(path, encoding="utf-8") as fh:
         lines = fh.readlines()
-    joined = "\n".join(re.sub(r"//.*", "", l) for l in lines)
-    for lineno, line in enumerate(lines):
-        # Strip line comments before matching, so commented-out It()
-        # declarations are not counted as tests
-        code = re.sub(r"//.*", "", line)
-        for m in GINKGO_IT.finditer(code):
-            title = m.group(1).encode().decode("unicode_escape")
+    stripped = [_strip_go_comment(l) for l in lines]
+    # Per-line offsets into the joined text, so two specs sharing a title
+    # each locate their own call (and a title containing 'func(' cannot
+    # derail the body search, which starts after the title's closing quote)
+    offsets = []
+    pos = 0
+    for sline in stripped:
+        offsets.append(pos)
+        pos += len(sline) + 1  # +1 for the newline join
+    joined = "\n".join(stripped)
+    for lineno, code in enumerate(stripped):
+        for m in GINKGO_SPEC.finditer(code):
+            raw_title = m.group(1) if m.group(1) is not None else m.group(2)
+            title = _decode_title(raw_title)
             tags = re.findall(r"\[([^\]]+)\]", title)
             # Traceability convention (ADR 0025): Label("<ticket>", "ac-<n>")
-            # on the It() spec. Labels may sit on continuation lines, so
-            # scan from the It( to the start of its function body.
-            start = m.start()
-            # take the text from this It( up to 'func(' in the joined code
-            it_at = joined.find(code[start:start+len(title)+8])
-            func_at = joined.find("func(", it_at)
-            call_text = joined[it_at:func_at] if it_at >= 0 and func_at > it_at else code
+            # on the spec — labels may sit on continuation lines, so scan
+            # from this spec's title end to its function body
+            spec_start = offsets[lineno] + m.start()
+            end = offsets[lineno] + m.end()
+            func_at = joined.find("func(", end)
+            call_text = joined[spec_start:func_at] if func_at > end else code
             markers = _markers_from_labels(call_text)
             if not markers:
-                # fallback: markers in the comment line directly above
-                preceding = lines[lineno - 1] if lineno > 0 else ""
-                markers = _markers_from_text(title) or _markers_from_text(preceding)
+                # fallback: markers in the title, or in the comment line
+                # directly above — only when that line IS a comment (an
+                # adjacent spec's code must not donate its markers)
+                markers = _markers_from_text(title)
+                if not markers and lineno > 0:
+                    preceding = lines[lineno - 1]
+                    if preceding.strip().startswith("//"):
+                        markers = _markers_from_text(preceding)
             tests.append(Test(title, "", tags, markers, path, lineno + 1, kind="ginkgo"))
     return tests
 
 
-LABEL_CALL = re.compile(r'Label\(\s*("[^"]*"(?:\s*,\s*"[^"]*")*)\s*\)')
+LABEL_CALL = re.compile(r'Label\(\s*("[^"]*"(?:\s*,\s*"[^"]*")*)\s*,?\s*\)')
 AC_LABEL = re.compile(r'^ac-(\d+)$', re.IGNORECASE)
 
 
@@ -187,8 +240,8 @@ def _markers_from_labels(call_text):
     markers = []
     for args_m in LABEL_CALL.finditer(call_text):
         labels = re.findall(r'"([^"]*)"', args_m.group(1))
-        ticket = next((l for l in labels if JIRA_KEY.fullmatch(l.upper())), None)
-        acs = [int(AC_LABEL.match(l).group(1)) for l in labels if AC_LABEL.match(l)]
+        ticket = next((lbl for lbl in labels if JIRA_KEY.fullmatch(lbl.upper())), None)
+        acs = [int(AC_LABEL.match(lbl).group(1)) for lbl in labels if AC_LABEL.match(lbl)]
         if ticket and acs:
             markers.extend((ticket.upper(), ac) for ac in acs)
     return markers
@@ -217,8 +270,13 @@ def extract_shell(path):
             break
     header_doc = " ".join(header)
     for lineno, line in enumerate(lines):
+        if line.lstrip().startswith("#"):
+            continue  # a commented-out check is not a check
         for m in SHELL_CHECK.finditer(line):
-            tests.append(Test(m.group(2), header_doc, [], [], path, lineno + 1, kind="shell"))
+            name = m.group(2)
+            if any(t.name == name for t in tests):
+                continue  # pass "x" / fail "x" across branches is one logical check
+            tests.append(Test(name, header_doc, [], [], path, lineno + 1, kind="shell"))
     manifest_path = os.path.splitext(path)[0] + ".trace.json"
     if os.path.exists(manifest_path):
         import json
@@ -304,7 +362,9 @@ def check_c2_c7(report, tests):
             report.warn(t, "C2", "no traceability marker (Fulfills <TICKET> AC #n / Jira key + AC #n)")
             continue
         for ticket, ac in t.markers:
-            by_marker.setdefault((ticket, ac), []).append(t)
+            group = by_marker.setdefault((ticket, ac), [])
+            if t not in group:
+                group.append(t)
     # C7 duplicate suspects: same (ticket, ac) claimed by tests with similar
     # names — only the tests forming a similar pair fail; an unrelated test
     # claiming the same AC warns as intentional-sharing candidate
@@ -389,12 +449,14 @@ def main():
             print(f"FAIL  [input] {p}: path does not exist")
             report.fails += 1
 
+    extracted_any = False
     for path in _iter_files(args.paths):
         ext = os.path.splitext(path)[1]
         extractor = EXTRACTORS.get(ext)
         if not extractor:
             print(f"skip  {path}: no extractor for {ext}")
             continue
+        extracted_any = True
         try:
             tests = extractor(path)
         except Exception as e:  # noqa: BLE001
@@ -402,6 +464,12 @@ def main():
             report.fails += 1
             continue
         all_tests.extend(tests)
+    if not extracted_any:
+        # an empty directory or an unsupported file passed the existence
+        # check — that is a validation bypass, not a green result
+        print("FAIL  [input] no test files could be checked in the given "
+              "paths (supported: .robot, .go, .sh)")
+        report.fails += 1
 
     for t in all_tests:
         if t.kind == "shell-phantom":
@@ -428,6 +496,10 @@ def main():
 
     for line in report.lines:
         print(line)
+    if args.ci_window:
+        print(f"[C8] CI scenario window declared: {args.ci_window} minutes "
+              "(declaration only — suite runtime estimation is the "
+              "generate-tests skill's job)")
     print(f"\n{len(all_tests)} tests checked: {report.fails} FAIL, {report.warns} WARN")
 
     if by_marker:
