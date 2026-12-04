@@ -21,8 +21,9 @@ from zstream_executor import (  # noqa: E402
     _preflight_cache_miss, active_versions, classify_validation,
     deadline_for, default_since, diagnose, extract_art_key,
     extract_qe_version, job_statuses_all_terminal, new_entry,
-    release_weekday, scenario_failure_details, supported_stream,
-    wait_for_ci, worker_count,
+    post_marker, derive_durable_records, release_weekday,
+    scenario_failure_details, supported_stream, wait_for_ci, worker_count,
+    _DEADLINE_MARKER, _FAILED_MARKER, _UPLOADED_MARKER,
 )
 
 _IST = ZoneInfo("Asia/Kolkata")
@@ -404,6 +405,91 @@ class TestWaitForCi(unittest.TestCase):
             self.assertIsNone(wait_for_ci("4.21.8", 1200, 60))
         mock_sleep.assert_called_once_with(60)
         mock_ci.assert_called_once()
+
+
+class TestDeriveDurableRecords(unittest.TestCase):
+    def test_no_markers(self):
+        self.assertEqual(
+            derive_durable_records(["some human comment", "another"]),
+            {"failed": False, "needs_human": False,
+             "upload_done": False, "s3_url": None})
+
+    def test_failed_marker(self):
+        rec = derive_durable_records(
+            [_FAILED_MARKER + " — e2e-aws-tests-release: sigstore"])
+        self.assertTrue(rec["failed"])
+
+    def test_deadline_marker(self):
+        rec = derive_durable_records([_DEADLINE_MARKER + " — no build"])
+        self.assertTrue(rec["needs_human"])
+
+    def test_uploaded_marker_parses_s3_url(self):
+        rec = derive_durable_records(
+            [_UPLOADED_MARKER + " — https://release-testing-results"
+             ".s3.us-west-2.amazonaws.com/microshift/4.21.9/x.tar.gz."])
+        self.assertTrue(rec["upload_done"])
+        self.assertEqual(
+            rec["s3_url"],
+            "https://release-testing-results.s3.us-west-2.amazonaws.com"
+            "/microshift/4.21.9/x.tar.gz")
+
+    def test_garbage(self):
+        self.assertEqual(derive_durable_records(None),
+                         {"failed": False, "needs_human": False,
+                          "upload_done": False, "s3_url": None})
+        self.assertEqual(derive_durable_records([42, None]),
+                         {"failed": False, "needs_human": False,
+                          "upload_done": False, "s3_url": None})
+
+    def test_markers_do_not_collide(self):
+        # A marker must not be triggered by a comment merely mentioning
+        # the phrase mid-sentence.
+        rec = derive_durable_records(
+            ["discussing the TEST FAILED outcome from last week"])
+        self.assertFalse(rec["failed"])
+
+
+class TestPostMarker(unittest.TestCase):
+    def _entry(self):
+        return {"ushift_key": "USHIFT-7661"}
+
+    @patch("zstream_executor.jira_client.add_comment")
+    @patch("zstream_executor.jira_client.get_issue_comments")
+    def test_posts_when_absent(self, mock_get, mock_add):
+        mock_get.return_value = [{"body": "unrelated comment"}]
+        mock_add.return_value = True
+        self.assertTrue(
+            post_marker(self._entry(), _FAILED_MARKER, "the message"))
+        mock_add.assert_called_once_with("USHIFT-7661", "the message")
+
+    @patch("zstream_executor.jira_client.add_comment")
+    @patch("zstream_executor.jira_client.get_issue_comments")
+    def test_idempotent_when_already_present(self, mock_get, mock_add):
+        mock_get.return_value = [
+            {"body": _FAILED_MARKER + " — earlier run"}]
+        self.assertTrue(
+            post_marker(self._entry(), _FAILED_MARKER, "the message"))
+        mock_add.assert_not_called()
+
+    @patch("zstream_executor.jira_client.add_comment")
+    @patch("zstream_executor.jira_client.get_issue_comments")
+    def test_unreadable_comments_block(self, mock_get, mock_add):
+        mock_get.return_value = None
+        self.assertFalse(
+            post_marker(self._entry(), _FAILED_MARKER, "the message"))
+        mock_add.assert_not_called()
+
+    @patch("zstream_executor.jira_client.add_comment")
+    @patch("zstream_executor.jira_client.get_issue_comments")
+    def test_post_failure_blocks(self, mock_get, mock_add):
+        mock_get.return_value = []
+        mock_add.return_value = False
+        self.assertFalse(
+            post_marker(self._entry(), _FAILED_MARKER, "the message"))
+
+    def test_missing_ticket_key_blocks(self):
+        self.assertFalse(
+            post_marker({"ushift_key": None}, _FAILED_MARKER, "m"))
 
 
 class TestNewEntry(unittest.TestCase):

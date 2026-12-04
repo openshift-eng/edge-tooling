@@ -139,6 +139,110 @@ def search_jql(jql, fields="summary,status,resolution,labels", max_results=50):
     return _jira_search(jql, fields=fields, max_results=max_results)
 
 
+def _text_to_adf(text):
+    """Wrap plain text as an Atlassian Document Format body (API v3)."""
+    return {
+        "type": "doc",
+        "version": 1,
+        "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": line}]}
+            for line in text.split("\n")
+        ],
+    }
+
+
+def _adf_to_text(node):
+    """Extract plain text from an Atlassian Document Format node."""
+    if not isinstance(node, dict):
+        return ""
+    if node.get("type") == "text":
+        return node.get("text") or ""
+    return "".join(_adf_to_text(child)
+                   for child in node.get("content") or [])
+
+
+def get_issue_comments(issue_key, max_results=100):
+    """Fetch an issue's comments as plain-text bodies.
+
+    Comment bodies arrive in Atlassian Document Format on API v3; they
+    are flattened to text for marker matching. Bodies that are already
+    plain strings (older/other endpoints) pass through unchanged.
+
+    Args:
+        issue_key: e.g. "USHIFT-7661".
+        max_results: Page size; comments are requested newest first.
+
+    Returns:
+        list[dict] with author/body/created keys, or None on failure.
+    """
+    auth = _get_auth()
+    if auth is None:
+        return None
+    try:
+        resp = requests.get(
+            f"{_JIRA_API}/issue/{issue_key}/comment",
+            params={"maxResults": max_results, "orderBy": "-created"},
+            auth=auth, timeout=30,
+        )
+        if resp.status_code == 404:
+            logger.warning("Jira issue %s not found", issue_key)
+            return None
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as exc:
+        logger.warning("Jira comment fetch failed for %s: %s",
+                       issue_key, exc)
+        return None
+    except ValueError:
+        logger.warning("Jira comment fetch returned non-JSON for %s",
+                       issue_key)
+        return None
+
+    raw = data.get("comments") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return None
+    comments = []
+    for comment in raw:
+        if not isinstance(comment, dict):
+            continue
+        body = comment.get("body")
+        text = body if isinstance(body, str) else _adf_to_text(body)
+        comments.append({
+            "author": (comment.get("author") or {}).get("displayName", ""),
+            "body": text,
+            "created": comment.get("created", ""),
+        })
+    return comments
+
+
+def add_comment(issue_key, text):
+    """Post a plain-text comment on an issue (API v3 ADF body).
+
+    Returns:
+        bool: True when posted.
+    """
+    auth = _get_auth()
+    if auth is None:
+        return False
+    try:
+        resp = requests.post(
+            f"{_JIRA_API}/issue/{issue_key}/comment",
+            json={"body": _text_to_adf(text)},
+            auth=auth,
+            headers={"Content-Type": "application/json"},
+            timeout=30,
+        )
+        if resp.status_code == 404:
+            logger.warning("Jira issue %s not found", issue_key)
+            return False
+        resp.raise_for_status()
+        return True
+    except requests.RequestException as exc:
+        logger.warning("Jira comment post failed for %s: %s",
+                       issue_key, exc)
+        return False
+
+
 def enrich_ocpbugs(keys):
     """Fetch Jira details for OCPBUGS keys and return enrichment data.
 

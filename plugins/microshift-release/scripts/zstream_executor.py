@@ -61,6 +61,16 @@ Usage:
                             [--max-workers N]
     zstream_executor.py status [--state-file PATH] [--json]
 
+Durable records: on hosts whose local disk does not persist between
+runs (Prow pods), the invariants that must survive — a failed version
+is never retriggered, a handed-over version never re-notifies, a
+completion retry does not repeat the upload — are carried as marker
+comments on the version's Jira tracking ticket (``[zstream-executor]
+TEST FAILED / DEADLINE HANDED OVER / RESULTS UPLOADED``), derived at
+the start of every run. Completion itself is the closed PR carrying
+the completion comment. The local state file remains the per-run
+working copy and the pilot's persistent record.
+
 Credentials — the same methodology the sibling scripts in this plugin
 already use; nothing new is invented here:
 
@@ -157,6 +167,17 @@ _TERMINAL_STATUSES = {DONE, FAILED, NEEDS_HUMAN}
 
 _MAX_HISTORY = 50
 _SCRIPT_TIMEOUT = 7200
+
+# --- Durable records (Jira comment markers) --------------------------------
+# Stateless runs (Prow pods) derive the invariants that must survive —
+# a failed version is never retriggered, a handed-over version never
+# re-notifies, a completion retry does not repeat the upload — from
+# marker comments on the version's tracking ticket: the same tickets
+# discovery already watches, so no extra infrastructure carries state.
+_MARKER_PREFIX = "[zstream-executor] "
+_FAILED_MARKER = _MARKER_PREFIX + "TEST FAILED"
+_DEADLINE_MARKER = _MARKER_PREFIX + "DEADLINE HANDED OVER"
+_UPLOADED_MARKER = _MARKER_PREFIX + "RESULTS UPLOADED"
 
 
 def now_iso():
@@ -376,6 +397,48 @@ def worker_count(requested, active_count):
     if requested > 0:
         return requested
     return min(active_count, _MAX_CONCURRENCY) or 1
+
+
+def derive_durable_records(bodies):
+    """Derive durable per-version records from ticket comment bodies.
+
+    Returns a dict with failed / needs_human / upload_done flags and
+    the s3_url recorded alongside the upload marker.
+    """
+    records = {"failed": False, "needs_human": False,
+               "upload_done": False, "s3_url": None}
+    for body in bodies or []:
+        if not isinstance(body, str):
+            continue
+        if body.startswith(_FAILED_MARKER):
+            records["failed"] = True
+        elif body.startswith(_DEADLINE_MARKER):
+            records["needs_human"] = True
+        elif body.startswith(_UPLOADED_MARKER):
+            records["upload_done"] = True
+            rest = body[len(_UPLOADED_MARKER):].strip(" —-")
+            if rest.startswith("http"):
+                records["s3_url"] = rest.split()[0].rstrip(".,)")
+    return records
+
+
+def post_marker(entry, marker, text):
+    """Record a durable marker comment on the version's tracking ticket.
+
+    Idempotent: an existing marker counts as recorded. Returns True
+    when the record exists (posted now or earlier); False when it could
+    not be established — the caller retries on the next run rather than
+    advancing on an unrecorded event.
+    """
+    key = entry.get("ushift_key")
+    if not key:
+        return False
+    comments = jira_client.get_issue_comments(key)
+    if comments is None:
+        return False
+    if any(c.get("body", "").startswith(marker) for c in comments):
+        return True
+    return jira_client.add_comment(key, text)
 
 
 # ---------------------------------------------------------------------------
@@ -658,6 +721,34 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
     if status in _TERMINAL_STATUSES:
         return
 
+    # Durable records from the tracking ticket: stateless runs derive
+    # terminal states and upload progress from Jira marker comments, so
+    # a failed version is never retriggered and a handed-over version
+    # never re-notifies. Without readable comments, do not act.
+    comments = jira_client.get_issue_comments(entry.get("ushift_key") or "")
+    if comments is None:
+        logger.warning("%s: tracking-ticket comments unreadable; "
+                       "retrying on the next run", version)
+        return
+    records = derive_durable_records(
+        [c.get("body", "") for c in comments])
+    if records["failed"]:
+        if entry["status"] != FAILED:
+            entry["status"] = FAILED
+            record_event(entry, "durable record: test failed (Jira marker)")
+        return
+    if records["needs_human"]:
+        if entry["status"] != NEEDS_HUMAN:
+            entry["status"] = NEEDS_HUMAN
+            record_event(entry, "durable record: deadline handed over "
+                                "(Jira marker)")
+        return
+    if records["upload_done"] and not entry.get("upload_done"):
+        entry["upload_done"] = True
+        if records["s3_url"]:
+            entry["s3_url"] = entry.get("s3_url") or records["s3_url"]
+        record_event(entry, "durable record: results uploaded (Jira marker)")
+
     # --- Artifact phase ----------------------------------------------------
     if status in (AWAITING_BUILDS, ARTIFACTS_FAILED):
         out = run_validation(version)
@@ -691,21 +782,21 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
             return
         elif deadline_reached:
             # not ready (or broken) at the deadline — hand over, with the
-            # diagnosis drawn from the validation we just ran.
-            if not notify_once(
-                    entry, "deadline",
-                    f"MicroShift {version}: builds are still not available "
-                    f"(deadline {deadline:%A %Y-%m-%d %H:%M %Z} reached).\n"
-                    f"Diagnosis: {diagnose(entry)}.\n"
-                    f"Tracking: {entry['ushift_key']}"
-                    + (f" / {entry['art_key']}" if entry.get("art_key") else "")
-                    + ". Please take action — pipeline will not act further."):
-                # Delivery failed: keep the version active so the next run
-                # retries the handover (validation is read-only) instead of
-                # excluding it with its only notification undelivered.
-                logger.warning("%s: deadline handover not delivered; "
-                               "retrying on the next run", version)
+            # diagnosis drawn from the validation we just ran. The Jira
+            # marker is the durable record; Slack delivery on top of it
+            # is retried by the pending-notification sweep.
+            handover = (
+                f"MicroShift {version}: builds are still not available "
+                f"(deadline {deadline:%A %Y-%m-%d %H:%M %Z} reached).\n"
+                f"Diagnosis: {diagnose(entry)}.\n"
+                f"Tracking: {entry['ushift_key']}"
+                + (f" / {entry['art_key']}" if entry.get("art_key") else "")
+                + ". Please take action — pipeline will not act further.")
+            if not post_marker(entry, _DEADLINE_MARKER, handover):
+                logger.warning("%s: handover not recorded on the tracking "
+                               "ticket; retrying on the next run", version)
                 return
+            _deliver_or_queue(entry, "deadline", handover)
             entry["status"] = NEEDS_HUMAN
             record_event(entry, "deadline breached → NEEDS_HUMAN")
             return
@@ -902,6 +993,10 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
                    f"\nFailed: {', '.join(unsuccessful)} did not succeed."
                    f"\nPR: {entry['pr_url']}. Tracking: {entry['ushift_key']}. "
                    "Please debug — pipeline will not act further.")
+            if not post_marker(entry, _FAILED_MARKER, msg):
+                logger.warning("%s: failure not recorded on the tracking "
+                               "ticket; retrying on the next run", version)
+                return
             _deliver_or_queue(entry, "test_failed", msg)
             entry["status"] = FAILED
             record_event(entry, "jobs not successful → FAILED: "
@@ -932,6 +1027,10 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
                    + (f"\nFailed: {details}." if details else f" ({summary})")
                    + f"\nPR: {entry['pr_url']}. Tracking: {entry['ushift_key']}. "
                    "Please debug — pipeline will not act further.")
+            if not post_marker(entry, _FAILED_MARKER, msg):
+                logger.warning("%s: failure not recorded on the tracking "
+                               "ticket; retrying on the next run", version)
+                return
             _deliver_or_queue(entry, "test_failed", msg)
             entry["status"] = FAILED
             record_event(entry, f"test failure → FAILED ({summary})"
@@ -975,8 +1074,18 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
                 return
             entry["s3_url"] = (up or {}).get("public_url")
             if execute:
-                # Only a real upload may short-circuit future uploads;
-                # a dry-run plan uploaded nothing.
+                # Record the upload on the ticket before trusting it: a
+                # stateless completion retry derives upload_done from
+                # this marker instead of repeating the upload. If the
+                # record cannot be posted, the next run repeats the
+                # upload (same content, idempotent S3 PUT) and retries.
+                if not post_marker(entry, _UPLOADED_MARKER,
+                                   f"{_UPLOADED_MARKER} — {entry['s3_url']}"):
+                    logger.warning("%s: upload not recorded on the "
+                                   "tracking ticket; the next run repeats "
+                                   "the upload and retries the record",
+                                   version)
+                    return
                 entry["upload_done"] = True
             record_event(entry, f"results uploaded (s3: {entry['s3_url']})")
         rc, comp = run_ci("complete", version, execute)

@@ -421,9 +421,13 @@ the draft above, decided during implementation:
   dropped for v1 simplicity — retriggering is a human decision.
 - Notifications go to **#team-ocp-edge-notifications** (the Prow job's
   Slack reporter and the executor's webhooks use the same channel).
-- **Prow v1 is stateless per run** (fresh pod): PR creation is idempotent
-  and notification dedup is bounded by the Sat–Mon discovery window. A
-  persistent state backend (S3 or Jira comments) remains a follow-up.
+- **Prow v1 is stateless per run** (fresh pod): the durable records are
+  Jira comment markers on the version's tracking ticket
+  (`[zstream-executor] TEST FAILED / DEADLINE HANDED OVER / RESULTS
+  UPLOADED`), derived at the start of every run, so a failed version is
+  never retriggered, a handed-over version never re-notifies, and a
+  completion retry does not repeat the upload; completion itself is the
+  closed PR carrying the completion comment.
 - Credentials in Prow reuse the existing secret groups:
   `redhat-et/microshift-dev-access-keys` (Jira + AWS build-cache keys),
   `redhat-et/create-pr-credentials` (GitHub App), `ocp-edge/slack-webhooks`.
