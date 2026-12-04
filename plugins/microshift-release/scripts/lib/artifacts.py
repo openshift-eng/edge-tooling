@@ -504,6 +504,7 @@ def fetch_shipment_mr(version):
     if resp is None or resp.status_code != 200:
         return {
             "found": False,
+            "search_failed": True,
             "reason": f"GitLab MR search failed: "
                       f"{resp.status_code if resp else 'no response'}",
         }
@@ -513,6 +514,7 @@ def fetch_shipment_mr(version):
     except (json.JSONDecodeError, ValueError):
         return {
             "found": False,
+            "search_failed": True,
             "reason": "GitLab MR search returned non-JSON response",
         }
     # Trailing space on both sides guards against 4.22.4 matching 4.22.40.
@@ -535,6 +537,7 @@ def fetch_shipment_mr(version):
     # Fetch MR changes to find the YAML file
     changes_resp = _gitlab_get(f"projects/{project_id}/merge_requests/{mr_iid}/changes")
     if changes_resp is None or changes_resp.status_code != 200:
+        result["changes_failed"] = True
         result["yaml_file"] = None
         result["yaml_count"] = 0
         return result
@@ -542,6 +545,7 @@ def fetch_shipment_mr(version):
     try:
         changes = changes_resp.json().get("changes", [])
     except (json.JSONDecodeError, ValueError):
+        result["changes_failed"] = True
         result["yaml_file"] = None
         result["yaml_count"] = 0
         return result

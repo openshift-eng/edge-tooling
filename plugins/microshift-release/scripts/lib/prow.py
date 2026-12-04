@@ -108,26 +108,31 @@ def parse_version(version_str):
     }
 
 
-def find_release_testing_pr(pr_title):
-    """Find an open release testing PR by title.
+def find_release_testing_pr(pr_title, state="open"):
+    """Find a release testing PR by title in the given state.
 
     Args:
         pr_title: Exact PR title to match.
+        state: PR state to search, e.g. "open" (default) or "closed".
 
     Returns:
         dict with number, title, url, headRefName — or None if not found.
         If multiple matches, returns a list.
     """
-    result = subprocess.run(
-        [
-            "gh", "pr", "list",
-            "--repo", GH_REPO,
-            "--state", "open",
-            "--limit", "100",
-            "--json", "number,title,url,headRefName",
-        ],
-        capture_output=True, text=True,
-    )
+    cmd = [
+        "gh", "pr", "list",
+        "--repo", GH_REPO,
+        "--state", state,
+        "--limit", "100",
+        "--json", "number,title,url,headRefName",
+    ]
+    if state != "open":
+        # Closed PRs vastly outnumber open ones: filter server-side by
+        # title so the result limit cannot exclude the PR being looked
+        # for. The exact-title match and duplicate checks below still
+        # decide the result.
+        cmd += ["--search", f'"{pr_title}" in:title']
+    result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"gh pr list failed: {result.stderr.strip()}")
 

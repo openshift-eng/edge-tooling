@@ -172,7 +172,8 @@ def _search_brew(brew_version):
     directly for older builds.
 
     Returns:
-        str: HTML content of the search results page, or empty string.
+        str: HTML content of the search results page, or None when the
+        search itself failed (callers must not treat that as "no match").
     """
     terms = f"microshift-{brew_version}-*"
     url = BREW_SEARCH_URL.format(terms=requests.utils.quote(terms, safe="*"))
@@ -182,7 +183,7 @@ def _search_brew(brew_version):
             return resp.text
     except requests.RequestException as exc:
         logger.debug("Brew search failed for %s: %s", brew_version, exc)
-    return ""
+    return None
 
 
 def _parse_build_matches(html, brew_version):
@@ -222,6 +223,11 @@ def get_build_info(version, release_type):
     if not matches:
         logger.info("NVR not on package page, searching Brew for %s...", brew_version)
         search_html = _search_brew(brew_version)
+        if search_html is None:
+            # The search itself failed: an unavailable lookup is not a
+            # confirmed miss. None keeps the result unknown for callers
+            # that distinguish (e.g. the z-stream executor).
+            return {"found": None}
         matches = _parse_build_matches(search_html, brew_version)
 
     if not matches:
@@ -269,7 +275,8 @@ def find_latest_rc(minor):
     except requests.RequestException as exc:
         logger.debug("Brew package page unavailable, will search directly: %s", exc)
     search_html = _search_brew(f"{minor}.0~rc*")
-    combined += search_html
+    if search_html:
+        combined += search_html
 
     matches = rc_pattern.findall(combined)
     if not matches:
@@ -293,6 +300,42 @@ def _extract_build_id_for_nvr(html, nvr):
     window = html[max(0, idx - 500):idx]
     m = re.search(r'buildID=(\d+)', window)
     return m.group(1) if m else None
+
+
+def get_build_id(version, release_type):
+    """Return the Brew build ID for a MicroShift version, or None.
+
+    The build ID doubles as the cache tag directory name in the
+    microshift-build-cache S3 bucket (the ``-t`` argument of
+    ``test/bin/manage_build_cache.sh`` in the MicroShift repo).
+
+    Args:
+        version: e.g., "4.21.8", "4.22.0-ec.5".
+        release_type: One of "Z", "X", "Y", "RC", "EC", "nightly".
+
+    Returns:
+        Build ID string (e.g. "260525"), or None when the build or its
+        ID cannot be determined.
+    """
+    info = get_build_info(version, release_type)
+    nvr = (info or {}).get("nvr")
+    if not nvr:
+        return None
+    try:
+        html = _fetch_brew_page()
+    except requests.RequestException:
+        html = ""
+    build_id = _extract_build_id_for_nvr(html, nvr)
+    if not build_id:
+        # The NVR may have been found via Brew search rather than the
+        # package page (older builds are no longer listed there): the
+        # search results carry the buildID links too.
+        brew_version = (version.replace("-", "~")
+                        if release_type in ("RC", "EC") else version)
+        search_html = _search_brew(brew_version)
+        if search_html:
+            build_id = _extract_build_id_for_nvr(search_html, nvr)
+    return build_id
 
 
 def get_build_packages(nvr):
