@@ -59,7 +59,7 @@ Compute once at the start by running `date +%y%m%d` and substituting into the pa
 
    ```text
    Error: bugs/bug-matches-summary.json not found in <WORKDIR>
-   Run the full doctor pipeline first: python3 plugins/microshift-ci/scripts/run-doctor.py --releases <releases> --workdir <WORKDIR>
+   Run the full doctor pipeline first: python3 plugins/microshift-ci/scripts/run-doctor.py --harness <claude|opencode> --model <model> --releases <releases> --workdir <WORKDIR>
    ```
 
 4. Parse the JSON. Check the `jira_query_available` field. If it is `false`, report a **warning** and stop:
