@@ -766,6 +766,12 @@ class CheckinTest(unittest.TestCase):
         self.assertTrue(out["text"].endswith("CC: <@U000TEST1>, <@U000TEST2>, <@U000TEST3> · your tickets are in the "
                                              "attached page: pick your name"))
         self.assertIn('<tr data-person="Morgan Manager" data-key="OCPBUGS-30">', out["html"])
+        self.assertIn("3 people have tickets to update.", out["text"])  # the Scrum Master counts once
+        # Spelled otherwise in the input, the Scrum Master's tickets with no owner go under their Jira name.
+        out, _ = run_checkin(checkin_world(), scrum_master="alex  EXAMPLE")
+        self.assertIn('<tr data-person="Alex Example" data-key="OCPBUGS-30">', out["html"])
+        self.assertIn("2 people have tickets to update.", out["text"])
+        self.assertEqual(1, out["text"].count("<@U000TEST1>"))
 
     def test_the_sprint_end_is_said_from_today(self):
         import datetime as dt
@@ -773,6 +779,11 @@ class CheckinTest(unittest.TestCase):
         self.assertEqual(("ends today", "today"), wr.sprint_ends(end, "2026-12-21"))
         self.assertEqual(("ends on 2026-12-21", "before the sprint closes"), wr.sprint_ends(end, "2026-12-10"))
         self.assertEqual("ended on 2026-12-21", wr.sprint_ends(end, "2026-12-22")[0])
+
+    def test_sprint_names_are_shortened_only_when_they_end_with_a_sprint_number(self):
+        self.assertEqual("Sprint 298", wr.sprint_short("OpenShift Edge Sprint 298"))
+        self.assertEqual("Release Planning", wr.sprint_short("Release Planning"))
+        self.assertEqual("Sprint 298 extra", wr.sprint_short("Sprint 298 extra"))
 
     def test_a_failed_fetch_stops_the_checkin(self):
         cw = checkin_world()

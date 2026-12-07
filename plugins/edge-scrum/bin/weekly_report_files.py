@@ -1737,6 +1737,15 @@ class CheckinEngine(Engine):
                          "type": (i.get("issue_type") or {}).get("name") or "",
                          "sp": f"{points:g}" if isinstance(points, (int, float)) else ""}, **extra)
 
+        # The Scrum Master acts on the tickets with no owner, under the name Jira gives them on
+        # their own tickets when they have any (the input spells the roster's name), so one
+        # person has one entry on the page.
+        from _jira_transforms import normalize_name
+        owned = {person(i) for i in not_started + looks_done + not_checked + carrying + no_sprint + comp_epics
+                 + [i for i, _, _ in comp_issues]}
+        sm_person = (next((p for p in sorted(owned) if normalize_name(p) == normalize_name(sm_name)), sm_name)
+                     if sm_name else "Scrum Master")
+
         def finished_why(n):
             return (f"{n} linked pull request{'s' if n != 1 else ''} merged, sub-tasks done, nothing blocks it")
         comp_rows = ([row(i, suggested=suggest_component(i.get("labels") or [], [], components)) for i in comp_epics]
@@ -1796,7 +1805,7 @@ class CheckinEngine(Engine):
                      "Scrum Master's name.",
              "columns": [("key", "Ticket"), ("summary", "Summary"), ("type", "Type"), ("status", "Status"),
                          ("sp", "SP")],
-             "rows": [row(i, person=sm_name or "Scrum Master") for i in unassigned]},
+             "rows": [row(i, person=sm_person) for i in unassigned]},
         ]
         for sec in sections:
             sec["rows"].sort(key=lambda r: (r["person"].casefold(), cr._key_number(r["key"])))
@@ -1861,9 +1870,10 @@ class CheckinEngine(Engine):
             email_of.setdefault(person(i), (i.get("assignee") or {}).get("email"))
         ranked = sorted(tickets, key=lambda p: (-len(tickets[p]), p.casefold()))
         names = [mentions.get(email_of.get(p)) or slack_text(p) for p in ranked]
-        if unassigned and sm_name and sm_name.casefold() not in {p.casefold() for p in ranked}:
-            names.append(sm_mention or slack_text(sm_name))
         people = len(ranked)
+        if unassigned and sm_name and sm_person not in ranked:  # a named Scrum Master counts as one person
+            names.append(sm_mention or slack_text(sm_person))
+            people += 1
         closing = []
         if people:
             closing.append(n_of(people, "1 person has tickets to update.", f"{people} people have tickets to update."))
