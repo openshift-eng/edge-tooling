@@ -888,6 +888,14 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
                         logger.warning("%s: create-pr did not produce a PR",
                                        version)
                     return
+                # Log the failing checks for diagnosis: the preflight
+                # JSON carries the specific reason but is otherwise
+                # discarded by the executor.
+                for check in (pre or {}).get("checks", []):
+                    if isinstance(check, dict) and check.get("status") == "FAIL":
+                        logger.warning("%s: preflight %s FAILED: %s", version,
+                                       check.get("check", "?"),
+                                       check.get("reason", "?"))
                 notify_once(
                     entry, "preflight_blocked",
                     f"MicroShift {version}: release-testing preflight failed — "

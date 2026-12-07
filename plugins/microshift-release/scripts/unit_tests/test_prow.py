@@ -19,7 +19,7 @@ _AUTH_DIAGNOSTIC_SENTINELS = (
 )
 _AUTH_DIAGNOSTICS = "\n".join(_AUTH_DIAGNOSTIC_SENTINELS)
 _AUTH_COMMANDS = {
-    "gh": ["gh", "auth", "status"],
+    "gh": ["gh", "api", "user", "-q", ".login"],
     "aws": ["aws", "sts", "get-caller-identity"],
     "gsutil": ["gsutil", "ls", "gs://test-platform-results-public/"],
 }
@@ -361,7 +361,8 @@ class TestAuthChecks(unittest.TestCase):
                     self.assertEqual(result["status"], "WARN" if binary == "gsutil" else "FAIL")
                     self.assertEqual(set(result), {"check", "status", "reason"})
                     self.assertIn("timed out after 30 seconds" if timeout else
-                                  "authentication check failed", result["reason"])
+                                  ("cannot authenticate" if binary == "gh" else
+                                   "authentication check failed"), result["reason"])
                     run.assert_called_once()
                     emitted = json.dumps(result) + self._preflight(binary, timeout)
                     for sentinel in _AUTH_DIAGNOSTIC_SENTINELS:

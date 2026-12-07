@@ -196,7 +196,14 @@ def _check_s3_rpms(v):
 
 
 def _check_gh_auth():
-    """Check that the gh CLI is installed and authenticated."""
+    """Check that the gh CLI is installed and can make API calls.
+
+    Uses ``gh api user`` rather than ``gh auth status``: the latter
+    does not reliably pass with GitHub App installation tokens (the
+    Prow pod's credential), while the former works with personal
+    tokens, OAuth tokens and App tokens alike — and it verifies the
+    thing that actually matters: the token can reach the GitHub API.
+    """
     if not shutil.which("gh"):
         return {
             "check": "gh_auth",
@@ -206,7 +213,8 @@ def _check_gh_auth():
 
     try:
         result = subprocess.run(
-            ["gh", "auth", "status"], capture_output=True, text=True, timeout=30,
+            ["gh", "api", "user", "-q", ".login"],
+            capture_output=True, text=True, timeout=30,
         )
     except subprocess.TimeoutExpired:
         return {
@@ -214,17 +222,18 @@ def _check_gh_auth():
             "status": "FAIL",
             "reason": "gh authentication check timed out after 30 seconds.",
         }
-    if result.returncode != 0:
+    if result.returncode != 0 or not result.stdout.strip():
         return {
             "check": "gh_auth",
             "status": "FAIL",
-            "reason": "gh authentication check failed. Run 'gh auth login'.",
+            "reason": "gh cannot authenticate to the GitHub API. "
+                      "Run 'gh auth login' or set GH_TOKEN.",
         }
 
     return {
         "check": "gh_auth",
         "status": "PASS",
-        "reason": "gh CLI is authenticated",
+        "reason": "gh CLI can authenticate to the GitHub API",
     }
 
 
