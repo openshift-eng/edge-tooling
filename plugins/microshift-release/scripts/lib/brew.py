@@ -1,6 +1,7 @@
 """Brew (brewweb) scraping for MicroShift RPM builds."""
 
 import logging
+import os
 import re
 
 import requests
@@ -24,16 +25,33 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 _cached_html = None
 
 
-def check_vpn():
-    """Check VPN connectivity by probing errata.devel.redhat.com.
+def _internal_proxies():
+    """Proxy configuration for internal Red Hat services, or None.
 
-    Returns:
-        bool: True if VPN is connected.
+    On hosts without VPN access to the Red Hat internal network (e.g.
+    Prow build-farm pods), setting ``INTERNAL_HTTP_PROXY`` routes all
+    Brew/Errata requests through an HTTP proxy that can reach them
+    (the CI squid proxy, ``http://squid.corp.redhat.com:3128`` — see
+    the ROSA backplane jobs for the precedent). Public services are
+    never proxied; only requests to internal hosts carry this config.
+    """
+    proxy = os.environ.get("INTERNAL_HTTP_PROXY", "").strip()
+    if not proxy:
+        return None
+    return {"http": proxy, "https": proxy}
+
+
+def check_vpn():
+    """Check connectivity to the Red Hat internal network.
+
+    Probes errata.devel.redhat.com directly or, when
+    ``INTERNAL_HTTP_PROXY`` is set, through that proxy. Returns True
+    when the internal network is reachable by either route.
     """
     try:
         response = requests.get(
             ERRATA_PROBE_URL, verify=False, timeout=5,
-            allow_redirects=False,
+            allow_redirects=False, proxies=_internal_proxies(),
         )
         return response.status_code < 500
     except requests.RequestException:
@@ -53,7 +71,8 @@ def _fetch_brew_page():
     if _cached_html is not None:
         return _cached_html
 
-    response = requests.get(BREW_PACKAGE_URL, verify=False, timeout=30)
+    response = requests.get(BREW_PACKAGE_URL, verify=False, timeout=30,
+                           proxies=_internal_proxies())
     response.raise_for_status()
     _cached_html = response.text
     return _cached_html
@@ -178,7 +197,8 @@ def _search_brew(brew_version):
     terms = f"microshift-{brew_version}-*"
     url = BREW_SEARCH_URL.format(terms=requests.utils.quote(terms, safe="*"))
     try:
-        resp = requests.get(url, verify=False, timeout=30)
+        resp = requests.get(url, verify=False, timeout=30,
+                            proxies=_internal_proxies())
         if resp.status_code == 200:
             return resp.text
     except requests.RequestException as exc:
@@ -369,7 +389,8 @@ def get_build_packages(nvr):
     if build_id:
         url = BREW_BUILDINFO_URL.format(build_id=build_id)
         try:
-            resp = requests.get(url, verify=False, timeout=30)
+            resp = requests.get(url, verify=False, timeout=30,
+                                proxies=_internal_proxies())
             if resp.status_code == 200:
                 matches = re.findall(
                     rf'(microshift[a-z-]*)-{escaped}-\S+\.rpm', resp.text
@@ -393,7 +414,8 @@ def get_build_packages(nvr):
         if build_id:
             try:
                 url = BREW_BUILDINFO_URL.format(build_id=build_id)
-                resp = requests.get(url, verify=False, timeout=30)
+                resp = requests.get(url, verify=False, timeout=30,
+                                proxies=_internal_proxies())
                 if resp.status_code == 200:
                     matches = re.findall(
                         rf'(microshift[a-z-]*)-{escaped}-\S+\.rpm',

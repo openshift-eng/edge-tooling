@@ -11,6 +11,31 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from lib.git_ops import (  # noqa: E402
     MICROSHIFT_REMOTE, _bot_push_env, _sanitize, gh_identity, pr_head_arg,
 )
+from lib.brew import _internal_proxies as _brew_proxies  # noqa: E402
+from lib.artifacts import _internal_proxies as _artifacts_proxies  # noqa: E402
+
+
+class TestInternalProxies(unittest.TestCase):
+    """The squid-proxy pattern for reaching internal services from the
+    build farm (brewweb, gitlab.cee) — opt-in via INTERNAL_HTTP_PROXY."""
+
+    def test_no_env_means_no_proxy(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(_brew_proxies())
+            self.assertIsNone(_artifacts_proxies())
+
+    def test_empty_env_means_no_proxy(self):
+        with patch.dict(os.environ, {"INTERNAL_HTTP_PROXY": "  "}):
+            self.assertIsNone(_brew_proxies())
+
+    def test_proxy_env_builds_proxy_dict(self):
+        with patch.dict(os.environ,
+                        {"INTERNAL_HTTP_PROXY":
+                         "http://squid.corp.redhat.com:3128"}):
+            expected = {"http": "http://squid.corp.redhat.com:3128",
+                        "https": "http://squid.corp.redhat.com:3128"}
+            self.assertEqual(_brew_proxies(), expected)
+            self.assertEqual(_artifacts_proxies(), expected)
 
 
 class TestGhIdentity(unittest.TestCase):

@@ -397,6 +397,21 @@ def _gitlab_headers():
     return {"PRIVATE-TOKEN": token}
 
 
+def _internal_proxies():
+    """Proxy configuration for internal Red Hat services, or None.
+
+    On hosts without VPN access to the Red Hat internal network (e.g.
+    Prow build-farm pods), setting ``INTERNAL_HTTP_PROXY`` routes GitLab
+    requests through an HTTP proxy that can reach them (the CI squid
+    proxy, ``http://squid.corp.redhat.com:3128``). Public services are
+    never proxied.
+    """
+    proxy = os.environ.get("INTERNAL_HTTP_PROXY", "").strip()
+    if not proxy:
+        return None
+    return {"http": proxy, "https": proxy}
+
+
 def _gitlab_get(path):
     """Perform a GET against the internal GitLab API.
 
@@ -412,7 +427,7 @@ def _gitlab_get(path):
         # Trusted origin (_GITLAB_BASE); verify TLS and never follow a redirect
         # that could forward PRIVATE-TOKEN to another host.
         return _http_get(url, headers=headers, timeout=15,
-                         allow_redirects=False)
+                         allow_redirects=False, proxies=_internal_proxies())
     except requests.exceptions.SSLError as exc:
         _gitlab_tls_failed = True
         logger.error("%s: %s", _GITLAB_TLS_HINT, exc)
