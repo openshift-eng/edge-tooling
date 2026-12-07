@@ -282,10 +282,10 @@ class OutOfOrderCallTest(unittest.TestCase):
         # call got PR 4's merged state: before the check, OCPEDGE-12 looked done.
         out, _ = run_checkin(checkin_world(), misorder={"github_pr_checks": 99})
         self.assertEqual("checkin", out["status"])
-        self.assertEqual([], [r for r in out["replies"] if r["kind"] == "looks_done"])
-        not_checked = next(r["text"] for r in out["replies"] if r["kind"] == "not_checked")
+        sections = checkin_sections(out)
+        self.assertNotIn("finished", sections)
         for key in ("OCPEDGE-10", "OCPEDGE-12"):
-            self.assertIn(f"|{key}>", not_checked)
+            self.assertIn(key, sections["not-checked"])
 
     def test_answers_must_name_their_request(self):
         ok = {"status": "ok", "repo": "openshift/a", "pr_number": 3, "pr_state": "merged"}
@@ -643,6 +643,8 @@ class FakeCheckin:
             items = self.cw["candidates"][project]
         else:
             items = self.cw["in_progress"][project]
+        if items is not None and "project" in str(args.get("extra_fields")):
+            items = ch.with_project(items)  # query_jira prints a requested project on every issue
         return {"error": "tool call failed"} if items is None else ch.query_jira(jql, items)
 
     def get_jira_issue(self, args):
@@ -677,10 +679,10 @@ class FakeCheckin:
         return result if isinstance(result, str) else json.dumps(result)
 
 
-def run_checkin(cw, max_rounds=20, misorder=None):
+def run_checkin(cw, max_rounds=20, misorder=None, **inputs):
     fake = FakeCheckin(cw)
     with tempfile.TemporaryDirectory() as state:
-        out = wr.step(state, inputs={"today": "2026-11-30"}, mode="checkin")
+        out = wr.step(state, inputs={"today": "2026-11-30", **inputs}, mode="checkin")
         rounds = 0
         while out["status"] == "fetch":
             rounds += 1
@@ -690,103 +692,87 @@ def run_checkin(cw, max_rounds=20, misorder=None):
         return out, rounds
 
 
+def checkin_sections(out):
+    """The check-in page's sections: id → the ticket keys of its rows, in order."""
+    found = {}
+    for part in re.split(r'(?=<section class="sec")', out["html"])[1:]:
+        found[re.search(r'id="([^"]+)"', part).group(1)] = re.findall(r'<tr data-person="[^"]*" data-key="([^"]+)"', part)
+    return found
+
+
 class CheckinTest(unittest.TestCase):
     def setUp(self):
         self.out, self.rounds = run_checkin(checkin_world())
-        self.by_kind = {}
-        for r in self.out.get("replies", []):
-            self.by_kind.setdefault(r["kind"], []).append(r)
+        self.sections = checkin_sections(self.out)
 
     def test_status_and_sprint(self):
         self.assertEqual("checkin", self.out["status"], self.out.get("text"))
         self.assertEqual({"id": "86357", "name": "OpenShift Edge Sprint 297"}, self.out["sprint"])
+        self.assertEqual("OpenShift Edge Sprint 298", self.out["next_sprint"])
+        self.assertFalse(self.out["empty"])
 
-    def test_looks_done_needs_all_four_checks(self):
-        self.assertEqual(["OCPEDGE-10"], [r["key"] for r in self.by_kind["looks_done"]])
-        self.assertEqual(":white_check_mark: *Looks done: confirm to close* · <https://redhat.atlassian.net/browse/OCPEDGE-10|OCPEDGE-10> Item OCPEDGE-10, "
-                         "<@U000TEST1>\n1 linked code pull request merged · child issues done · no open blockers · "
-                         "if nobody clicks, it stays open", self.by_kind["looks_done"][0]["text"])
-        self.assertEqual("looks_done", self.out["replies"][0]["kind"])  # the replies that need a click come first
-        self.assertEqual(["Close it", "Keep open"], self.by_kind["looks_done"][0]["buttons"])
+    def test_each_ticket_is_in_its_section(self):
+        self.assertEqual({
+            "finished": ["OCPEDGE-10"],  # all four checks pass
+            "never-started": ["OCPEDGE-1"],
+            "in-progress": ["OCPBUGS-25", "OCPEDGE-11", "OCPEDGE-13", "OCPEDGE-14", "USHIFT-20"],
+            "no-sprint": ["OCPEDGE-40"],  # OCPEDGE-41 is in the next sprint already
+            "no-component": ["OCPEDGE-50", "OCPEDGE-60"],  # OCPEDGE-61's epic has one: a Jira rule copies it
+            "not-checked": ["OCPEDGE-12"],  # its pull request's state could not be read
+            "no-owner": ["OCPBUGS-30"]}, self.sections)
 
-    def test_unreadable_pr_is_not_checked(self):
-        self.assertEqual(":grey_question: *Not checked (1)*: their status could not be verified\n"
-                         "<https://redhat.atlassian.net/browse/OCPEDGE-12|OCPEDGE-12>", self.by_kind["not_checked"][0]["text"])
+    def test_the_top_post_names_the_tickets_and_what_to_do(self):
+        top, cc = self.out["text"].split("\n" + wr.THREAD_DETAILS + "\n")
+        self.assertEqual(
+            ":spiral_calendar_pad: *Sprint 297 ends today: please update your Jira tickets before Sprint 298 planning*\n\n"
+            "chai-bot changed nothing in Jira; each owner makes the changes.\n\n"
+            ":white_check_mark: *1 ticket looks finished* (pull requests merged, sub-tasks done): close it if it's done\n"
+            ":double_vertical_bar: *1 ticket was never started*: it moves to Sprint 298; if it won't be done there, "
+            "move it to the backlog\n"
+            ":repeat: *5 tickets are still in progress*: they move to Sprint 298 unless finished today; set story points "
+            "to the work left and add a comment on what was finished\n"
+            ":warning: *1 ticket is in progress but in no sprint*, so the board doesn't count it: add it to Sprint 298, "
+            "or close it if finished\n"
+            ":label: *1 epic and 1 ticket have no component*: set the Component field (their workstream); the page "
+            "suggests one\n"
+            ":grey_question: *1 ticket wasn't checked*: chai-bot couldn't confirm whether it's finished; check it and "
+            "close it if it's done\n"
+            ":busts_in_silhouette: *1 ticket in Sprint 297 has no owner*: the Scrum Master assigns one or moves it out "
+            "of the sprint\n\n"
+            "2 people have tickets to update. They're tagged in the thread. Pick your name in the attached page to see "
+            "your list.", top)
+        self.assertEqual("CC: <@U000TEST1>, <@U000TEST2> · your tickets are in the attached page: pick your name", cc)
 
-    def test_carrying_over_per_owner_without_looks_done_or_not_checked(self):
-        text = self.by_kind["carrying_over"][0]["text"]
-        self.assertTrue(text.startswith(":repeat: *Carrying over (5)*: re-point the remaining work and comment why\n"))
-        for key in ("OCPEDGE-11", "OCPEDGE-13", "OCPEDGE-14", "USHIFT-20", "OCPBUGS-25"):
-            self.assertIn(f"|{key}>", text)
-        for key in ("OCPEDGE-10", "OCPEDGE-12"):
-            self.assertNotIn(f"|{key}>", text)
-        self.assertIn("• <@U000TEST1>: <https://redhat.atlassian.net/browse/OCPEDGE-14|OCPEDGE-14>, ", text)  # most issues first
-        self.assertTrue(text.endswith("• <@U000TEST2>: <https://redhat.atlassian.net/browse/USHIFT-20|USHIFT-20> (1)"))
+    def test_components_are_suggested_from_the_epic_or_a_label(self):
+        html = self.out["html"]
+        self.assertIn("<td>MicroShift (from its label)</td>", html)  # OCPEDGE-50: label "microshift"
+        self.assertIn("<td>one of its epic&#x27;s components: MicroShift, SNO</td>", html)  # OCPEDGE-60
+        self.assertEqual("none found: set one by hand", wr.suggest_component(["other"], [], ["MicroShift"]))
+        self.assertEqual("none found: set one by hand", wr.suggest_component(["microshift"], [], None))
 
-    def test_not_started_and_unassigned_and_no_sprint(self):
-        # Option A: one reply for every not-started issue, no buttons (no click already means carry over).
-        [not_started] = self.by_kind["not_started"]
-        self.assertEqual(([], None), (not_started["buttons"], not_started.get("key")))
-        self.assertEqual(":hourglass_flowing_sand: *Not started (1)*: they carry over to the next sprint; to move one "
-                         "to the backlog, change it in Jira (nothing was changed)\n"
-                         "• <@U000TEST1>\n    ◦ <https://redhat.atlassian.net/browse/OCPEDGE-1|OCPEDGE-1> Write the plan", not_started["text"])
-        for r in self.out["replies"]:  # buttons only on looks-done replies
-            self.assertEqual(r["buttons"], ["Close it", "Keep open"] if r["kind"] == "looks_done" else [], r["kind"])
-        self.assertIn("OCPBUGS-30|OCPBUGS-30> Nobody's bug (New)", self.by_kind["unassigned"][0]["text"])
-        no_sprint = self.by_kind["no_open_sprint"][0]["text"]
-        self.assertIn("• <@U000TEST1>\n    ◦ <https://redhat.atlassian.net/browse/OCPEDGE-40|OCPEDGE-40> Fell out (In Progress)",
-                      no_sprint)
-        self.assertNotIn("OCPEDGE-41", no_sprint)
-
-    def test_component_candidates(self):
-        c = self.out["component_candidates"]
-        self.assertEqual(["MicroShift", "SNO"], c["components"])
-        self.assertEqual(["OCPEDGE-50"], [e["key"] for e in c["epics"]])
-        self.assertEqual([("OCPEDGE-60", "OCPEDGE-70", ["MicroShift", "SNO"], "one of the epic's components")],
-                         [(i["key"], i["epic"], i["epic_components"], i["from"]) for i in c["issues"]])
-
-    def test_counts(self):
-        self.assertEqual(["1 look done", "1 not started", "5 carrying over", "1 in progress with no sprint",
-                          "1 unassigned"], self.out["first_message_parts"])
-
-    def test_a_long_reply_stays_within_slacks_message_limit(self):
+    def test_only_sections_with_tickets_and_their_lines(self):
         cw = checkin_world()
-        for n in range(100, 900):
-            cw["not_started"]["OCPEDGE"][f"OCPEDGE-{n}"] = B(f"OCPEDGE-{n}", status="To Do", summary="y" * 90)
-        text = next(r["text"] for r in run_checkin(cw, max_rounds=40)[0]["replies"] if r["kind"] == "not_started")
-        self.assertLessEqual(len(text), wr.cr.REPLY_CHARS)
-        shown = sum(1 for line in text.splitlines() if line.startswith("    ◦ "))
-        omitted = int(re.search(r"… \+(\d+) more issues not shown", text).group(1))
-        self.assertEqual(801, shown + omitted)  # every not-started issue is shown or counted
-        self.assertTrue(text.endswith(f"see the <{wr.CHECKIN_BOARD}|OpenShift Edge board>"))
+        for name in ("candidates", "in_progress", "unassigned"):
+            cw[name] = {p: {} for p in cw[name]}
+        cw.update(no_sprint={}, epics_nc={}, issues_nc={})
+        out, _ = run_checkin(cw)
+        self.assertEqual({"never-started": ["OCPEDGE-1"]}, checkin_sections(out))
+        lines = out["text"].split("\n" + wr.THREAD_DETAILS)[0].splitlines()
+        self.assertEqual(1, sum(1 for ln in lines if ln.startswith(":") and "Sprint 297 ends" not in ln))
+        self.assertIn("1 person has tickets to update.", lines[-1])
 
-    def test_a_cut_counts_issues_not_owner_lines(self):
-        line = "x" * 1000
-        rows = []
-        for n in range(30):  # 30 owners with 2 issues each: 60 issues on 90 lines
-            rows += [(f"• Owner {n}", 0), (f"    ◦ A-{n} {line}", 1), (f"    ◦ B-{n} {line}", 1)]
-        text = wr.checkin_bounded("*Title*", rows)
-        self.assertLessEqual(len(text), wr.cr.REPLY_CHARS)
-        body = text.splitlines()[1:-1]
-        self.assertTrue(body[-1].startswith("    ◦ "))  # never ends on an owner's name with no issues
-        shown = sum(1 for ln in body if ln.startswith("    ◦ "))
-        omitted = int(re.search(r"… \+(\d+) more issues not shown", text).group(1))
-        self.assertEqual(60, shown + omitted)
+    def test_tickets_with_no_owner_go_to_the_scrum_master(self):
+        out, _ = run_checkin(checkin_world(), scrum_master="Morgan Manager")
+        self.assertTrue(out["text"].endswith("CC: <@U000TEST1>, <@U000TEST2>, <@U000TEST3> · your tickets are in the "
+                                             "attached page: pick your name"))
+        self.assertIn('<tr data-person="Morgan Manager" data-key="OCPBUGS-30">', out["html"])
 
-    def test_a_cut_line_counts_every_issue_it_names(self):
-        rows = [(f"• Owner {n}: {'k' * 3000} ({n + 1})", n + 1) for n in range(20)]  # carrying over: 210 issues
-        text = wr.checkin_bounded("*Carrying over*", rows)
-        kept = len(text.splitlines()) - 2
-        self.assertEqual(f"… +{sum(range(kept + 1, 21))} more issues not shown",
-                         text.splitlines()[-1].split(" (Slack")[0])
-        self.assertEqual("*T*\n• a", wr.checkin_bounded("*T*", [("• a", 1)]))  # short: unchanged
-        self.assertIn("… +1 more issue not shown", wr.checkin_bounded("*T*", [("x" * 40000, 1)]))
-
-    def test_long_summaries_are_cut_on_one_line(self):
-        cw = checkin_world()
-        cw["not_started"]["OCPEDGE"]["OCPEDGE-1"] = B("OCPEDGE-1", status="To Do", summary="x" * 100)
-        text = next(r["text"] for r in run_checkin(cw)[0]["replies"] if r["kind"] == "not_started")
-        self.assertIn("|OCPEDGE-1> " + "x" * (wr.SUMMARY_CHARS - 1) + "…", text)
+    def test_the_sprint_end_is_said_from_today(self):
+        import datetime as dt
+        end = dt.date(2026, 12, 21)
+        self.assertEqual(("ends today", "today"), wr.sprint_ends(end, "2026-12-21"))
+        self.assertEqual(("ends on 2026-12-21", "before the sprint closes"), wr.sprint_ends(end, "2026-12-10"))
+        self.assertEqual("ended on 2026-12-21", wr.sprint_ends(end, "2026-12-22")[0])
 
     def test_a_failed_fetch_stops_the_checkin(self):
         cw = checkin_world()
@@ -1058,24 +1044,21 @@ class CheckinHardeningTest(unittest.TestCase):
             "Attachments: none", "Remote Links:\n- ... and 3 more remote links\nAttachments: none")
         self.assertEqual("undecided", wr.CheckinEngine.looks_done({"key": "OCPEDGE-10"}, detail, [], {}, []))
 
-    def test_summaries_cannot_make_slack_markup(self):
+    def test_summaries_cannot_make_markup_on_the_page(self):
         cw = checkin_world()
-        cw["not_started"]["OCPEDGE"]["OCPEDGE-1"] = B("OCPEDGE-1", status="To Do", summary="Ping <!channel> & <x|y>")
-        out, _ = run_checkin(cw)
-        text = next(r["text"] for r in out["replies"] if r["kind"] == "not_started")
-        line = next(ln for ln in text.splitlines() if "OCPEDGE-1|" in ln)
-        self.assertIn("Ping &lt;!channel&gt; &amp; &lt;x|y&gt;", line)
-        self.assertTrue(line.startswith("    ◦ <https://redhat.atlassian.net/browse/OCPEDGE-1|OCPEDGE-1> "))
+        cw["not_started"]["OCPEDGE"]["OCPEDGE-1"] = B("OCPEDGE-1", status="To Do", summary="</script><b>x</b> & y")
+        html = run_checkin(cw)[0]["html"]
+        self.assertIn("&lt;/script&gt;&lt;b&gt;x&lt;/b&gt; &amp; y", html)
+        self.assertNotIn("<b>x</b>", html)
 
     def test_an_issue_in_two_states_is_listed_once_as_not_checked(self):
         cw = checkin_world()
         cw["not_started"]["OCPEDGE"]["OCPEDGE-10"] = B("OCPEDGE-10", status="To Do", summary="Moved")
-        out, _ = run_checkin(cw)
-        kinds = [r["kind"] for r in out["replies"] if r.get("key") == "OCPEDGE-10"]
-        self.assertEqual([], kinds)  # neither a not-started nor a looks-done reply
-        self.assertIn("|OCPEDGE-10>", next(r["text"] for r in out["replies"] if r["kind"] == "not_checked"))
-        self.assertNotIn("|OCPEDGE-10>", next(r["text"] for r in out["replies"] if r["kind"] == "carrying_over"))
-
+        sections = checkin_sections(run_checkin(cw)[0])
+        self.assertEqual(["OCPEDGE-10", "OCPEDGE-12"], sections["not-checked"])
+        self.assertEqual(["OCPEDGE-1"], sections["never-started"])
+        self.assertNotIn("finished", sections)
+        self.assertNotIn("OCPEDGE-10", sections["in-progress"])
 
 
 # Task names and dates of the real schedules (browse_product_pages_schedule, 2026-11-29). Only
@@ -1157,10 +1140,9 @@ class CheckinConflictTest(unittest.TestCase):
         cw = checkin_world()
         cw["not_started"]["OCPEDGE"]["OCPEDGE-10"] = B("OCPEDGE-10", status="To Do", summary="Moved")
         del cw["in_progress"]["OCPEDGE"]["OCPEDGE-10"]  # In Progress in one query, To Do in another
-        out, _ = run_checkin(cw)
-        not_checked = next(r["text"] for r in out["replies"] if r["kind"] == "not_checked")
-        self.assertEqual(1, not_checked.count("|OCPEDGE-10>"))
-        self.assertEqual([], [r for r in out["replies"] if r.get("key") == "OCPEDGE-10"])
+        sections = checkin_sections(run_checkin(cw)[0])
+        self.assertEqual(["OCPEDGE-10", "OCPEDGE-12"], sections["not-checked"])
+        self.assertNotIn("finished", sections)
 
 
 if __name__ == "__main__":

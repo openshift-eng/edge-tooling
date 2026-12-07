@@ -19,7 +19,9 @@ report. They take turns, one *round* at a time:
    next round, or
    ``{"status": "report", "text": ..., "html": ...}`` (the report with the scheduler's thread markers, and
    the HTML report for its thread),
-   or ``{"status": "incomplete", "text": "Weekly health report not posted: ..."}``.
+   or ``{"status": "incomplete", "text": "Weekly health report not posted: ..."}``. The
+   sprint-end check-in (``mode="checkin"``) returns ``{"status": "checkin", "text": ...,
+   "html": ..., "empty": ...}`` in the same way (:class:`CheckinEngine`).
 
 Every round replays the report from the start with the answers received so far
 (:class:`Engine`): a request whose answer is missing is asked for, and the run stops at
@@ -32,6 +34,7 @@ and ``run-checks.py`` scripts run in-process (``runpy``), not as subprocesses.
 """
 
 import contextlib
+import datetime as dt
 import io
 import json
 import os
@@ -732,7 +735,7 @@ class Engine:
     @staticmethod
     def _page_call(sent, kind, attempt):
         args = {"jql": sent, "max_results": ad.PAGE_SIZE}
-        fields = ad.EXTRA_FIELDS.get(kind) or (("customfield_10020",) if kind == "checkin_sprint" else ())
+        fields = ad.EXTRA_FIELDS.get(kind) or CHECKIN_FIELDS.get(kind, ())
         if fields:
             args["extra_fields"] = ", ".join(fields)
         return ("query_jira", args, attempt)
@@ -1416,13 +1419,16 @@ def step(state_dir, compact_obj=None, inputs=None, queries=None, mode=None, load
 # ---------------------------------------------------------------- the sprint-end check-in
 
 CHECKIN_FILTER = 104882
-CHECKIN_BOARD = "https://redhat.atlassian.net/jira/software/c/projects/OCPEDGE/boards/11479"
-SUMMARY_CHARS = 70  # a check-in line's summary, then "…"
-CARRY_KEYS = 12  # keys on one owner's carrying-over line
 CHECKIN_PROJECTS = ("OCPEDGE", "USHIFT", "OCPBUGS")
+# The check-in's page fields: story points for the page, and ``project`` (Jira sets it on every
+# issue) so a page without it was made without the request's extra_fields (sprint_page_gap). The
+# no-open-sprint fetch reads the Sprint field instead.
+CHECKIN_FIELDS = {"checkin": ("customfield_10028", "project"),
+                  "checkin_sprint": ("customfield_10028", "customfield_10020")}
 NOT_CODE_REPOS = {"openshift-eng/edge-context"}  # decisions and documentation, not code
 _PR_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)\b")
 JIRA_BROWSE = "https://redhat.atlassian.net/browse/"
+JIRA_SEARCH = "https://redhat.atlassian.net/issues/?jql="
 
 
 def is_done(issue):
@@ -1463,32 +1469,6 @@ def create_meta_components(text):
     return names or None
 
 
-def checkin_bounded(title, rows):
-    """A check-in reply within Slack's message limit. ``rows`` are ``(line, issues)`` pairs: each
-    line below the title and how many issues it names (0 for an owner's name line). When the reply
-    is too long it is cut at a line, an owner's name left with none of their issues is dropped, and
-    it ends with how many issues were left out and a link to the board where they are."""
-    text = "\n".join([title] + [line for line, _ in rows])
-    if len(text) <= cr.REPLY_CHARS:
-        return text
-    kept, size = [], len(title) + 1
-    for line, issues in rows:
-        if size + len(line) + 1 > cr.REPLY_CHARS - 200:
-            break
-        kept.append((line, issues))
-        size += len(line) + 1
-    while kept and not kept[-1][1]:  # an owner's name with none of their issues under it
-        kept.pop()
-    omitted = sum(issues for _, issues in rows) - sum(issues for _, issues in kept)
-    return "\n".join([title] + [line for line, _ in kept]
-                     + [f"… +{omitted} more {'issue' if omitted == 1 else 'issues'} not shown (Slack's message "
-                        f"limit): see the <{CHECKIN_BOARD}|OpenShift Edge board>"])
-
-
-def link(key):
-    return f"<{JIRA_BROWSE}{key}|{key}>"
-
-
 def slack_text(value):
     """Jira text for a Slack message: ``&``, ``<`` and ``>`` escaped, so a summary cannot make
     a link or a special mention (``<!channel>``). Links and mentions are added unescaped."""
@@ -1509,12 +1489,13 @@ def pr_answer_for(value, repo, number):
 
 
 class CheckinEngine(Engine):
-    """The sprint-end check-in's data (the planning-day check, memory records, component
-    choices and posting stay with the coordinator): the ending sprint's not started,
-    looks done, not checked, carrying over and unassigned team issues, OCPEDGE issues in
-    progress with no open sprint, and component candidates, with owners' mentions and
-    the reply texts. Every Jira fetch is mandatory: one still failing after its retry
-    stops the check-in with that fetch and its error."""
+    """The sprint-end check-in (the planning-day check, the record and posting stay with the
+    coordinator): the ending sprint's team tickets that look finished, were never started, are
+    still in progress or weren't checked, its unfinished tickets with no owner, OCPEDGE tickets in
+    progress in no open sprint, and OCPEDGE epics and tickets with no component (with a suggested
+    one), as the top post, its CC line and the HTML page. It changes nothing in Jira. Every Jira
+    fetch is mandatory: one still failing after its retry stops the check-in with that fetch and
+    its error."""
 
     def team_base(self, project, sprint_id, emails):
         quoted = ", ".join(f'"{e}"' for e in emails)
@@ -1634,14 +1615,22 @@ class CheckinEngine(Engine):
             if len(names) == 1:
                 continue  # a Jira rule copies the epic's one component
             comp_issues.append((i, epic["key"] if epic else None, names))
-        owners = issues("not_started") + looks_done + carrying + no_sprint + comp_epics + [i for i, _, _ in comp_issues]
-        mentions = self.owner_mentions(owners)
-
-        def owner(i):
-            a = i.get("assignee") or {}
-            return mentions.get(a.get("email")) or slack_text(a.get("display_name")) or "unassigned"
-        return self.render(sprint, issues("not_started"), looks_done, why, not_checked, carrying,
-                           issues("unassigned"), no_sprint, comp_epics, comp_issues, components, owner)
+        owners = (issues("not_started") + looks_done + not_checked + carrying + no_sprint + comp_epics
+                  + [i for i, _, _ in comp_issues])
+        unassigned = issues("unassigned")
+        scrum_master = self.inputs.get("scrum_master") or None
+        sm_email = None
+        if scrum_master and unassigned:  # the Scrum Master is tagged for the tickets with no owner
+            from _jira_transforms import normalize_name
+            sm_email = next((c.get("email") for c in self.roster.get("contacts", [])
+                             if normalize_name(c["display_name"]) == normalize_name(scrum_master)), None)
+        mentions = self.owner_mentions(owners + ([{"assignee": {"email": sm_email}}] if sm_email else []))
+        later = [s for s in sc.board_sprints(listing, q.board_id)
+                 if str(s.get("state")).lower() == "future" and s["start"] >= sprint["start"]]
+        next_sprint = min(later, key=lambda s: (s["start"], s["end"]))["name"] if later else None
+        return self.render(sprint, next_sprint, issues("not_started"), looks_done, why, not_checked, carrying,
+                           unassigned, no_sprint, comp_epics, comp_issues, components, mentions,
+                           (scrum_master, mentions.get(sm_email) if sm_email else None))
 
     def stop(self, line):
         return {"status": "incomplete", "text": line}
@@ -1727,79 +1716,211 @@ class CheckinEngine(Engine):
                 out[e] = mention
         return out
 
-    def render(self, sprint, not_started, looks_done, why, not_checked, carrying, unassigned, no_sprint,
-               comp_epics, comp_issues, components, owner):
-        def status(i):
-            return (i.get("status") or {}).get("name") or ""
-        replies = []
+    def render(self, sprint, next_sprint, not_started, looks_done, why, not_checked, carrying, unassigned,
+               no_sprint, comp_epics, comp_issues, components, mentions, scrum_master):
+        """The check-in as posted: the top post and, in its thread, the CC line naming everyone with
+        tickets (``text``, with the scheduler's thread markers), and the HTML page listing every
+        ticket by section, with a name filter (``html``). Every label names the tickets first."""
+        sm_name, sm_mention = scrum_master
+        this = sprint_short(sprint["name"])
+        then = sprint_short(next_sprint) if next_sprint else "the next sprint"
+        ends, when = sprint_ends(sprint["end"], self.today)
 
-        def short(i):  # a summary for one line: whole up to SUMMARY_CHARS, then cut with "…"
-            text = " ".join(str(i.get("summary") or "").split())
-            return slack_text(text if len(text) <= SUMMARY_CHARS else text[:SUMMARY_CHARS - 1].rstrip() + "…")
+        def person(i):
+            name = (i.get("assignee") or {}).get("display_name")
+            return name if name and name.strip().casefold() != "unassigned" else "No owner"
 
-        def by_owner(items, line):  # • owner, then their issues below; most issues first: (line, issues) rows
-            groups = {}
-            for i in items:
-                groups.setdefault(owner(i), []).append(i)
-            out = []
-            for who, its in sorted(groups.items(), key=lambda kv: (-len(kv[1]), str(kv[0]).casefold())):
-                out.append((f"• {who}", 0))
-                out += [(f"    ◦ {line(i)}", 1) for i in its]
-            return out
+        def row(i, **extra):
+            points = i.get("customfield_10028")
+            return dict({"person": person(i), "key": i["key"], "summary": " ".join(str(i.get("summary") or "").split()),
+                         "status": (i.get("status") or {}).get("name") or "",
+                         "type": (i.get("issue_type") or {}).get("name") or "",
+                         "sp": f"{points:g}" if isinstance(points, (int, float)) else ""}, **extra)
 
-        # The replies that need a click come first, one message each (a click replaces all of a
-        # message's buttons); every other section is one message: a title with its count and what to
-        # do, then each owner's issues.
-        for i in looks_done:
-            n = why[i["key"]]
-            replies.append({"kind": "looks_done", "key": i["key"], "buttons": ["Close it", "Keep open"],
-                            "text": f":white_check_mark: *Looks done: confirm to close* · {link(i['key'])} {short(i)}, "
-                                    f"{owner(i)}\n{n} linked code pull request{'s' if n != 1 else ''} merged · child "
-                                    "issues done · no open blockers · if nobody clicks, it stays open"})
-        # Every reply below is one Slack message (40,000 characters at most): checkin_bounded.
-        if not_started:  # one reply, no buttons: no click already means carry over
-            replies.append({"kind": "not_started", "buttons": [], "text": checkin_bounded(
-                f":hourglass_flowing_sand: *Not started ({len(not_started)})*: they carry over to the next sprint; "
-                "to move one to the backlog, change it in Jira (nothing was changed)",
-                by_owner(not_started, lambda i: f"{link(i['key'])} {short(i)}"))})
-        if not_checked:
-            replies.append({"kind": "not_checked", "buttons": [], "text": checkin_bounded(
-                f":grey_question: *Not checked ({len(not_checked)})*: their status could not be verified",
-                [(", ".join(link(i["key"]) for i in not_checked), len(not_checked))])})
-        if no_sprint:
-            replies.append({"kind": "no_open_sprint", "buttons": [], "text": checkin_bounded(
-                f":warning: *In progress but in no open sprint ({len(no_sprint)})*: add each to the next sprint, "
-                "move it back, or close it (nothing was changed)",
-                by_owner(no_sprint, lambda i: f"{link(i['key'])} {short(i)} ({status(i)})"))})
-        if carrying:
-            groups = {}
-            for i in carrying:
-                groups.setdefault(owner(i), []).append(i["key"])
-            lines = []
-            for who, keys in sorted(groups.items(), key=lambda kv: (-len(kv[1]), str(kv[0]).casefold())):
-                shown = ", ".join(link(k) for k in keys[:CARRY_KEYS])
-                more = f", +{len(keys) - CARRY_KEYS} more" if len(keys) > CARRY_KEYS else ""
-                lines.append((f"• {who}: {shown}{more} ({len(keys)})", len(keys)))
-            replies.append({"kind": "carrying_over", "buttons": [], "text": checkin_bounded(
-                f":repeat: *Carrying over ({len(carrying)})*: re-point the remaining work and comment why", lines)})
-        if unassigned:
-            replies.append({"kind": "unassigned", "buttons": [], "text": checkin_bounded(
-                f":bust_in_silhouette: *Unassigned ({len(unassigned)})*: for a manager to assign or move "
-                "(nothing was changed)",
-                [(f"• {link(i['key'])} {short(i)} ({status(i)})", 1) for i in unassigned])})
-        counts = {"look done": len(looks_done), "not started": len(not_started), "carrying over": len(carrying),
-                  "in progress with no sprint": len(no_sprint), "unassigned": len(unassigned)}
-        candidates = {
-            "components": components,
-            "components_note": None if components else "OCPEDGE's components could not be read",
-            "epics": [{"key": i["key"], "summary": i["summary"], "labels": [lb for lb in i.get("labels") or []],
-                       "owner": owner(i)} for i in comp_epics],
-            "issues": [{"key": i["key"], "summary": i["summary"], "labels": [lb for lb in i.get("labels") or []],
-                        "owner": owner(i), "epic": epic, "epic_components": names,
-                        "from": "one of the epic's components" if len(names) > 1 else "from its labels and summary"}
-                       for i, epic, names in comp_issues]}
-        return {"status": "checkin", "sprint": {"id": sprint["id"], "name": sprint["name"]}, "counts": counts,
-                "first_message_parts": [f"{n} {label}" for label, n in counts.items() if n],
-                "replies": replies, "component_candidates": candidates,
-                "empty": not (not_started or looks_done or not_checked or carrying or unassigned or no_sprint
-                              or comp_epics or comp_issues)}
+        def finished_why(n):
+            return (f"{n} linked pull request{'s' if n != 1 else ''} merged, sub-tasks done, nothing blocks it")
+        comp_rows = ([row(i, suggested=suggest_component(i.get("labels") or [], [], components)) for i in comp_epics]
+                     + [row(i, suggested=suggest_component(i.get("labels") or [], names, components))
+                        for i, _, names in comp_issues])
+        n_epics, n_tickets = len(comp_epics), len(comp_issues)
+        comp_noun = ("Epics" if not n_tickets else "Epics and tickets" if n_epics else "Tickets")
+        suggested = sum(1 for r in comp_rows if not r["suggested"].startswith("none found"))
+        base = [("person", "Owner"), ("key", "Ticket"), ("summary", "Summary")]
+        sections = [
+            {"id": "finished", "emoji": "✅", "title": "Tickets that look finished", "short": "look finished",
+             "action": "close them if they're done",
+             "means": "Every linked code pull request is merged, the sub-tasks are done and nothing blocks them, "
+                      "but they aren't closed.",
+             "todo": f"Close each one that is finished. If work is left, leave it open: it moves to {then}.",
+             "columns": base + [("status", "Status"), ("sp", "SP"), ("why", "Why it looks finished")],
+             "rows": [row(i, why=finished_why(why[i["key"]])) for i in looks_done]},
+            {"id": "never-started", "emoji": "⏸️", "title": "Tickets never started", "short": "never started",
+             "action": f"they move to {then}; if they won't be done there, move them to the backlog",
+             "means": f"In {this} and still To Do. When {this} closes, they move to {then}.",
+             "todo": f"Nothing, if you'll do them in {then}. If not, move them to the backlog: clear their Sprint "
+                     "field, or bulk-edit them from the Jira link.",
+             "columns": base + [("sp", "SP")], "rows": [row(i) for i in not_started]},
+            {"id": "in-progress", "emoji": "🔁", "title": "Tickets still in progress", "short": "still in progress",
+             "action": f"they move to {then} unless finished {when}; set story points to the work left and add a "
+                       "comment on what was finished",
+             "means": f"Started but not finished. When {this} closes, they move to {then}.",
+             "todo": "Set Story Points to the work left (not the first estimate) and add a comment on what was "
+                     "finished.",
+             "columns": base + [("status", "Status"), ("sp", "SP")], "rows": [row(i) for i in carrying]},
+            {"id": "no-sprint", "emoji": "⚠️", "title": "Tickets in progress but in no sprint", "short": "in no sprint",
+             "action": f"add them to {then}, or close them if finished",
+             "means": "Being worked on, but in no open sprint, so the board and the team's velocity don't count them.",
+             "todo": f"Add them to {then} if work continues; close them if they're finished; if they're paused, "
+                     "move them back to To Do.",
+             "columns": base + [("status", "Status"), ("sp", "SP")], "rows": [row(i) for i in no_sprint]},
+            {"id": "no-component", "emoji": "🏷️", "title": f"{comp_noun} with no component", "short": "no component",
+             "action": "set the Component field (their workstream)",
+             "means": "OpenShift Edge (OCPEDGE) tickets and epics with no Component, the field that names their "
+                      "workstream.",
+             "todo": "Set the Component field. Suggested gives one of the epic's components, or the component a "
+                     "label names; otherwise set one by hand. Once an epic has exactly one component, a Jira rule "
+                     "copies it to its tickets that have none."
+                     + ("" if components else " (OCPEDGE's component list couldn't be read, so labels weren't "
+                                              "matched.)"),
+             "columns": base + [("type", "Type"), ("suggested", "Suggested component")], "rows": comp_rows},
+            {"id": "not-checked", "emoji": "❓", "title": "Tickets not checked", "short": "not checked",
+             "action": "chai-bot couldn't confirm whether they're finished; check them and close them if they're done",
+             "means": "They may be finished, but chai-bot couldn't confirm it: a linked pull request's state or the "
+                      "ticket's links couldn't be read, or its status changed during the check.",
+             "todo": f"Check them and close them if they're done. If work is left, they move to {then}.",
+             "columns": base + [("status", "Status"), ("sp", "SP")], "rows": [row(i) for i in not_checked]},
+            {"id": "no-owner", "emoji": "👥", "title": f"Tickets in {this} with no owner", "short": "no owner",
+             "action": "the Scrum Master assigns one or moves them out of the sprint",
+             "means": f"Tickets in {this} that aren't finished and have no owner (the backlog is not included).",
+             "todo": "The Scrum Master assigns an owner or moves them out of the sprint. They're listed under the "
+                     "Scrum Master's name.",
+             "columns": [("key", "Ticket"), ("summary", "Summary"), ("type", "Type"), ("status", "Status"),
+                         ("sp", "SP")],
+             "rows": [row(i, person=sm_name or "Scrum Master") for i in unassigned]},
+        ]
+        for sec in sections:
+            sec["rows"].sort(key=lambda r: (r["person"].casefold(), cr._key_number(r["key"])))
+
+        # The top post: one line per section with tickets, the noun first, then what to do.
+        def n_of(n, one, many):
+            return one if n == 1 else many
+        top = [f":spiral_calendar_pad: *{this} {ends}: please update your Jira tickets before {then} planning*", "",
+               "chai-bot changed nothing in Jira; each owner makes the changes.", ""]
+        n = len(looks_done)
+        if n:
+            top.append(":white_check_mark: " + n_of(
+                n, "*1 ticket looks finished* (pull requests merged, sub-tasks done): close it if it's done",
+                f"*{n} tickets look finished* (pull requests merged, sub-tasks done): close them if they're done"))
+        n = len(not_started)
+        if n:
+            top.append(":double_vertical_bar: " + n_of(
+                n, f"*1 ticket was never started*: it moves to {then}; if it won't be done there, move it to the backlog",
+                f"*{n} tickets were never started*: they move to {then}; if they won't be done there, move them to "
+                "the backlog"))
+        n = len(carrying)
+        if n:
+            top.append(":repeat: " + n_of(n, "*1 ticket is still in progress*: it moves", f"*{n} tickets are still in "
+                                          "progress*: they move")
+                       + f" to {then} unless finished {when}; set story points to the work left and add a comment "
+                         "on what was finished")
+        n = len(no_sprint)
+        if n:
+            top.append(":warning: " + n_of(
+                n, f"*1 ticket is in progress but in no sprint*, so the board doesn't count it: add it to {then}, or "
+                   "close it if finished",
+                f"*{n} tickets are in progress but in no sprint*, so the board doesn't count them: add them to {then}, "
+                "or close them if finished"))
+        n = n_epics + n_tickets
+        if n:
+            subject = " and ".join(([n_of(n_epics, "1 epic", f"{n_epics} epics")] if n_epics else [])
+                                   + ([n_of(n_tickets, "1 ticket", f"{n_tickets} tickets")] if n_tickets else []))
+            top.append(f":label: *{subject} {n_of(n, 'has', 'have')} no component*: set the Component field "
+                       f"({n_of(n, 'its', 'their')} workstream)"
+                       + ("" if not suggested else "; the page suggests one" if suggested == n
+                          else "; the page suggests one where it can"))
+        n = len(not_checked)
+        if n:
+            top.append(":grey_question: " + n_of(
+                n, "*1 ticket wasn't checked*: chai-bot couldn't confirm whether it's finished; check it and close it "
+                   "if it's done",
+                f"*{n} tickets weren't checked*: chai-bot couldn't confirm whether they're finished; check them and "
+                "close them if they're done"))
+        n = len(unassigned)
+        if n:
+            top.append(":busts_in_silhouette: " + n_of(
+                n, f"*1 ticket in {this} has no owner*: the Scrum Master assigns one or moves it out of the sprint",
+                f"*{n} tickets in {this} have no owner*: the Scrum Master assigns one or moves them out of the "
+                "sprint"))
+
+        # Everyone with tickets, most tickets first; the Scrum Master too when tickets have no owner.
+        email_of, tickets = {}, {}
+        for sec in sections[:-1]:
+            for r in sec["rows"]:
+                tickets.setdefault(r["person"], set()).add(r["key"])
+        for i in not_started + looks_done + not_checked + carrying + no_sprint + comp_epics + [i for i, _, _ in comp_issues]:
+            email_of.setdefault(person(i), (i.get("assignee") or {}).get("email"))
+        ranked = sorted(tickets, key=lambda p: (-len(tickets[p]), p.casefold()))
+        names = [mentions.get(email_of.get(p)) or slack_text(p) for p in ranked]
+        if unassigned and sm_name and sm_name.casefold() not in {p.casefold() for p in ranked}:
+            names.append(sm_mention or slack_text(sm_name))
+        people = len(ranked)
+        closing = []
+        if people:
+            closing.append(n_of(people, "1 person has tickets to update.", f"{people} people have tickets to update."))
+        if names:
+            closing.append("They're tagged in the thread." if people else "The Scrum Master is tagged in the thread.")
+        closing.append("Pick your name in the attached page to see your list." if people
+                       else "The attached page lists the tickets.")
+        top += ["", " ".join(closing)]
+        cc = cr.cc_replies(names, tail=" · your tickets are in the attached page: pick your name")
+
+        counts = {"look finished": len(looks_done), "never started": len(not_started),
+                  "still in progress": len(carrying), "in no sprint": len(no_sprint),
+                  "no component": n_epics + n_tickets, "not checked": len(not_checked), "no owner": len(unassigned)}
+        page = html_report.render_checkin(
+            title=f"{this} check-in",
+            lead=[f"{this} {ends} ({sprint['end']}). Before {then} planning, each owner updates their tickets in "
+                  "Jira: chai-bot changed nothing.",
+                  f"Once per sprint, on planning day, chai-bot lists the open {this} tickets that need their owner. "
+                  "A ticket can be in two sections; each person is counted once."],
+            sections=[s for s in sections if s["rows"]], today=self.today, search=JIRA_SEARCH)
+        return {"status": "checkin", "sprint": {"id": sprint["id"], "name": sprint["name"]},
+                "next_sprint": next_sprint, "counts": counts, "text": thread_marked("\n".join(top), cc), "html": page,
+                "empty": not any(counts.values())}
+
+
+def sprint_short(name):
+    """"Sprint 298" from "OpenShift Edge Sprint 298"; another name as it is."""
+    m = re.search(r"\bSprint\s+\d+\s*$", str(name or ""))
+    return " ".join(m.group(0).split()) if m else str(name or "the sprint")
+
+
+def sprint_ends(end, today):
+    """When the sprint ends, said from ``today``: ``("ends today", "today")``, or with its date
+    (a manual run on another day), and when its open tickets must be finished to stay in it."""
+    day = end if isinstance(end, dt.date) else dt.date.fromisoformat(str(end)[:10])
+    gap = (day - dt.date.fromisoformat(str(today)[:10])).days
+    if gap == 0:
+        return "ends today", "today"
+    if gap == 1:
+        return "ends tomorrow", "by tomorrow"
+    return (f"ends on {day.isoformat()}" if gap > 0 else f"ended on {day.isoformat()}"), "before the sprint closes"
+
+
+def _component_key(text):
+    return re.sub(r"[\s_-]+", "", str(text)).casefold()
+
+
+def suggest_component(labels, epic_components, components):
+    """A component for a ticket or epic that has none: one of its epic's components when the
+    epic has several (a Jira rule copies an epic's only one), else the component a label
+    names (spaces, ``-`` and ``_`` and case ignored), else none."""
+    if len(epic_components) > 1:
+        return "one of its epic's components: " + ", ".join(epic_components)
+    by_key = {_component_key(c): c for c in components or []}
+    hits = list(dict.fromkeys(by_key[_component_key(lb)] for lb in labels if _component_key(lb) in by_key))
+    if len(hits) == 1:
+        return f"{hits[0]} (from its label)"
+    if hits:
+        return "one of: " + ", ".join(hits) + " (from its labels)"
+    return "none found: set one by hand"
