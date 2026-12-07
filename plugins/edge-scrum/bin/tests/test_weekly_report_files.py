@@ -772,6 +772,16 @@ class CheckinTest(unittest.TestCase):
         self.assertIn('<tr data-person="Alex Example" data-key="OCPBUGS-30">', out["html"])
         self.assertIn("2 people have tickets to update.", out["text"])
         self.assertEqual(1, out["text"].count("<@U000TEST1>"))
+        # Their own ticket's assignee without an email: still tagged, with the roster mention.
+        import datetime as dt
+        engine = wr.CheckinEngine.__new__(wr.CheckinEngine)
+        engine.today = "2026-12-21"
+        mine = {"key": "OCPEDGE-1", "summary": "x", "status": {"name": "To Do"},
+                "assignee": {"display_name": "Morgan Manager"}}
+        nobody = {"key": "OCPEDGE-2", "summary": "y", "status": {"name": "New"}, "assignee": None}
+        out = engine.render({"id": "1", "name": "Sprint 298", "end": dt.date(2026, 12, 21)}, None, [mine], [], {},
+                            [], [], [nobody], [], [], [], [], {}, ("Morgan Manager", "<@U3>"))
+        self.assertTrue(out["text"].endswith("CC: <@U3> · your tickets are in the attached page: pick your name"))
 
     def test_the_sprint_end_is_said_from_today(self):
         import datetime as dt

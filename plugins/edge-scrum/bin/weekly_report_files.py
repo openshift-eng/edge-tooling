@@ -1869,7 +1869,8 @@ class CheckinEngine(Engine):
         for i in not_started + looks_done + not_checked + carrying + no_sprint + comp_epics + [i for i, _, _ in comp_issues]:
             email_of.setdefault(person(i), (i.get("assignee") or {}).get("email"))
         ranked = sorted(tickets, key=lambda p: (-len(tickets[p]), p.casefold()))
-        names = [mentions.get(email_of.get(p)) or slack_text(p) for p in ranked]
+        names = [mentions.get(email_of.get(p)) or (sm_mention if p == sm_person else None) or slack_text(p)
+                 for p in ranked]  # the Scrum Master's roster mention when Jira gave no email
         people = len(ranked)
         if unassigned and sm_name and sm_person not in ranked:  # a named Scrum Master counts as one person
             names.append(sm_mention or slack_text(sm_person))
