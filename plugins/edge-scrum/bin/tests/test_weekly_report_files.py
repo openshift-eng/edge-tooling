@@ -787,8 +787,24 @@ class CheckinTest(unittest.TestCase):
         import datetime as dt
         end = dt.date(2026, 12, 21)
         self.assertEqual(("ends today", "today"), wr.sprint_ends(end, "2026-12-21"))
-        self.assertEqual(("ends on 2026-12-21", "before the sprint closes"), wr.sprint_ends(end, "2026-12-10"))
-        self.assertEqual("ended on 2026-12-21", wr.sprint_ends(end, "2026-12-22")[0])
+        self.assertEqual(("ends tomorrow", "by tomorrow"), wr.sprint_ends(end, "2026-12-20"))
+        # The check-in runs the weekday before planning: a Friday for a Monday planning.
+        self.assertEqual(("ends on Monday, Dec 21", "before the sprint closes"), wr.sprint_ends(end, "2026-12-18"))
+        self.assertEqual("ended on Monday, Dec 21", wr.sprint_ends(end, "2026-12-22")[0])
+
+    def test_the_friday_before_planning_says_the_day_once(self):
+        import datetime as dt
+        engine = wr.CheckinEngine.__new__(wr.CheckinEngine)
+        engine.today = "2026-12-18"
+        mine = {"key": "OCPEDGE-1", "summary": "x", "status": {"name": "To Do"},
+                "assignee": {"display_name": "Morgan Manager"}}
+        out = engine.render({"id": "1", "name": "Sprint 298", "end": dt.date(2026, 12, 21)}, "Sprint 299", [mine],
+                            [], {}, [], [], [], [], [], [], [], {}, ("", ""))
+        self.assertTrue(out["text"].startswith(":spiral_calendar_pad: *Sprint 298 ends on Monday, Dec 21: please "
+                                               "update your Jira tickets before Sprint 299 planning*"))
+        self.assertIn("Sprint 298 ends on Monday, Dec 21. Before Sprint 299 planning", out["html"])
+        self.assertNotIn("2026-12-21)", out["html"])
+        self.assertIn("on the weekday before planning", out["html"])
 
     def test_sprint_names_are_shortened_only_when_they_end_with_a_sprint_number(self):
         self.assertEqual("Sprint 298", wr.sprint_short("OpenShift Edge Sprint 298"))

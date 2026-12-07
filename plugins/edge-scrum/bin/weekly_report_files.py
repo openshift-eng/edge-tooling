@@ -1489,7 +1489,7 @@ def pr_answer_for(value, repo, number):
 
 
 class CheckinEngine(Engine):
-    """The sprint-end check-in (the planning-day check, the record and posting stay with the
+    """The sprint-end check-in (the day check, the record and posting stay with the
     coordinator): the ending sprint's team tickets that look finished, were never started, are
     still in progress or weren't checked, its unfinished tickets with no owner, OCPEDGE tickets in
     progress in no open sprint, and OCPEDGE epics and tickets with no component (with a suggested
@@ -1890,9 +1890,9 @@ class CheckinEngine(Engine):
                   "no component": n_epics + n_tickets, "not checked": len(not_checked), "no owner": len(unassigned)}
         page = html_report.render_checkin(
             title=f"{this} check-in",
-            lead=[f"{this} {ends} ({sprint['end']}). Before {then} planning, each owner updates their tickets in "
+            lead=[f"{this} {ends}{'' if ' on ' in ends else ' (' + str(sprint['end'])[:10] + ')'}. Before {then} planning, each owner updates their tickets in "
                   "Jira: chai-bot changed nothing.",
-                  f"Once per sprint, on planning day, chai-bot lists the open {this} tickets that need their owner. "
+                  f"Once per sprint, on the weekday before planning, chai-bot lists the open {this} tickets that need their owner. "
                   "A ticket can be in two sections; each person is counted once."],
             sections=[s for s in sections if s["rows"]], today=self.today, search=JIRA_SEARCH)
         return {"status": "checkin", "sprint": {"id": sprint["id"], "name": sprint["name"]},
@@ -1906,16 +1906,22 @@ def sprint_short(name):
     return " ".join(m.group(0).split()) if m else str(name or "the sprint")
 
 
+_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
 def sprint_ends(end, today):
-    """When the sprint ends, said from ``today``: ``("ends today", "today")``, or with its date
-    (a manual run on another day), and when its open tickets must be finished to stay in it."""
+    """When the sprint ends, said from ``today``: ``("ends today", "today")``, ``"ends tomorrow"``
+    or, further off (the check-in runs the weekday before planning, often a Friday), with its
+    day and date, and when its open tickets must be finished to stay in it."""
     day = end if isinstance(end, dt.date) else dt.date.fromisoformat(str(end)[:10])
     gap = (day - dt.date.fromisoformat(str(today)[:10])).days
     if gap == 0:
         return "ends today", "today"
     if gap == 1:
         return "ends tomorrow", "by tomorrow"
-    return (f"ends on {day.isoformat()}" if gap > 0 else f"ended on {day.isoformat()}"), "before the sprint closes"
+    said = f"{_WEEKDAYS[day.weekday()]}, {_MONTHS[day.month - 1]} {day.day}"  # not locale-dependent
+    return (f"ends on {said}" if gap > 0 else f"ended on {said}"), "before the sprint closes"
 
 
 def _component_key(text):

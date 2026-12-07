@@ -224,8 +224,8 @@ that failed, was cut off, or names another issue, pull request or person than it
   **check-in page** (every ticket by section, filterable by name). It also has `sprint`,
   `next_sprint`, `counts` and `empty` (true when no ticket needs its owner). It offers no
   buttons and changes nothing in Jira. Follow the `sprint_end_checkin` task's instructions for
-  the planning-day check, the record and posting; post the text exactly as returned and attach
-  the page as they say.
+  the day check (the weekday before planning), the record and posting; post the text exactly
+  as returned and attach the page as they say.
 - `"status": "incomplete"`: `out["text"]` is the one line to deliver, as section 5 says.
 
 ## 5. When the report cannot be posted
