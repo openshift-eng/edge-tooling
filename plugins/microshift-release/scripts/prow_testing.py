@@ -213,7 +213,7 @@ def _check_gh_auth():
 
     try:
         result = subprocess.run(
-            ["gh", "api", "user", "-q", ".login"],
+            ["gh", "api", "/rate_limit", "-q", ".rate.core.limit"],
             capture_output=True, text=True, timeout=30,
         )
     except subprocess.TimeoutExpired:
