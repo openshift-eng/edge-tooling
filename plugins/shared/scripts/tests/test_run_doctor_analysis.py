@@ -3,7 +3,7 @@
 
 Zero-dependency (stdlib unittest + importlib + tempfile). Run with:
 
-    python3 plugins/microshift-ci/scripts/tests/test_run_doctor_analysis.py
+    python3 plugins/shared/scripts/tests/test_run_doctor_analysis.py
 
 Covers _analyze_single_job with a fake harness: only validated RCA output
 may be saved, invalid output is corrected by resuming the same session, and
@@ -20,7 +20,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-SCRIPT = Path(__file__).resolve().parents[3] / "shared" / "scripts" / "run-doctor.py"
+SCRIPT = Path(__file__).resolve().parent.parent / "run-doctor.py"
 SPEC = importlib.util.spec_from_file_location("run_doctor_under_test", SCRIPT)
 run_doctor = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(run_doctor)

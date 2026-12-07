@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-SCRIPT = Path(__file__).resolve().parents[3] / "shared" / "scripts" / "run-doctor.py"
+SCRIPT = Path(__file__).resolve().parent.parent / "run-doctor.py"
 SPEC = importlib.util.spec_from_file_location("run_doctor_under_test", SCRIPT)
 run_doctor = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(run_doctor)
@@ -39,7 +39,7 @@ class BugStageTests(unittest.TestCase):
             pipeline = run_doctor.DoctorPipeline.__new__(run_doctor.DoctorPipeline)
             pipeline.component = "microshift"
             pipeline.releases = ["4.22"]
-            pipeline.plugin_dir = Path(__file__).resolve().parents[2]
+            pipeline.plugin_dir = SCRIPT.parents[2] / "microshift-ci"
             pipeline.workdir = Path(tempdir)
             pipeline.logs_dir = Path(tempdir) / "logs"
             pipeline.logs_dir.mkdir()
