@@ -30,6 +30,18 @@ log = logging.getLogger("doctor.harness")
 SESSION_COMPLETED = "completed"
 SESSION_FAILED = "failed"
 SESSION_TIMEOUT = "timeout"
+TERMINATE_GRACE_SECONDS = 5
+MIN_CLAUDE_VERSION = (2, 1, 277)
+INVOCATION_START = "ci_doctor_invocation_start"
+
+
+def _check_claude_version(value):
+    """Require cumulative-cost Claude Code versions; unknown versions fail closed."""
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)(?:\s|$)", str(value))
+    if not match or tuple(map(int, match.groups())) < MIN_CLAUDE_VERSION:
+        raise ValueError(
+            f"Claude Code >= 2.1.277 is required; found {value!r}. "
+            "Upgrade Claude Code before running analyze.")
 
 
 def _cost_stats(cost, tokens=None):
@@ -80,7 +92,10 @@ def merge_cost_stats(total, incoming, cumulative=False):
         combined = previous
     else:
         combined = max(previous, cost) if cumulative else previous + cost
-    if status == previous_status == "reported":
+    if cumulative and status == "reported":
+        # Supported Claude versions include earlier invocations in this estimate.
+        combined_status = "reported"
+    elif status == previous_status == "reported":
         combined_status = "reported"
     elif status == previous_status == "unavailable":
         combined_status = "unavailable"
@@ -109,13 +124,16 @@ class HarnessSessionResult:
 
 
 def _run_session_process(cmd, cwd, log_path, timeout, env=None, append=False,
-                         register_child=None, unregister_child=None):
+                         register_child=None, unregister_child=None,
+                         record_boundary=False):
     """Run *cmd*, writing combined stdout/stderr to *log_path*.
 
     The process runs in its own session (process group) so a timeout can
     kill the whole tree. When *append* is true the log is extended instead
     of truncated and the pre-existing size is returned as the parse offset,
     so callers can parse only the events of this invocation.
+    With *record_boundary*, write an invocation marker for duration recovery.
+    Timeout cleanup allows a bounded SIGTERM grace period before SIGKILL.
 
     Returns (status, returncode, parse_offset, error_message).
     """
@@ -135,6 +153,10 @@ def _run_session_process(cmd, cwd, log_path, timeout, env=None, append=False,
         env["PWD"] = str(cwd)
     try:
         with open(log_path, "a" if append else "w") as log_f:
+            if record_boundary:
+                # Start on a fresh line even if the prior process was interrupted.
+                log_f.write("\n" + json.dumps({"type": INVOCATION_START}) + "\n")
+                log_f.flush()
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -158,7 +180,14 @@ def _run_session_process(cmd, cwd, log_path, timeout, env=None, append=False,
                         os.killpg(proc.pid, signal.SIGTERM)
                     except OSError:
                         pass
-                    proc.wait()
+                    try:
+                        proc.wait(timeout=TERMINATE_GRACE_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        proc.wait()
             finally:
                 if unregister_child:
                     unregister_child(proc)
@@ -185,6 +214,9 @@ class BaseHarness:
         """Return True when the harness executable is on PATH."""
         return shutil.which(self.executable) is not None
 
+    def check_runtime(self):
+        """Raise when an installed harness is unsupported."""
+
     def start(self, prompt, system_prompt, log_path, max_turns, timeout,
               add_dirs=None):
         raise NotImplementedError
@@ -206,6 +238,16 @@ class ClaudeHarness(BaseHarness):
         super().__init__(model, register_child, unregister_child)
         self.plugin_dir = plugin_dir
         self.repo_root = repo_root
+
+    def check_runtime(self):
+        try:
+            result = subprocess.run(
+                [self.executable, "--version"], capture_output=True, text=True,
+                check=True, timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError(f"Could not determine Claude Code version: {exc}") from exc
+        _check_claude_version(result.stdout.strip())
 
     def start(self, prompt, system_prompt, log_path, max_turns, timeout,
               add_dirs=None):
@@ -290,15 +332,13 @@ def _parse_claude_log(log_path, offset=0):
     """Parse a claude stream-json log; return (session_id, final_text, stats).
 
     Only records from *offset* onward are considered, so a log extended by a
-    resume attempt is parsed as that attempt alone. Claude Code 2.1.277+
-    reports cumulative session costs; older versions report per-invocation
-    costs. The init event identifies which accounting scope to use.
+    resume attempt is parsed as that attempt alone. Only Claude Code 2.1.277+
+    is supported: costs are cumulative across resumes. Init events, when
+    present, must identify a supported version; unknown versions are rejected.
     """
     session_id = None
     final_text = None
     costs = {}
-    invocation_costs = {}
-    cost_is_cumulative = True
     duration_ms = 0
     num_turns = 0
     subagent_turns = 0
@@ -318,20 +358,13 @@ def _parse_claude_log(log_path, offset=0):
                 if not isinstance(record, dict):
                     continue
                 if record.get("type") == "system" and record.get("subtype") == "init":
-                    if invocation_costs:
-                        merge_cost_stats(costs, invocation_costs, cost_is_cumulative)
-                        invocation_costs = {}
-                    version = re.match(r"(\d+)\.(\d+)\.(\d+)",
-                                       str(record.get("claude_code_version", "")))
-                    if version:
-                        cost_is_cumulative = (
-                            tuple(map(int, version.groups())) >= (2, 1, 277))
+                    _check_claude_version(record.get("claude_code_version", ""))
                 elif record.get("type") == "result":
                     sid = record.get("session_id")
                     if isinstance(sid, str) and sid:
                         session_id = sid
                     merge_cost_stats(
-                        invocation_costs,
+                        costs,
                         _cost_stats(record.get("total_cost_usd"), record.get("usage")),
                         cumulative=True,
                     )
@@ -361,12 +394,10 @@ def _parse_claude_log(log_path, offset=0):
                                 context_exhausted = True
     except OSError:
         pass
-    if invocation_costs:
-        merge_cost_stats(costs, invocation_costs, cost_is_cumulative)
     stats = {
         "cost_usd": costs.get("cost_usd"),
         "cost_status": costs.get("cost_status", "unavailable"),
-        "cost_is_cumulative": cost_is_cumulative,
+        "cost_is_cumulative": True,
         "duration_ms": duration_ms,
         "num_turns": num_turns,
         "subagent_turns": subagent_turns,
@@ -488,6 +519,7 @@ class OpencodeHarness(BaseHarness):
             append=append,
             register_child=self._register_child,
             unregister_child=self._unregister_child,
+            record_boundary=True,
         )
         if error:
             log.error("Failed to start opencode: %s", error)
@@ -502,7 +534,9 @@ def _parse_opencode_log(log_path, offset=0):
 
     Only records from *offset* onward are considered so resumed attempts are
     parsed in isolation. The final text is the concatenation of the text
-    parts of the last assistant message.
+    parts of the last assistant message. Runner-written invocation boundaries
+    exclude gaps between corrections from recovered durations. Legacy logs
+    without boundaries retain their single-interval behavior.
     """
     session_id = None
     message_texts = {}
@@ -510,6 +544,7 @@ def _parse_opencode_log(log_path, offset=0):
     costs = {}
     step_count = 0
     timestamps = []
+    duration_ms = 0
     try:
         with open(log_path, errors="replace") as f:
             f.seek(offset)
@@ -522,6 +557,11 @@ def _parse_opencode_log(log_path, offset=0):
                 except json.JSONDecodeError:
                     continue
                 if not isinstance(record, dict):
+                    continue
+                if record.get("type") == INVOCATION_START:
+                    if len(timestamps) >= 2:
+                        duration_ms += max(timestamps) - min(timestamps)
+                    timestamps = []
                     continue
                 sid = record.get("sessionID")
                 if isinstance(sid, str) and sid:
@@ -551,7 +591,8 @@ def _parse_opencode_log(log_path, offset=0):
     final_text = None
     if message_order:
         final_text = "\n".join(message_texts[message_order[-1]])
-    duration_ms = (max(timestamps) - min(timestamps)) if len(timestamps) >= 2 else 0
+    if len(timestamps) >= 2:
+        duration_ms += max(timestamps) - min(timestamps)
     stats = {
         "cost_usd": costs.get("cost_usd"),
         "cost_status": costs.get("cost_status", "unavailable"),

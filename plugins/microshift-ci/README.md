@@ -23,6 +23,18 @@ validated in Python against the RCA schema; invalid output is corrected by
 resuming the same session with the validation errors (up to 3 retries within
 the stage timeout) and only validated output is saved.
 
+The Claude harness requires Claude Code **2.1.277 or newer** (CI-verified with
+2.1.330). The runner checks the installed version before launching analyzers;
+session initialization events are checked too. Supported versions report
+cumulative session cost estimates, including resumed correction attempts.
+Reused results remain visible as jobs but are excluded from analyzer cost
+coverage and averages. OpenCode transcripts record invocation boundaries so
+recovered session durations exclude gaps between corrections.
+
+Analyzer tool permissions are not an OS sandbox: shell commands run with the
+host user's authority in both harnesses. Denying editing tools alone does not
+make the filesystem read-only.
+
 Cost estimates appear as `N/A (cost unavailable)` when pricing or usage is
 missing; a zero provider estimate with nonzero token usage is not assumed free.
 Mixed priced/unpriced runs show a partial known subtotal, and session durations

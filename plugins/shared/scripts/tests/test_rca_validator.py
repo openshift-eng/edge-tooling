@@ -169,6 +169,39 @@ class DebugLoggingTests(unittest.TestCase):
         self.assertIn("WARNING:", err)
         self.assertNotIn("DEBUG:", err)
 
+    def test_gated_stop_without_transcript_preserves_warning(self):
+        code, out, err = run_hook(
+            {"hook_event_name": "Stop"},
+            extra_env={"CI_DOCTOR_RCA_SESSION": "1"},
+            include_stderr=True,
+        )
+        self.assertEqual((code, out), (0, ""))
+        self.assertIn("WARNING:", err)
+        self.assertIn("could not locate assistant message", err)
+        self.assertNotIn("DEBUG:", err)
+
+    def test_transcript_read_failure_preserves_warning(self):
+        spec = importlib.util.spec_from_file_location("rca_validator", SCRIPT)
+        validator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validator)
+        for event, expected_block in (("Stop", False), ("SubagentStop", True)):
+            with self.subTest(event=event):
+                payload = {"hook_event_name": event, "transcript_path": "/unreadable"}
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, {"CI_DOCTOR_RCA_SESSION": "1",
+                                                   "CI_DOCTOR_HOOK_LOG": ""}), \
+                        mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                        mock.patch.object(validator.os.path, "isfile", return_value=True), \
+                        mock.patch("builtins.open", side_effect=OSError("access denied")), \
+                        contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as exit_result:
+                        validator.main()
+                self.assertEqual(exit_result.exception.code, 0)
+                self.assertEqual(blocked(stdout.getvalue()), expected_block)
+                self.assertIn("WARNING:", stderr.getvalue())
+                self.assertIn("could not read transcript", stderr.getvalue())
+                self.assertNotIn("DEBUG:", stderr.getvalue())
+
 
 class HookDetectionTests(unittest.TestCase):
     def test_stop_without_env_is_noop(self):

@@ -632,8 +632,8 @@ class DoctorPipeline:
 
         Understands both harness log formats: claude stream-json (result
         events) and opencode NDJSON (step_finish events plus event
-        timestamps). Claude cost scope depends on its version; OpenCode step
-        costs are additive.
+        timestamps). Supported Claude versions report cumulative session costs;
+        OpenCode step costs are additive.
         """
         parser = _parse_opencode_log
         try:
@@ -668,8 +668,9 @@ class DoctorPipeline:
             perm_denials = stats.get("permission_denials", 0)
             corrections = stats.get("correction_attempts", 0)
             status = "OK" if r["success"] else "FAILED"
-            timed_out = any("Timed out" in e for e in r.get("validation_errors", []))
-            hit_max_turns = max_turns_limit > 0 and num_turns >= max_turns_limit
+            timed_out = stats.get("timed_out", False)
+            max_attempt_turns = stats.get("max_attempt_turns", num_turns)
+            hit_max_turns = max_turns_limit > 0 and max_attempt_turns >= max_turns_limit
 
             turn_str = f"{num_turns} turns"
             if subagent_turns > 0:
@@ -677,10 +678,12 @@ class DoctorPipeline:
             parts = [f"  {label}: {status}, {_format_cost(stats)}, {turn_str}"]
             if corrections > 0:
                 parts.append(f"{corrections} correction attempts")
+            if stats.get("reused"):
+                parts.append("REUSED (no analyzer session)")
             if timed_out:
                 parts.append("TIMED OUT")
             if hit_max_turns:
-                parts.append(f"HIT MAX TURNS ({num_turns}/{max_turns_limit})")
+                parts.append(f"HIT MAX TURNS ({max_attempt_turns}/{max_turns_limit} in one invocation)")
             if perm_denials > 0:
                 parts.append(f"{perm_denials} PERMISSION DENIALS")
             if stats.get("context_exhausted"):
@@ -802,6 +805,11 @@ class DoctorPipeline:
                 f" (harness: {self.harness.name})"
             )
             return False
+        try:
+            self.harness.check_runtime()
+        except ValueError as exc:
+            self.message(f"ERROR: {exc}")
+            return False
 
         if not self.prepare_summary:
             summary_path = self.workdir / "prepare-summary.json"
@@ -850,6 +858,7 @@ class DoctorPipeline:
                         "cost_usd": stats.get("cost_usd"),
                         "cost_status": stats.get("cost_status", "unavailable"),
                         "duration_ms": stats.get("duration_ms", 0),
+                        "reused": stats.get("reused", False),
                     }
                     if success:
                         log.info("[OK] %s", label)
@@ -860,6 +869,8 @@ class DoctorPipeline:
                             f"WARNING: Post-hoc validation failed for {label}:\n"
                             + "\n".join(f"  - {e}" for e in validation_errors)
                         )
+                    for warning in stats.get("runtime_warnings", []):
+                        self.message(f"WARNING: Analyzer runtime for {label}: {warning}")
                 except Exception as exc:
                     self.message(f"ERROR: {label} raised exception: {exc}")
                     results[label] = {
@@ -1087,7 +1098,10 @@ class DoctorPipeline:
                     "cost_usd": cost_info["cost_usd"],
                     "cost_status": cost_info.get("cost_status", "unavailable"),
                     "duration_ms": cost_info["duration_ms"],
+                    "reused": cost_info.get("reused", False),
                 })
+                if cost_info.get("reused"):
+                    continue
                 merge_cost_stats(rel_data, cost_info)
                 rel_data["duration_ms"] += cost_info["duration_ms"]
                 merge_cost_stats(stage_data, cost_info)
@@ -1096,7 +1110,11 @@ class DoctorPipeline:
                 costs["total_duration_ms"] += cost_info["duration_ms"]
 
         for data in costs["stages"].values():
-            data["total_cost_usd"] = data.pop("cost_usd")
+            for release in data["releases"].values():
+                release.setdefault("cost_usd", 0)
+                release.setdefault("cost_status", "reported")
+            data["total_cost_usd"] = data.pop("cost_usd", 0)
+            data.setdefault("cost_status", "reported")
         # No sessions means no analysis spend, unlike an unpriced session.
         costs["total_cost_usd"] = costs.pop("cost_usd", 0)
         costs.setdefault("cost_status", "reported")
@@ -1115,10 +1133,13 @@ class DoctorPipeline:
             lines.append(f"  {stage.capitalize()}:")
             for release, rel_data in sorted(data["releases"].items()):
                 n = len(rel_data["jobs"])
+                sessions = sum(not job.get("reused", False) for job in rel_data["jobs"])
                 estimate = _format_cost(rel_data)
-                if rel_data.get("cost_status") == "reported":
-                    avg = rel_data["cost_usd"] / n if n else 0
-                    estimate += f" (avg ${avg:.3f}/job)"
+                if rel_data.get("cost_status") == "reported" and sessions:
+                    avg = rel_data["cost_usd"] / sessions
+                    estimate += f" (avg ${avg:.3f}/analyzed job)"
+                if sessions != n:
+                    estimate += f" ({n - sessions} reused, {sessions} analyzed)"
                 duration = rel_data["duration_ms"] / 1000
                 lines.append(
                     f"    {release}: {n} jobs, {estimate}, "
@@ -1220,6 +1241,8 @@ def _build_correction_message(errors):
 def _merge_session_stats(total, attempt):
     """Accumulate per-attempt harness stats into *total*."""
     merge_cost_stats(total, attempt, cumulative=attempt.get("cost_is_cumulative", False))
+    total["max_attempt_turns"] = max(
+        total.get("max_attempt_turns", 0), attempt.get("num_turns") or 0)
     for key in ("duration_ms", "num_turns", "subagent_turns",
                 "permission_denials"):
         total[key] = total.get(key, 0) + (attempt.get(key) or 0)
@@ -1258,7 +1281,8 @@ def _analyze_single_job(job_info, harness, agent_system_prompt, logs_dir,
     output_path = Path(workdir) / "jobs" / job_info["output_name"]
     if output_path.exists():
         log.info("[REUSE] Reused acquired predecessor analysis %s", output_path)
-        return True, str(output_path), [], {"cost_usd": 0, "cost_status": "reported",
+        return True, str(output_path), [], {"cost_usd": None, "cost_status": "unavailable",
+                                            "reused": True,
                                             "duration_ms": 0,
                                             "num_turns": 0,
                                             "correction_attempts": 0}
@@ -1282,7 +1306,7 @@ def _analyze_single_job(job_info, harness, agent_system_prompt, logs_dir,
 
     stats = {"duration_ms": 0, "num_turns": 0,
              "subagent_turns": 0, "permission_denials": 0,
-             "correction_attempts": 0}
+             "correction_attempts": 0, "runtime_warnings": []}
     _merge_session_stats(stats, result.stats)
     validation_errors = []
     saved = False
@@ -1290,13 +1314,14 @@ def _analyze_single_job(job_info, harness, agent_system_prompt, logs_dir,
     while True:
         notes = []
         if result.status == "timeout":
-            notes.append(f"Timed out after {limits['timeout']}s")
+            stats["timed_out"] = True
+            stats["runtime_warnings"].append(f"Timed out after {limits['timeout']}s")
         elif result.status == "failed":
             exit_code = result.stats.get("exit_code")
             if exit_code is not None:
-                notes.append(f"harness exited with code {exit_code}")
+                stats["runtime_warnings"].append(f"harness exited with code {exit_code}")
             if result.error:
-                notes.append(f"harness error: {result.error}")
+                stats["runtime_warnings"].append(f"harness error: {result.error}")
 
         final_text = result.final_text
         data = None
@@ -1313,7 +1338,6 @@ def _analyze_single_job(job_info, harness, agent_system_prompt, logs_dir,
             with open(output_path, "w") as f:
                 json.dump(data, f, indent=2)
             saved = True
-            validation_errors = notes
             break
 
         resumable = result.status != "timeout" and result.session_id

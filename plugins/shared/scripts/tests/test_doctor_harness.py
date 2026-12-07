@@ -9,8 +9,10 @@ Zero-dependency (stdlib unittest + importlib + tempfile). Run with:
 import importlib.util
 import json
 import os
+import signal
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -64,6 +66,18 @@ def opencode_event(event_type, session_id, message_id, text=None, cost=None,
 
 
 class CostStatsTests(unittest.TestCase):
+    def test_cumulative_estimate_supersedes_unavailable_or_partial_cost(self):
+        for previous in (
+            {"cost_usd": None, "cost_status": "unavailable"},
+            {"cost_usd": 0.5, "cost_status": "partial"},
+        ):
+            with self.subTest(previous=previous):
+                total = dict(previous)
+                doctor_harness.merge_cost_stats(
+                    total, {"cost_usd": 0.75, "cost_status": "reported"},
+                    cumulative=True)
+                self.assertEqual(total, {"cost_usd": 0.75, "cost_status": "reported"})
+
     def test_positive_reported_cost(self):
         self.assertEqual(doctor_harness._cost_stats(0.25),
                          {"cost_usd": 0.25, "cost_status": "reported"})
@@ -120,6 +134,42 @@ class CostStatsTests(unittest.TestCase):
 
 
 class ProcessRunnerTests(unittest.TestCase):
+    def test_timeout_escalates_for_process_ignoring_sigterm(self):
+        registered, unregistered = [], []
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "session.log"
+            started = time.monotonic()
+            with mock.patch.object(doctor_harness, "TERMINATE_GRACE_SECONDS", 0.1):
+                status, code, _, error = doctor_harness._run_session_process(
+                    [sys.executable, "-u", "-c",
+                     "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                     "print('preserved transcript', flush=True); time.sleep(60)"],
+                    cwd=None, log_path=log, timeout=1,
+                    register_child=registered.append,
+                    unregister_child=unregistered.append)
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertEqual(status, doctor_harness.SESSION_TIMEOUT)
+            self.assertEqual(code, -signal.SIGKILL)
+            self.assertIsNone(error)
+            self.assertIn("preserved transcript", log.read_text())
+            self.assertEqual(registered, unregistered)
+            self.assertIsNotNone(registered[0].poll())
+
+    def test_recorded_invocation_boundaries_preserve_parse_offset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "session.log"
+            cmd = [sys.executable, "-c", "print('output')"]
+            doctor_harness._run_session_process(
+                cmd, cwd=None, log_path=log, timeout=10, record_boundary=True)
+            first = log.read_bytes()
+            status, _, offset, _ = doctor_harness._run_session_process(
+                cmd, cwd=None, log_path=log, timeout=10, append=True,
+                record_boundary=True)
+            self.assertEqual(status, doctor_harness.SESSION_COMPLETED)
+            self.assertEqual(offset, len(first))
+            self.assertTrue(log.read_bytes().startswith(first))
+            self.assertEqual(log.read_text().count(doctor_harness.INVOCATION_START), 2)
+
     def test_successful_command_completes(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "session.log"
@@ -208,6 +258,30 @@ class ProcessRunnerTests(unittest.TestCase):
 
 
 class ClaudeHarnessTests(unittest.TestCase):
+    def test_runtime_checks_minimum_version(self):
+        for version in ("2.1.277", "2.1.330", "2.2.0", "3.0.0"):
+            with self.subTest(version=version):
+                with mock.patch.object(doctor_harness.subprocess, "run") as run:
+                    run.return_value.stdout = version + " (Claude Code)\n"
+                    self.make_harness().check_runtime()
+                    self.assertEqual(run.call_args.args[0], ["claude", "--version"])
+                    self.assertTrue(run.call_args.kwargs["check"])
+                    self.assertEqual(run.call_args.kwargs["timeout"], 15)
+
+    def test_runtime_rejects_old_missing_and_unrecognized_versions(self):
+        for version in ("2.1.276", "1.9.0", "", "unknown", "2.1", "2.1.330oops"):
+            with self.subTest(version=version):
+                with mock.patch.object(doctor_harness.subprocess, "run") as run:
+                    run.return_value.stdout = version
+                    with self.assertRaisesRegex(ValueError, r">= 2.1.277"):
+                        self.make_harness().check_runtime()
+
+    def test_runtime_reports_version_command_failure(self):
+        with mock.patch.object(doctor_harness.subprocess, "run",
+                               side_effect=OSError("cannot execute")):
+            with self.assertRaisesRegex(ValueError, "Could not determine"):
+                self.make_harness().check_runtime()
+
     def make_harness(self):
         return doctor_harness.ClaudeHarness(
             "claude-opus-4-6",
@@ -368,18 +442,32 @@ class ClaudeHarnessTests(unittest.TestCase):
         self.assertEqual(stats["cost_usd"], 0.75)
         self.assertTrue(stats["cost_is_cumulative"])
 
-    def test_older_claude_costs_are_per_invocation(self):
-        init = json.dumps({"type": "system", "subtype": "init",
-                           "claude_code_version": "2.1.276"})
+    def test_supported_claude_costs_are_cumulative(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "session.log"
-            initial = init + "\n" + claude_result_line(cost=0.5) + "\n"
-            log.write_text(initial + init + "\n" + claude_result_line(cost=0.25) + "\n")
-            _, _, total = doctor_harness._parse_claude_log(log)
-            _, _, resumed = doctor_harness._parse_claude_log(log, len(initial.encode()))
-        self.assertEqual(total["cost_usd"], 0.75)
-        self.assertEqual(resumed["cost_usd"], 0.25)
-        self.assertFalse(resumed["cost_is_cumulative"])
+            for version in ("2.1.277", "2.1.330"):
+                with self.subTest(version=version):
+                    init = json.dumps({"type": "system", "subtype": "init",
+                                       "claude_code_version": version})
+                    initial = init + "\n" + claude_result_line(cost=0.5) + "\n"
+                    log.write_text(initial + init + "\n" + claude_result_line(cost=0.75) + "\n")
+                    _, _, total = doctor_harness._parse_claude_log(log)
+                    _, _, resumed = doctor_harness._parse_claude_log(log, len(initial.encode()))
+                    self.assertEqual(total["cost_usd"], 0.75)
+                    self.assertEqual(resumed["cost_usd"], 0.75)
+                    self.assertTrue(resumed["cost_is_cumulative"])
+
+    def test_init_rejects_unknown_missing_and_unsupported_versions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "session.log"
+            for version in ("unknown", "", None, "2.1.276"):
+                with self.subTest(version=version):
+                    init = {"type": "system", "subtype": "init"}
+                    if version is not None:
+                        init["claude_code_version"] = version
+                    log.write_text(json.dumps(init) + "\n" + claude_result_line() + "\n")
+                    with self.assertRaisesRegex(ValueError, r">= 2.1.277"):
+                        doctor_harness._parse_claude_log(log)
 
     def test_parse_missing_log_returns_defaults(self):
         _, final_text, stats = doctor_harness._parse_claude_log(
@@ -413,6 +501,35 @@ class ClaudeHarnessTests(unittest.TestCase):
 
 
 class OpencodeHarnessTests(unittest.TestCase):
+    def test_runner_records_invocation_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = self.make_harness(tmp)
+            with mock.patch.object(doctor_harness, "_run_session_process",
+                                   return_value=("completed", 0, 0, None)) as run:
+                harness._run(["opencode"], Path(tmp) / "job.log", 10, False)
+            self.assertTrue(run.call_args.kwargs["record_boundary"])
+
+    def test_recovered_duration_sums_invocations_not_gaps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "session.log"
+            first = "\n".join([
+                json.dumps({"type": doctor_harness.INVOCATION_START}),
+                opencode_event("text", "ses_1", "msg_a", text="first", ts=1000),
+                opencode_event("step_finish", "ses_1", "msg_a", cost=0.1, ts=1100),
+            ]) + "\n"
+            log.write_text(first + "\n".join([
+                json.dumps({"type": doctor_harness.INVOCATION_START}),
+                opencode_event("text", "ses_1", "msg_b", text="corrected", ts=5000),
+                opencode_event("step_finish", "ses_1", "msg_b", cost=0.2, ts=5100),
+                json.dumps({"type": doctor_harness.INVOCATION_START}),
+            ]) + "\n")
+            _, final_text, total = doctor_harness._parse_opencode_log(log)
+            _, _, resumed = doctor_harness._parse_opencode_log(log, len(first.encode()))
+        self.assertEqual(total["duration_ms"], 200)
+        self.assertEqual(resumed["duration_ms"], 100)
+        self.assertAlmostEqual(total["cost_usd"], 0.3)
+        self.assertEqual(final_text, "corrected")
+
     def make_harness(self, workdir):
         return doctor_harness.OpencodeHarness("anthropic/claude-sonnet-4-5",
                                               workdir=workdir)

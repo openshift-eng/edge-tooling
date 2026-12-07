@@ -49,6 +49,9 @@ class FakeHarness:
     def available(self):
         return True
 
+    def check_runtime(self):
+        pass
+
     def start(self, prompt, system_prompt, log_path, max_turns, timeout,
               add_dirs=None):
         self.starts += 1
@@ -183,6 +186,31 @@ class AnalyzeSingleJobTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(stats["cost_usd"], 0.75)
 
+    def test_cumulative_resume_restores_complete_cost_estimate(self):
+        harness = FakeHarness([
+            FakeResult(final_text=INVALID_RCA_TEXT, stats={
+                "cost_usd": None, "cost_status": "unavailable",
+                "cost_is_cumulative": True}),
+            FakeResult(final_text=self.valid_text, stats={
+                "cost_usd": 0.75, "cost_status": "reported",
+                "cost_is_cumulative": True}),
+        ])
+        saved, _, errors, stats = self.run_analysis(harness)
+        self.assertTrue(saved)
+        self.assertEqual(errors, [])
+        self.assertEqual(stats["cost_usd"], 0.75)
+        self.assertEqual(stats["cost_status"], "reported")
+
+    def test_turns_are_summed_but_limit_is_per_attempt(self):
+        harness = FakeHarness([
+            FakeResult(final_text=INVALID_RCA_TEXT, stats={"num_turns": 60}),
+            FakeResult(final_text=self.valid_text, stats={"num_turns": 55}),
+        ])
+        saved, _, _, stats = self.run_analysis(harness)
+        self.assertTrue(saved)
+        self.assertEqual(stats["num_turns"], 115)
+        self.assertEqual(stats["max_attempt_turns"], 60)
+
     def test_cumulative_cost_survives_zeroed_timeout_counters(self):
         stats = {"cost_usd": 0.5}
         run_doctor._merge_session_stats(
@@ -252,7 +280,9 @@ class AnalyzeSingleJobTests(unittest.TestCase):
         ])
         saved, _, errors, stats = self.run_analysis(harness)
         self.assertTrue(saved)
-        self.assertEqual(errors, ["Timed out after 2700s"])
+        self.assertEqual(errors, [])
+        self.assertEqual(stats["runtime_warnings"], ["Timed out after 2700s"])
+        self.assertTrue(stats["timed_out"])
         self.assertEqual(harness.resumes, [])
         self.assertTrue(self.output_path.exists())
 
@@ -260,12 +290,13 @@ class AnalyzeSingleJobTests(unittest.TestCase):
         harness = FakeHarness([
             FakeResult(status="timeout", final_text=INVALID_RCA_TEXT),
         ])
-        saved, _, errors, _ = self.run_analysis(harness)
+        saved, _, errors, stats = self.run_analysis(harness)
         self.assertFalse(saved)
         self.assertFalse(self.output_path.exists())
         self.assertEqual(harness.resumes, [])
         joined = "\n".join(errors)
-        self.assertIn("Timed out after 2700s", joined)
+        self.assertEqual(stats["runtime_warnings"], ["Timed out after 2700s"])
+        self.assertNotIn("Timed out", joined)
         self.assertIn("missing required fields", joined)
 
     def test_missing_session_id_disables_corrections(self):
@@ -296,9 +327,22 @@ class AnalyzeSingleJobTests(unittest.TestCase):
             FakeResult(status="failed", final_text=self.valid_text,
                        stats={"exit_code": 3}, error=None),
         ])
-        saved, _, errors, _ = self.run_analysis(harness)
+        saved, _, errors, stats = self.run_analysis(harness)
         self.assertTrue(saved)
-        self.assertEqual(errors, ["harness exited with code 3"])
+        self.assertEqual(errors, [])
+        self.assertEqual(stats["runtime_warnings"], ["harness exited with code 3"])
+
+    def test_runtime_warning_survives_a_successful_correction(self):
+        harness = FakeHarness([
+            FakeResult(status="failed", final_text=INVALID_RCA_TEXT,
+                       stats={"exit_code": 3}),
+            FakeResult(final_text=self.valid_text),
+        ])
+        saved, _, errors, stats = self.run_analysis(harness)
+        self.assertTrue(saved)
+        self.assertEqual(errors, [])
+        self.assertEqual(stats["runtime_warnings"], ["harness exited with code 3"])
+        self.assertEqual(stats["correction_attempts"], 1)
 
     def test_existing_output_is_reused_without_harness(self):
         self.output_path.write_text("[]")
@@ -309,6 +353,48 @@ class AnalyzeSingleJobTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(harness.starts, 0)
         self.assertEqual(stats["correction_attempts"], 0)
+        self.assertTrue(stats["reused"])
+        self.assertIsNone(stats["cost_usd"])
+
+    def make_pipeline(self, harness):
+        pipeline = run_doctor.DoctorPipeline.__new__(run_doctor.DoctorPipeline)
+        pipeline.harness = harness
+        pipeline.prepare_summary = {"releases": []}
+        pipeline.max_parallel = 1
+        pipeline.logs_dir = self.logs_dir
+        pipeline.workdir = self.workdir
+        pipeline._agent_system_prompt = "analyzer system prompt"
+        pipeline.analyze_costs = {}
+        pipeline.message = mock.Mock()
+        pipeline._collect_jobs_to_analyze = mock.Mock(return_value=[self.job_info])
+        pipeline._acquire_predecessor = mock.Mock()
+        pipeline._write_job_diagnostics = mock.Mock()
+        pipeline._write_evidence_gaps = mock.Mock()
+        return pipeline
+
+    def test_pipeline_rejects_unsupported_runtime_before_sessions(self):
+        harness = FakeHarness([])
+        pipeline = self.make_pipeline(harness)
+        with mock.patch.object(harness, "check_runtime",
+                               side_effect=ValueError("Claude Code >= 2.1.277 required")):
+            self.assertFalse(pipeline.analyze())
+        self.assertEqual(harness.starts, 0)
+        pipeline._collect_jobs_to_analyze.assert_not_called()
+        self.assertIn("2.1.277", pipeline.message.call_args.args[0])
+
+    def test_pipeline_reports_runtime_warning_not_schema_failure_for_valid_output(self):
+        for status, warning in (("timeout", "Timed out"), ("failed", "exited with code 3")):
+            with self.subTest(status=status):
+                if self.output_path.exists():
+                    self.output_path.unlink()
+                harness = FakeHarness([FakeResult(
+                    status=status, final_text=self.valid_text, stats={"exit_code": 3})])
+                pipeline = self.make_pipeline(harness)
+                self.assertTrue(pipeline.analyze())
+                messages = "\n".join(call.args[0] for call in pipeline.message.call_args_list)
+                self.assertIn(warning, messages)
+                self.assertNotIn("Post-hoc validation failed", messages)
+                self.assertTrue(self.output_path.exists())
 
 
 class ParseArgsTests(unittest.TestCase):
@@ -386,19 +472,34 @@ class CostRecoveryTests(unittest.TestCase):
                 "cost_usd": None, "cost_status": "unavailable", "duration_ms": 1500,
             })
 
-    def test_older_claude_log_recovery_adds_per_invocation_costs(self):
+    def test_supported_claude_log_recovery_uses_cumulative_costs(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "claude.log"
             records = []
-            for cost in (0.5, 0.25):
+            for cost in (0.5, 0.75):
                 records.extend([
                     {"type": "system", "subtype": "init",
-                     "claude_code_version": "2.1.276"},
+                     "claude_code_version": "2.1.330"},
                     {"type": "result", "total_cost_usd": cost},
                 ])
             path.write_text("\n".join(map(json.dumps, records)) + "\n")
             pipeline = run_doctor.DoctorPipeline.__new__(run_doctor.DoctorPipeline)
             self.assertEqual(pipeline.extract_cost(path)["cost_usd"], 0.75)
+
+    def test_opencode_recovery_excludes_inter_invocation_gap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "opencode.log"
+            records = []
+            for start in (1000, 5000):
+                records.extend([
+                    {"type": "ci_doctor_invocation_start"},
+                    {"type": "step_start", "timestamp": start},
+                    {"type": "step_finish", "timestamp": start + 100,
+                     "part": {"cost": 0.1}},
+                ])
+            path.write_text("\n".join(map(json.dumps, records)) + "\n")
+            pipeline = run_doctor.DoctorPipeline.__new__(run_doctor.DoctorPipeline)
+            self.assertEqual(pipeline.extract_cost(path)["duration_ms"], 200)
 
     def test_opencode_step_costs_remain_additive(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -479,7 +580,7 @@ class CostSummaryTests(unittest.TestCase):
         costs = self.pipeline.compute_costs()
         self.assertEqual(costs["total_cost_usd"], 0.75)
         self.assertEqual(costs["cost_status"], "reported")
-        self.assertIn("avg $0.375/job", self.pipeline.diagnostics_file.read_text())
+        self.assertIn("avg $0.375/analyzed job", self.pipeline.diagnostics_file.read_text())
 
     def test_cached_unpriced_stats_and_reuse_without_log_are_retained(self):
         self.write_log("prow-job-analyzer-4.22-123.log", cost=100)
@@ -488,14 +589,69 @@ class CostSummaryTests(unittest.TestCase):
                 "cost_usd": None, "cost_status": "unavailable", "duration_ms": 1500,
             },
             "prow-job-analyzer-4.22-456.log": {
-                "cost_usd": 0, "cost_status": "reported", "duration_ms": 0,
+                "cost_usd": None, "cost_status": "unavailable", "duration_ms": 0,
+                "reused": True,
+            },
+        }
+        costs = self.pipeline.compute_costs()
+        self.assertIsNone(costs["total_cost_usd"])
+        self.assertEqual(costs["cost_status"], "unavailable")
+        self.assertEqual(costs["total_duration_ms"], 1500)
+        self.assertEqual(len(costs["stages"]["analyze"]["releases"]["4.22"]["jobs"]), 2)
+        self.assertNotIn("$0.00", self.pipeline.diagnostics_file.read_text())
+
+    def test_reuse_does_not_dilute_average_even_with_a_stale_log(self):
+        self.write_log("prow-job-analyzer-4.22-123.log", cost=0.5)
+        self.write_log("prow-job-analyzer-4.22-456.log", cost=100)
+        self.pipeline.analyze_costs = {
+            "prow-job-analyzer-4.22-456.log": {
+                "cost_usd": None, "cost_status": "unavailable",
+                "duration_ms": 0, "reused": True,
+            },
+        }
+        costs = self.pipeline.compute_costs()
+        self.assertEqual(costs["total_cost_usd"], 0.5)
+        self.assertEqual(costs["cost_status"], "reported")
+        diagnostics = self.pipeline.diagnostics_file.read_text()
+        self.assertIn("avg $0.500/analyzed job", diagnostics)
+        self.assertIn("1 reused, 1 analyzed", diagnostics)
+
+    def test_all_reused_jobs_have_no_session_cost_or_average(self):
+        self.pipeline.analyze_costs = {
+            "prow-job-analyzer-4.22-123.log": {
+                "cost_usd": None, "cost_status": "unavailable",
+                "duration_ms": 0, "reused": True,
             },
         }
         costs = self.pipeline.compute_costs()
         self.assertEqual(costs["total_cost_usd"], 0)
-        self.assertEqual(costs["cost_status"], "partial")
-        self.assertEqual(costs["total_duration_ms"], 1500)
-        self.assertEqual(len(costs["stages"]["analyze"]["releases"]["4.22"]["jobs"]), 2)
+        self.assertEqual(costs["total_duration_ms"], 0)
+        diagnostics = self.pipeline.diagnostics_file.read_text()
+        self.assertIn("1 reused, 0 analyzed", diagnostics)
+        self.assertNotIn("avg", diagnostics)
+
+    def test_turn_limit_diagnostics_use_maximum_individual_attempt(self):
+        for turns, maximum, expected in ((115, 60, False), (155, 100, True)):
+            with self.subTest(maximum=maximum):
+                self.pipeline.diagnostics_file.write_text("")
+                self.pipeline._write_job_diagnostics({
+                    "job": {"success": True, "stats": {
+                        "num_turns": turns, "max_attempt_turns": maximum,
+                        "correction_attempts": 1}},
+                })
+                diagnostics = self.pipeline.diagnostics_file.read_text()
+                self.assertEqual("HIT MAX TURNS" in diagnostics, expected)
+                self.assertIn(f"{turns} turns", diagnostics)
+                self.assertIn("1 correction attempts", diagnostics)
+
+    def test_reuse_and_timeout_are_visible_in_job_diagnostics(self):
+        self.pipeline._write_job_diagnostics({
+            "reuse": {"success": True, "stats": {"reused": True}},
+            "timeout": {"success": True, "stats": {"timed_out": True}},
+        })
+        diagnostics = self.pipeline.diagnostics_file.read_text()
+        self.assertIn("REUSED (no analyzer session)", diagnostics)
+        self.assertIn("TIMED OUT", diagnostics)
 
     def test_non_session_logs_do_not_create_unpriced_jobs(self):
         (self.pipeline.logs_dir / "prepare.log").write_text("\n".join([
