@@ -1550,9 +1550,9 @@ class PipelineFailureTests(unittest.TestCase):
             self.assertFalse((bugs / "bug-matches-4.21.json").exists())
             self.assertFalse((bugs / "bug-matches-4.22.json").exists())
 
-    def test_unknown_release_fails_prepare(self):
-        """A source that cannot be confirmed failure-free (e.g. a mistyped
-        release with an empty status list) is an error, not an empty result."""
+    def test_release_without_periodic_jobs_warns_and_prepares_empty_candidates(self):
+        """Empty collection lists without a collection error are a successful
+        no-op, even for a release name that matches no periodic jobs."""
         with tempfile.TemporaryDirectory() as workdir:
             jobs = Path(workdir) / "jobs"
             jobs.mkdir()
@@ -1563,8 +1563,15 @@ class PipelineFailureTests(unittest.TestCase):
                 [sys.executable, str(SCRIPT), "9.9", "--workdir", workdir],
                 capture_output=True, text=True,
             )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("no analysis reports found", proc.stderr)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(
+                "WARNING: no periodic jobs were collected for release 9.9",
+                proc.stderr)
+            self.assertNotIn("no analysis reports found", proc.stderr)
+            candidates = json.loads(
+                (Path(workdir) / "bugs" / "bug-candidates-9.9.json").read_text())
+            self.assertEqual(candidates["candidates"], [])
+            self.assertEqual(candidates["job_files_found"], 0)
 
     def test_collection_error_release_fails_prepare(self):
         """A release whose data collection failed (error file present) is a

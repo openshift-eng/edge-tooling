@@ -27,7 +27,7 @@ COMPONENT=""
 # Component-to-image-repository mapping.
 _component_repos() {
     case "${1}" in
-        microshift)    echo "openshift4/microshift-bootc-rhel9 openshift4/microshift-bootc-rhel10" ;;
+        microshift)    echo "openshift4/microshift-bootc-rhel9 openshift4/microshift-bootc-rhel10 openshift5/microshift-bootc-rhel9 openshift5/microshift-bootc-rhel10" ;;
         lvm-operator)  echo "lvms4/lvms-rhel9-operator lvms4/lvms-operator-bundle lvms4/lvms-must-gather-rhel9 lvms4/topolvm-rhel9" ;;
         *)             echo "" ;;
     esac

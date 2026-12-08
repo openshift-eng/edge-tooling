@@ -6,6 +6,12 @@ the entire doctor pipeline: prepare -> graphs -> analyze -> bugs -> finalize.
 
 Component is auto-detected from the symlink path (e.g.
 plugins/microshift-ci/scripts/run-doctor.py -> component "microshift").
+
+The analyze stage delegates per-job root cause analysis to an AI harness
+selected with --harness (claude or opencode). Analyzer output is validated
+in Python against the RCA schema; invalid output is corrected by resuming
+the same session with the validation errors, and only validated output is
+saved. All other stages are deterministic and need no harness.
 """
 
 import argparse
@@ -24,7 +30,26 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib import parse, request
 
+# The runner is invoked through plugin symlinks, so sys.path[0] points at the
+# plugin's scripts directory rather than this file's resolved location.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from doctor_harness import (
+    _parse_claude_log, _parse_opencode_log, create_harness, merge_cost_stats,
+)
+
 log = logging.getLogger("doctor")
+
+
+def _format_cost(stats, key="cost_usd"):
+    """Format an estimate without presenting missing pricing as zero spend."""
+    cost = stats.get(key)
+    status = stats.get("cost_status", "reported" if cost is not None else "unavailable")
+    if cost is None or status == "unavailable":
+        return "N/A (cost unavailable)"
+    if status == "partial":
+        return f"${cost:.2f} known subtotal (partial)"
+    return f"${cost:.2f}"
+
 
 _active_children = set()
 _children_lock = threading.RLock()
@@ -64,6 +89,10 @@ STAGE_LIMITS = {
     "analyze": {"max_turns": 100, "timeout": 2700},
     "bugs": {"max_turns": 50, "timeout": 900},
 }
+
+# Resume attempts fed back into the same analyzer session when its output
+# fails RCA validation, within the stage's overall timeout.
+MAX_CORRECTION_ATTEMPTS = 3
 
 DOCTOR_SH_TIMEOUT = {
     "prepare": 1800,
@@ -337,6 +366,9 @@ def parse_args():
         epilog=textwrap.dedent("""\
             Component is auto-detected from the symlink path. Use --component
             to override. Stages default to all stages for the component.
+            --harness and --model (required for analyze) select the AI harness and
+            model used by the analyze stage; every other stage is
+            deterministic and needs no harness.
 
             Available stages:
               microshift:    prepare, graphs, analyze, bugs, finalize
@@ -344,8 +376,10 @@ def parse_args():
 
             Examples:
               python3 plugins/microshift-ci/scripts/run-doctor.py \\
+                  --harness claude --model claude-opus-4-6 \\
                   --releases 4.19,4.20,main --workdir /tmp/workdir
               python3 plugins/lvms-ci/scripts/run-doctor.py \\
+                  --harness opencode --model anthropic/claude-sonnet-4-5 \\
                   --releases main --workdir /tmp/workdir --stages analyze,finalize
         """),
     )
@@ -353,10 +387,15 @@ def parse_args():
                         help="Comma-separated release versions (e.g. 4.19,4.20,main)")
     parser.add_argument("--workdir", required=True,
                         help="Working directory for artifacts and logs")
-    parser.add_argument("--model", default="claude-opus-4-6",
-                        help="Claude model to use (default: claude-opus-4-6)")
+    parser.add_argument("--harness",
+                        choices=["claude", "opencode"],
+                        help="AI harness for per-job RCA analysis")
+    parser.add_argument("--model",
+                        help="Model for the selected harness, in the harness's own"
+                             " format (claude: claude-opus-4-6; opencode: provider/model)")
     parser.add_argument("--parallel", type=int, default=64,
-                        help="Max parallel claude -p sessions (default: 64)")
+                        help="Max parallel analyzer sessions (default: 64;"
+                             " use a lower value for the opencode harness)")
     parser.add_argument("--stages",
                         help="Comma-separated stages to run (default: all for component)")
     parser.add_argument("--component",
@@ -371,7 +410,14 @@ def parse_args():
                                    help="GCS base or component artifact path for predecessor RCA reuse")
     predecessor_group.add_argument("--no-predecessor-reuse", action="store_true",
                                    help="Force fresh RCA analysis without predecessor reuse")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not args.stages or "analyze" in [s.strip() for s in args.stages.split(",")]:
+        missing = [flag for flag in ("harness", "model")
+                   if not getattr(args, flag)]
+        if missing:
+            parser.error("the analyze stage requires: "
+                         + ", ".join("--" + flag for flag in missing))
+    return args
 
 
 class DoctorPipeline:
@@ -387,7 +433,7 @@ class DoctorPipeline:
             log.error("Could not detect plugin directory.")
             sys.exit(1)
 
-        self.workdir = Path(args.workdir)
+        self.workdir = Path(args.workdir).resolve()
         self.logs_dir = self.workdir / "logs"
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         (self.workdir / "jobs").mkdir(parents=True, exist_ok=True)
@@ -408,8 +454,15 @@ class DoctorPipeline:
             self.stages = list(all_stages)
 
         self.releases = [r.strip() for r in args.releases.split(",")]
-        self.model = args.model
         self.max_parallel = args.parallel
+        self.harness = create_harness(
+            name=args.harness,
+            model=args.model,
+            plugin_dir=self.plugin_dir,
+            workdir=self.workdir,
+            register_child=_register_child,
+            unregister_child=_unregister_child,
+        ) if "analyze" in self.stages else None
 
         self.agent_prompt_path = Path(self.plugin_dir) / "agents" / "prow-job-analyzer.md"
         if "analyze" in self.stages and not self.agent_prompt_path.is_file():
@@ -427,7 +480,16 @@ class DoctorPipeline:
     def agent_system_prompt(self):
         if self._agent_system_prompt is None:
             text = self.agent_prompt_path.read_text()
-            self._agent_system_prompt = strip_frontmatter(text)
+            prompt = strip_frontmatter(text)
+            repo_root = Path(self.plugin_dir).resolve().parent.parent
+            prompt += (
+                "\n\n## Session Environment\n\n"
+                f"- Repository root: {repo_root}\n"
+                "- The session may not run from the repository root. Resolve"
+                " relative script paths from these instructions against the"
+                " repository root above and prefer absolute paths.\n"
+            )
+            self._agent_system_prompt = prompt
         return self._agent_system_prompt
 
     def message(self, msg):
@@ -565,32 +627,15 @@ class DoctorPipeline:
             self.message(f"ERROR: doctor-helper.sh {subcommand} failed to start: {e}")
             return False, ""
 
-    def run_claude_session(self, prompt, system_prompt, log_path,
-                           max_turns=30, timeout=600,
-                           allowed_tools=None, add_dirs=None):
-        """Run a claude -p session, writing stream-json to log_path.
-
-        Returns (success, final_text) where final_text is the last assistant
-        message extracted from the stream-json log.
-        """
-        success, final_text = _run_claude_session(
-            prompt=prompt,
-            system_prompt=system_prompt,
-            plugin_dir=self.plugin_dir,
-            model=self.model,
-            log_path=log_path,
-            max_turns=max_turns,
-            timeout=timeout,
-            allowed_tools=allowed_tools,
-            add_dirs=add_dirs,
-        )
-        if success is None:
-            self.message(f"ERROR: claude -p timed out after {timeout}s: {log_path.name}")
-            return False, None
-        return success, final_text
-
     def extract_cost(self, log_path):
-        """Extract cost_usd and duration_ms from a stream-json result event."""
+        """Extract nullable cost, availability, and duration from a session log.
+
+        Understands both harness log formats: claude stream-json (result
+        events) and opencode NDJSON (step_finish events plus event
+        timestamps). Supported Claude versions report cumulative session costs;
+        OpenCode step costs are additive.
+        """
+        parser = _parse_opencode_log
         try:
             with open(log_path, errors="replace") as f:
                 for line in f:
@@ -601,52 +646,48 @@ class DoctorPipeline:
                         record = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    if isinstance(record, dict) and record.get("type") == "result":
-                        return {
-                            "cost_usd": record.get("total_cost_usd", 0),
-                            "duration_ms": record.get("duration_ms", 0),
-                        }
+                    if not isinstance(record, dict):
+                        continue
+                    if record.get("type") == "result":
+                        parser = _parse_claude_log
+                        break
         except OSError:
             pass
-        return {"cost_usd": 0, "duration_ms": 0}
+        stats = parser(log_path)[2]
+        return {key: stats[key] for key in ("cost_usd", "cost_status", "duration_ms")}
 
     def _write_job_diagnostics(self, results):
-        """Write per-job cost and stop hook stats to diagnostics.txt."""
+        """Write per-job cost and session stats to diagnostics.txt."""
         lines = ["Job Diagnostics:"]
         max_turns_limit = STAGE_LIMITS.get("analyze", {}).get("max_turns", 0)
         for label in sorted(results):
             r = results[label]
             stats = r.get("stats", {})
-            cost = stats.get("cost_usd", 0)
-            hooks = stats.get("stop_hook_count", 0)
             num_turns = stats.get("num_turns", 0)
             subagent_turns = stats.get("subagent_turns", 0)
             perm_denials = stats.get("permission_denials", 0)
+            corrections = stats.get("correction_attempts", 0)
             status = "OK" if r["success"] else "FAILED"
-            timed_out = any("Timed out" in e for e in r.get("validation_errors", []))
-            hit_max_turns = max_turns_limit > 0 and num_turns >= max_turns_limit
+            timed_out = stats.get("timed_out", False)
+            max_attempt_turns = stats.get("max_attempt_turns", num_turns)
+            hit_max_turns = max_turns_limit > 0 and max_attempt_turns >= max_turns_limit
 
             turn_str = f"{num_turns} turns"
             if subagent_turns > 0:
                 turn_str += f" (+{subagent_turns} subagent)"
-            parts = [f"  {label}: {status}, ${cost:.2f}, {turn_str}"]
+            parts = [f"  {label}: {status}, {_format_cost(stats)}, {turn_str}"]
+            if corrections > 0:
+                parts.append(f"{corrections} correction attempts")
+            if stats.get("reused"):
+                parts.append("REUSED (no analyzer session)")
             if timed_out:
                 parts.append("TIMED OUT")
             if hit_max_turns:
-                parts.append(f"HIT MAX TURNS ({num_turns}/{max_turns_limit})")
+                parts.append(f"HIT MAX TURNS ({max_attempt_turns}/{max_turns_limit} in one invocation)")
             if perm_denials > 0:
                 parts.append(f"{perm_denials} PERMISSION DENIALS")
             if stats.get("context_exhausted"):
                 parts.append("CONTEXT EXHAUSTED")
-            if not r["success"] and not timed_out and not hit_max_turns and hooks == 0:
-                parts.append("stop hook did not run")
-            elif hooks > 1:
-                first_hook = stats.get("first_hook_at_turn", 0)
-                wasted = num_turns - first_hook if first_hook > 0 else 0
-                if wasted > 0:
-                    parts.append(f"stop hook fired {hooks}x ({wasted} turns wasted on retries)")
-                else:
-                    parts.append(f"stop hook fired {hooks}x")
             lines.append(", ".join(parts))
 
         with open(self.diagnostics_file, "a") as f:
@@ -758,6 +799,18 @@ class DoctorPipeline:
     def analyze(self):
         log.info("=== Stage: analyze ===")
 
+        if not self.harness.available():
+            self.message(
+                f"ERROR: harness executable '{self.harness.executable}' not found"
+                f" (harness: {self.harness.name})"
+            )
+            return False
+        try:
+            self.harness.check_runtime()
+        except ValueError as exc:
+            self.message(f"ERROR: {exc}")
+            return False
+
         if not self.prepare_summary:
             summary_path = self.workdir / "prepare-summary.json"
             if summary_path.exists():
@@ -783,8 +836,7 @@ class DoctorPipeline:
                 future = pool.submit(
                     _analyze_single_job,
                     job_info=job_info,
-                    plugin_dir=self.plugin_dir,
-                    model=self.model,
+                    harness=self.harness,
                     agent_system_prompt=self.agent_system_prompt,
                     logs_dir=str(self.logs_dir),
                     workdir=str(self.workdir),
@@ -803,8 +855,10 @@ class DoctorPipeline:
                         "stats": stats,
                     }
                     self.analyze_costs[job_info["log_name"]] = {
-                        "cost_usd": stats.get("cost_usd", 0),
+                        "cost_usd": stats.get("cost_usd"),
+                        "cost_status": stats.get("cost_status", "unavailable"),
                         "duration_ms": stats.get("duration_ms", 0),
+                        "reused": stats.get("reused", False),
                     }
                     if success:
                         log.info("[OK] %s", label)
@@ -815,11 +869,15 @@ class DoctorPipeline:
                             f"WARNING: Post-hoc validation failed for {label}:\n"
                             + "\n".join(f"  - {e}" for e in validation_errors)
                         )
+                    for warning in stats.get("runtime_warnings", []):
+                        self.message(f"WARNING: Analyzer runtime for {label}: {warning}")
                 except Exception as exc:
                     self.message(f"ERROR: {label} raised exception: {exc}")
                     results[label] = {
                         "success": False, "output_path": None, "validation_errors": [],
-                        "stats": {"cost_usd": 0, "stop_hook_count": 0},
+                        "stats": {"cost_usd": None, "cost_status": "unavailable",
+                                  "duration_ms": 0, "num_turns": 0,
+                                  "correction_attempts": 0},
                     }
 
         succeeded = sum(1 for r in results.values() if r["success"])
@@ -996,19 +1054,25 @@ class DoctorPipeline:
     # ------------------------------------------------------------------
 
     def compute_costs(self):
-        """Parse all stream-json logs and produce a cost summary."""
-        costs = {"stages": {}, "total_cost_usd": 0, "total_duration_ms": 0}
+        """Summarize session estimates and durations, including unpriced jobs."""
+        costs = {"stages": {}, "total_duration_ms": 0}
 
-        for log_file in sorted(self.logs_dir.glob("*.log")):
+        log_names = {p.name for p in self.logs_dir.glob("*.log")} | self.analyze_costs.keys()
+        for log_name in sorted(log_names):
+            log_file = self.logs_dir / log_name
+            name = log_file.stem
+            # Claude debug/hook logs are not independent analyzer sessions.
+            if name.endswith(("-debug", "-hook")):
+                continue
             cached = self.analyze_costs.get(log_file.name)
             if cached:
                 cost_info = cached
             else:
                 cost_info = self.extract_cost(log_file)
-            if cost_info["cost_usd"] > 0:
+            if (name.startswith("prow-job-analyzer-")
+                    or cost_info["cost_usd"] is not None):
                 stage = "other"
                 release = "all"
-                name = log_file.stem
                 if name.startswith("prow-job-analyzer"):
                     stage = "analyze"
                     # prow-job-analyzer-<release>-<build_id> or
@@ -1021,26 +1085,39 @@ class DoctorPipeline:
                 if stage not in costs["stages"]:
                     costs["stages"][stage] = {
                         "releases": {},
-                        "total_cost_usd": 0, "total_duration_ms": 0,
+                        "total_duration_ms": 0,
                     }
                 stage_data = costs["stages"][stage]
                 if release not in stage_data["releases"]:
                     stage_data["releases"][release] = {
-                        "jobs": [], "cost_usd": 0, "duration_ms": 0,
+                        "jobs": [], "duration_ms": 0,
                     }
                 rel_data = stage_data["releases"][release]
                 rel_data["jobs"].append({
                     "name": name,
                     "cost_usd": cost_info["cost_usd"],
+                    "cost_status": cost_info.get("cost_status", "unavailable"),
                     "duration_ms": cost_info["duration_ms"],
+                    "reused": cost_info.get("reused", False),
                 })
-                rel_data["cost_usd"] += cost_info["cost_usd"]
+                if cost_info.get("reused"):
+                    continue
+                merge_cost_stats(rel_data, cost_info)
                 rel_data["duration_ms"] += cost_info["duration_ms"]
-                stage_data["total_cost_usd"] += cost_info["cost_usd"]
+                merge_cost_stats(stage_data, cost_info)
                 stage_data["total_duration_ms"] += cost_info["duration_ms"]
-                costs["total_cost_usd"] += cost_info["cost_usd"]
+                merge_cost_stats(costs, cost_info)
                 costs["total_duration_ms"] += cost_info["duration_ms"]
 
+        for data in costs["stages"].values():
+            for release in data["releases"].values():
+                release.setdefault("cost_usd", 0)
+                release.setdefault("cost_status", "reported")
+            data["total_cost_usd"] = data.pop("cost_usd", 0)
+            data.setdefault("cost_status", "reported")
+        # No sessions means no analysis spend, unlike an unpriced session.
+        costs["total_cost_usd"] = costs.pop("cost_usd", 0)
+        costs.setdefault("cost_status", "reported")
         cost_path = self.workdir / "cost-summary.json"
         with open(cost_path, "w") as f:
             json.dump(costs, f, indent=2)
@@ -1056,12 +1133,21 @@ class DoctorPipeline:
             lines.append(f"  {stage.capitalize()}:")
             for release, rel_data in sorted(data["releases"].items()):
                 n = len(rel_data["jobs"])
-                cost = rel_data["cost_usd"]
-                avg = cost / n if n else 0
-                lines.append(f"    {release}: {n} jobs, ${cost:.2f} (avg ${avg:.3f}/job)")
+                sessions = sum(not job.get("reused", False) for job in rel_data["jobs"])
+                estimate = _format_cost(rel_data)
+                if rel_data.get("cost_status") == "reported" and sessions:
+                    avg = rel_data["cost_usd"] / sessions
+                    estimate += f" (avg ${avg:.3f}/analyzed job)"
+                if sessions != n:
+                    estimate += f" ({n - sessions} reused, {sessions} analyzed)"
+                duration = rel_data["duration_ms"] / 1000
+                lines.append(
+                    f"    {release}: {n} jobs, {estimate}, "
+                    f"{duration:.1f}s summed session duration")
             total_jobs = sum(len(r["jobs"]) for r in data["releases"].values())
-            lines.append(f"    Total: {total_jobs} jobs, ${data['total_cost_usd']:.2f}")
-        lines.append(f"  Grand Total: ${costs['total_cost_usd']:.2f}")
+            lines.append(
+                f"    Total: {total_jobs} jobs, {_format_cost(data, 'total_cost_usd')}")
+        lines.append(f"  Grand Total: {_format_cost(costs, 'total_cost_usd')}")
         return lines
 
     def _print_cost_summary(self, costs):
@@ -1142,141 +1228,43 @@ def _parse_json_output(text):
     return _load_validate_module().parse_json_output(text)
 
 
-def _extract_result_text_standalone(log_path):
-    return _load_validate_module()._extract_last_assistant_message_from_transcript(log_path)
-
-
-def _extract_job_stats(log_path):
-    """Extract cost, stop hook count, turn count, and permission denials from a stream-json log."""
-    cost_usd = 0
-    duration_ms = 0
-    stop_hook_count = 0
-    num_turns = 0
-    subagent_turns = 0
-    permission_denials = 0
-    parent_user_msgs = 0
-    first_hook_at_turn = 0
-    context_exhausted = False
-    try:
-        with open(log_path, errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(record, dict):
-                    continue
-                if record.get("type") == "result":
-                    cost_usd = record.get("total_cost_usd", 0)
-                    duration_ms = record.get("duration_ms", 0)
-                    num_turns = record.get("num_turns", 0)
-                    denials = record.get("permission_denials")
-                    if isinstance(denials, list):
-                        permission_denials = len(denials)
-                elif record.get("type") == "assistant" and not record.get("parent_tool_use_id"):
-                    msg = record.get("message", {})
-                    if isinstance(msg, dict):
-                        for block in msg.get("content", []):
-                            if isinstance(block, dict) and block.get("type") == "text":
-                                if block.get("text", "").strip() == "Prompt is too long":
-                                    context_exhausted = True
-                elif record.get("type") == "assistant" and record.get("parent_tool_use_id"):
-                    subagent_turns += 1
-                elif record.get("type") == "user" and not record.get("parent_tool_use_id"):
-                    is_hook = False
-                    if record.get("isSynthetic"):
-                        msg = record.get("message", {})
-                        if isinstance(msg, dict):
-                            content = msg.get("content", [])
-                            if isinstance(content, list):
-                                for block in content:
-                                    if isinstance(block, dict) and "Stop hook feedback:" in block.get("text", ""):
-                                        is_hook = True
-                                        break
-                    if is_hook:
-                        stop_hook_count += 1
-                        if stop_hook_count == 1:
-                            first_hook_at_turn = parent_user_msgs + 1
-                    parent_user_msgs += 1
-    except OSError:
-        pass
-    return {"cost_usd": cost_usd, "duration_ms": duration_ms,
-            "stop_hook_count": stop_hook_count,
-            "num_turns": num_turns, "subagent_turns": subagent_turns,
-            "permission_denials": permission_denials,
-            "first_hook_at_turn": first_hook_at_turn,
-            "context_exhausted": context_exhausted}
-
-
-def _run_claude_session(prompt, system_prompt, plugin_dir, model, log_path,
-                        max_turns=30, timeout=600, env=None,
-                        allowed_tools=None, add_dirs=None,
-                        debug_file=None):
-    """Run a claude -p session, writing stream-json to log_path.
-
-    Returns (success, final_text). Returns (None, None) on timeout.
-    """
-    # Prevent the primary agent from delegating to a same-name subagent.
-    # The agents/ dir registers prow-job-analyzer as a spawnable tool, but
-    # the primary agent IS the analyzer and should do the work directly.
-    system_prompt += (
-        "\n\nDo NOT spawn or delegate to the prow-job-analyzer subagent"
-        " — YOU are the analyzer. Do the analysis yourself and output"
-        " the JSON array directly."
+def _build_correction_message(errors):
+    """Build the in-session correction prompt for validation errors."""
+    return (
+        "RCA output validation failed:\n"
+        + "\n".join(f"  - {e}" for e in errors)
+        + "\n\nFix ONLY the cited errors and respond again with the complete"
+        " corrected JSON array only."
     )
 
-    cmd = [
-        "claude", "-p", prompt,
-        "--append-system-prompt", system_prompt,
-        "--plugin-dir", plugin_dir,
-        "--model", model,
-        "--max-turns", str(max_turns),
-        "--output-format", "stream-json",
-        "--forward-subagent-text",
-        "--verbose",
-    ]
-    if debug_file:
-        cmd.extend(["--debug-file", debug_file])
-    if allowed_tools:
-        cmd.extend(["--allowed-tools", ",".join(allowed_tools)])
-    if add_dirs:
-        for d in add_dirs:
-            cmd.extend(["--add-dir", d])
 
-    try:
-        with open(log_path, "w") as log_f:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=log_f,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                env=env,
-            )
-            _register_child(proc)
-            try:
-                proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except OSError:
-                    pass
-                proc.wait()
-                return None, None
-            finally:
-                _unregister_child(proc)
-        final_text = _extract_result_text_standalone(log_path)
-        return proc.returncode == 0, final_text
-    except OSError as e:
-        log.error("Failed to start claude: %s", e)
-        return False, None
+def _merge_session_stats(total, attempt):
+    """Accumulate per-attempt harness stats into *total*."""
+    merge_cost_stats(total, attempt, cumulative=attempt.get("cost_is_cumulative", False))
+    total["max_attempt_turns"] = max(
+        total.get("max_attempt_turns", 0), attempt.get("num_turns") or 0)
+    for key in ("duration_ms", "num_turns", "subagent_turns",
+                "permission_denials"):
+        total[key] = total.get(key, 0) + (attempt.get(key) or 0)
+    if attempt.get("context_exhausted"):
+        total["context_exhausted"] = True
 
 
-def _analyze_single_job(job_info, plugin_dir, model, agent_system_prompt,
-                        logs_dir, workdir):
-    """Analyze a single prow job via claude -p. Called in a subprocess."""
+def _analyze_single_job(job_info, harness, agent_system_prompt, logs_dir,
+                        workdir):
+    """Analyze a single prow job via an AI harness session.
+
+    Called in a ThreadPoolExecutor worker. Runs the analyzer session,
+    validates its output against the RCA schema, and resumes the same
+    session with the validation errors when the output is invalid. Only
+    validated output is saved.
+    """
+    # Summaries from earlier runs may contain paths relative to the caller,
+    # while harness processes run from their own project directory.
+    job_info = dict(job_info)
+    for key in ("artifacts_dir", "graphs_dir", "source_dir"):
+        if job_info.get(key):
+            job_info[key] = str(Path(job_info[key]).resolve())
     prompt_parts = [
         "Analyze this prow job:",
         f"artifacts_dir: {job_info['artifacts_dir']}",
@@ -1290,18 +1278,15 @@ def _analyze_single_job(job_info, plugin_dir, model, agent_system_prompt,
 
     prompt = "\n".join(prompt_parts)
     log_path = Path(logs_dir) / job_info["log_name"]
-    log_stem = Path(job_info["log_name"]).stem
-    debug_file = str(Path(logs_dir) / f"{log_stem}-debug.log")
     output_path = Path(workdir) / "jobs" / job_info["output_name"]
     if output_path.exists():
         log.info("[REUSE] Reused acquired predecessor analysis %s", output_path)
-        return True, str(output_path), [], {"cost_usd": 0, "duration_ms": 0}
+        return True, str(output_path), [], {"cost_usd": None, "cost_status": "unavailable",
+                                            "reused": True,
+                                            "duration_ms": 0,
+                                            "num_turns": 0,
+                                            "correction_attempts": 0}
     limits = STAGE_LIMITS["analyze"]
-
-    env = os.environ.copy()
-    env["CI_DOCTOR_RCA_SESSION"] = "1"
-    env["CI_DOCTOR_HOOK_LOG"] = str(Path(logs_dir) / f"{log_stem}-hook.log")
-    env["CLAUDE_CODE_DEBUG_LOG_LEVEL"] = "verbose"
 
     add_dirs = [d for d in [
         job_info.get("artifacts_dir"),
@@ -1309,42 +1294,89 @@ def _analyze_single_job(job_info, plugin_dir, model, agent_system_prompt,
         job_info.get("source_dir"),
     ] if d]
 
-    success, final_text = _run_claude_session(
+    deadline = time.monotonic() + limits["timeout"]
+    result = harness.start(
         prompt=prompt,
         system_prompt=agent_system_prompt,
-        plugin_dir=plugin_dir,
-        model=model,
         log_path=log_path,
         max_turns=limits["max_turns"],
         timeout=limits["timeout"],
-        env=env,
-        allowed_tools=["Bash", "Read", "Glob", "Grep"],
         add_dirs=add_dirs,
-        debug_file=debug_file,
     )
 
-    timed_out = success is None
-    if timed_out:
-        final_text = _extract_result_text_standalone(log_path)
-
+    stats = {"duration_ms": 0, "num_turns": 0,
+             "subagent_turns": 0, "permission_denials": 0,
+             "correction_attempts": 0, "runtime_warnings": []}
+    _merge_session_stats(stats, result.stats)
     validation_errors = []
-    if timed_out:
-        validation_errors.append(f"Timed out after {limits['timeout']}s")
-
     saved = False
-    if final_text:
-        validation_errors.extend(_run_validation(final_text))
-        data, parse_errors = _parse_json_output(final_text)
+
+    while True:
+        notes = []
+        if result.status == "timeout":
+            stats["timed_out"] = True
+            stats["runtime_warnings"].append(f"Timed out after {limits['timeout']}s")
+        elif result.status == "failed":
+            exit_code = result.stats.get("exit_code")
+            if exit_code is not None:
+                stats["runtime_warnings"].append(f"harness exited with code {exit_code}")
+            if result.error:
+                stats["runtime_warnings"].append(f"harness error: {result.error}")
+
+        final_text = result.final_text
+        data = None
+        if final_text:
+            errors = _run_validation(final_text)
+            if not errors:
+                data, parse_errors = _parse_json_output(final_text)
+                if data is None:
+                    errors = list(parse_errors)
+        else:
+            errors = ["No assistant text found in session log"]
+
         if data is not None:
             with open(output_path, "w") as f:
                 json.dump(data, f, indent=2)
             saved = True
-        else:
-            validation_errors.extend(parse_errors)
-    else:
-        validation_errors.append("No assistant text found in stream-json log")
+            break
 
-    stats = _extract_job_stats(log_path)
+        resumable = result.status != "timeout" and result.session_id
+        if not resumable:
+            if result.status != "timeout" and not result.session_id:
+                notes.append("session could not be resumed for corrections")
+            validation_errors = notes + errors
+            break
+
+        remaining = deadline - time.monotonic()
+        if stats["correction_attempts"] >= MAX_CORRECTION_ATTEMPTS or remaining <= 0:
+            if stats["correction_attempts"] >= MAX_CORRECTION_ATTEMPTS:
+                notes.append(
+                    "validation still failing after "
+                    f"{stats['correction_attempts']} correction attempts")
+            validation_errors = notes + errors
+            break
+
+        stats["correction_attempts"] += 1
+        log.info("[CORRECT] %s: resume attempt %d with %d validation error(s)",
+                 job_info["label"], stats["correction_attempts"], len(errors))
+        if final_text:
+            message = _build_correction_message(errors)
+        else:
+            message = (
+                "No assistant response was captured from the session."
+                " Respond again with the complete JSON array only."
+            )
+        result = harness.resume(
+            session_id=result.session_id,
+            message=message,
+            log_path=log_path,
+            max_turns=limits["max_turns"],
+            timeout=max(int(remaining), 1),
+            add_dirs=add_dirs,
+            system_prompt=agent_system_prompt,
+        )
+        _merge_session_stats(stats, result.stats)
+
     return saved, str(output_path) if saved else None, validation_errors, stats
 
 

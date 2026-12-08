@@ -15,19 +15,57 @@ The full CI doctor pipeline is driven by `run-doctor.py` — a deterministic Pyt
 script that orchestrates all stages (prepare, graphs, analyze, bugs, finalize).
 LLM agents are used only for per-job root cause analysis.
 
+The `analyze` stage runs through an AI harness selected with `--harness`:
+`claude` (Claude Code CLI) or `opencode` (OpenCode CLI). `--model`
+names the model in the harness's own format. Both flags are required only when
+running `analyze`; deterministic-only stages need neither. Analyzer output is
+validated in Python against the RCA schema; invalid output is corrected by
+resuming the same session with the validation errors (up to 3 retries within
+the stage timeout) and only validated output is saved.
+
+The Claude harness requires Claude Code **2.1.277 or newer** (CI-verified with
+2.1.330). The runner checks the installed version before launching analyzers;
+session initialization events are checked too. Supported versions report
+cumulative session cost estimates, including resumed correction attempts.
+Reused results remain visible as jobs but are excluded from analyzer cost
+coverage and averages. OpenCode transcripts record invocation boundaries so
+recovered session durations exclude gaps between corrections.
+
+Analyzer tool permissions are not an OS sandbox: shell commands run with the
+host user's authority in both harnesses. Denying editing tools alone does not
+make the filesystem read-only.
+
+Cost estimates appear as `N/A (cost unavailable)` when pricing or usage is
+missing; a zero provider estimate with nonzero token usage is not assumed free.
+Mixed priced/unpriced runs show a partial known subtotal, and session durations
+are retained regardless of cost availability.
+In `cost-summary.json`, unavailable estimates are `null`; `cost_status` is
+`reported`, `unavailable`, or `partial`. Partial amounts are known subtotals,
+not complete totals.
+
 ```bash
 python3 plugins/microshift-ci/scripts/run-doctor.py \
+    --harness claude --model claude-opus-4-6 \
     --releases 4.19,4.20,4.21,4.22 --workdir /tmp/workdir
 
 # Include pull request analysis
 python3 plugins/microshift-ci/scripts/run-doctor.py \
+    --harness claude --model claude-opus-4-6 \
     --releases 4.19,4.20,4.21,4.22 --workdir /tmp/workdir \
     --pull-requests --repo openshift/microshift
 
 # Run specific stages only
 python3 plugins/microshift-ci/scripts/run-doctor.py \
+    --harness claude --model claude-opus-4-6 \
     --releases 4.22 --workdir /tmp/workdir --stages analyze,finalize
 ```
+
+When using the `opencode` harness, pass a `provider/model` id (for example
+`anthropic/claude-opus-4-6`) and prefer a lower `--parallel` value (for example
+4–8): each analyzer session starts its own standalone OpenCode server. Sessions
+run against a generated per-workdir agent definition under
+`<WORKDIR>/opencode-project/`; no user or repository OpenCode configuration is
+modified.
 
 ## Skills
 
@@ -46,6 +84,7 @@ python3 plugins/microshift-ci/scripts/run-doctor.py \
 
 ```bash
 python3 plugins/microshift-ci/scripts/run-doctor.py \
+    --harness claude --model claude-opus-4-6 \
     --releases 4.19,4.20,4.21,4.22 --workdir /tmp/workdir
 ```
 
@@ -74,6 +113,7 @@ show "match evidence unavailable" and must not be treated as verified matches.
 
 - `gsutil` CLI (uses anonymous access on public GCS buckets)
 - `gh` CLI (authenticated with access to openshift/microshift)
+- Claude Code or OpenCode CLI (for the `analyze` stage, per `--harness`)
 - `JIRA_USERNAME` and `JIRA_API_TOKEN` environment variables (Jira REST API credentials for bug correlation)
 - Jira MCP server configured (only for `/microshift-ci:close-stale-bugs` `--close` mode)
 - Python 3
