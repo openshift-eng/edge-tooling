@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The weekly report as one HTML file: chai-bot attaches it in the report's thread.
+"""The weekly report, and the sprint-end check-in, as one HTML file each: chai-bot attaches it in
+the post's thread.
 
 Built from the same data as the Slack report (:func:`chai_report.build_report`), so the two
 always agree. It carries everyone's items (the Slack replies show the first owners only):
@@ -221,4 +222,112 @@ def render(report, sprint, sections, epic_gaps, issues, today):
 <div class="tablewrap"><table><thead><tr>{_headers()}</tr></thead><tbody id="rows"></tbody></table></div>
 {f'<p class="leftout">Left out: {_esc(left_out)}</p>' if left_out else ""}
 </main><script>const ROWS = {_json(table)}; const JIRA = {_json(cr.JIRA_BROWSE)};{SCRIPT}</script></body></html>
+"""
+
+
+# ---------------------------------------------------------------- the sprint-end check-in page
+
+CHECKIN_STYLE = """
+.chips { display:flex; flex-wrap:wrap; gap:8px; list-style:none; padding:0; margin:0 0 16px; }
+.chiplabel { align-self:center; font-weight:650; }
+.chips a { display:inline-block; background:var(--card); border:1px solid var(--line); border-radius:999px; padding:4px 12px; color:var(--fg); }
+.picker { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+.picker label { font-weight:650; margin-right:8px; }
+.mine { margin-top:8px; }
+section.sec { margin-top:30px; } section.sec h2 { margin:0 0 2px; }
+.act { margin:0 0 8px; font-weight:600; }
+dl.explain { display:grid; grid-template-columns:max-content 1fr; gap:4px 12px; margin:0 0 8px; color:var(--muted); }
+dl.explain dt { font-weight:650; color:var(--fg); } dl.explain dd { margin:0; }
+.bulk { margin:0 0 8px; } .note { color:var(--muted); font-size:13px; }
+table.checkin { min-width:640px; }
+th .h { display:block; padding:8px 10px; font-size:12px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); }
+"""
+
+CHECKIN_SCRIPT = """
+const $ = id => document.getElementById(id);
+const jql = keys => SEARCH + encodeURIComponent("key in (" + keys.join(", ") + ") ORDER BY key");
+const plural = (n, one, many) => n === 1 ? one : many;
+function apply() {
+  const p = $("person").value, mine = new Set(), parts = [];
+  document.querySelectorAll("section.sec").forEach(sec => {
+    const keys = [];
+    sec.querySelectorAll("tbody tr").forEach(tr => {
+      const show = !p || tr.dataset.person === p;
+      tr.hidden = !show;
+      if (show) { keys.push(tr.dataset.key); mine.add(tr.dataset.key); }
+    });
+    sec.hidden = keys.length === 0;
+    sec.querySelector(".n").textContent = "(" + keys.length + ")";
+    const a = sec.querySelector(".bulk a");
+    a.href = jql(keys);
+    a.textContent = "Open " + plural(keys.length, "this ticket", "these " + keys.length + " tickets") + " in Jira";
+    if (p && keys.length) parts.push(keys.length + " " + sec.dataset.short);
+  });
+  $("mine").hidden = !p;
+  if (!p) return;
+  $("mine-text").textContent = "Your tickets: " + mine.size + (parts.length ? " · " + parts.join(" · ") : "") + " ";
+  const a = $("mine-link");
+  a.href = jql([...mine]);
+  a.textContent = "Open my " + plural(mine.size, "ticket", mine.size + " tickets") + " in Jira";
+}
+$("person").addEventListener("change", apply);
+apply();
+"""
+
+
+def _jql_link(search, keys):
+    from urllib.parse import quote
+    return search + quote("key in (" + ", ".join(keys) + ") ORDER BY key", safe="")
+
+
+def _checkin_cell(field, row):
+    value = row.get(field) or ""
+    if field == "key":
+        return f'<td class="key">{_link(value)}</td>'
+    if field == "summary":
+        return f'<td class="summary">{_esc(value)}</td>'
+    return f"<td>{_esc(value) if value else '—'}</td>"
+
+
+def _checkin_section(sec, search):
+    n, keys = len(sec["rows"]), [r["key"] for r in sec["rows"]]
+    head = "".join(f'<th scope="col"><span class="h">{_esc(label)}</span></th>' for _, label in sec["columns"])
+    body = "".join(
+        f'<tr data-person="{_esc(r["person"])}" data-key="{_esc(r["key"])}">'
+        + "".join(_checkin_cell(field, r) for field, _ in sec["columns"]) + "</tr>"
+        for r in sec["rows"])
+    many = "this ticket" if n == 1 else f"these {n} tickets"
+    return (f'<section class="sec" id="{_esc(sec["id"])}" data-short="{_esc(sec["short"])}">'
+            f'<h2>{_esc(sec["emoji"])} {_esc(sec["title"])} <span class="n">({n})</span></h2>'
+            f'<p class="act">→ {_esc(sec["action"])}</p>'
+            f'<dl class="explain"><dt>What it means</dt><dd>{_esc(sec["means"])}</dd>'
+            f'<dt>What to do</dt><dd>{_esc(sec["todo"])}</dd></dl>'
+            f'<p class="bulk"><a href="{_esc(_jql_link(search, keys))}">Open {many} in Jira</a> '
+            '<span class="note">(bulk-edit them there)</span></p>'
+            f'<div class="tablewrap"><table class="checkin"><thead><tr>{head}</tr></thead><tbody>{body}</tbody>'
+            "</table></div></section>")
+
+
+def render_checkin(title, lead, sections, today, search):
+    """The sprint-end check-in page: one section per kind of ticket (only those with tickets), each
+    with what it means, what to do, a Jira link opening its tickets, and a table. "Pick your name"
+    shows one person's tickets, their count and a Jira link opening them all. ``sections`` are
+    dicts with ``id``, ``emoji``, ``title``, ``short``, ``action``, ``means``, ``todo``, ``columns``
+    (``(field, label)`` pairs) and ``rows`` (each with ``person`` and ``key``); ``search`` is
+    Jira's issue search URL, before its JQL. The rows are in the page itself, so it reads
+    without scripts too."""
+    people = sorted({r["person"] for sec in sections for r in sec["rows"]}, key=str.casefold)
+    chips = "".join(f'<li><a href="#{_esc(sec["id"])}">{_esc(sec["emoji"])} {len(sec["rows"])} {_esc(sec["short"])}'
+                    "</a></li>" for sec in sections)
+    lead_html = "".join(f'<p class="sub">{_esc(text)}</p>' for text in lead)
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{_esc(title)} · {_esc(today)}</title><style>{STYLE}{CHECKIN_STYLE}</style></head><body><main>
+<h1>{_esc(title)}</h1>
+{lead_html}
+<ul class="chips" aria-label="Tickets by section"><li class="chiplabel">Tickets:</li>{chips}</ul>
+<div class="picker"><label for="person">Pick your name</label><select id="person"><option value="">Everyone</option>{"".join(f'<option value="{_esc(p)}">{_esc(p)}</option>' for p in people)}</select>
+<div class="mine" id="mine" hidden><span id="mine-text"></span><a id="mine-link" href="#"></a></div></div>
+{"".join(_checkin_section(sec, search) for sec in sections) or '<p class="sub">No tickets need their owner.</p>'}
+</main><script>const SEARCH = {_json(search)};{CHECKIN_SCRIPT}</script></body></html>
 """

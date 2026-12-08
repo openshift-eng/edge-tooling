@@ -1,6 +1,6 @@
 ---
 name: weekly-report
-description: Read-only coordinator skill that runs the OpenShift Edge weekly health report (edge-context decision 0018) and the sprint-end check-in's data as a script in the code sandbox — chai-bot fetches what the script asks for, round by round, and posts the result exactly as returned
+description: Read-only coordinator skill that runs the OpenShift Edge weekly health report (edge-context decision 0018) and the sprint-end check-in as a script in the code sandbox — chai-bot fetches what the script asks for, round by round, and posts the result exactly as returned
 ---
 
 # Weekly report and sprint-end check-in (chai-bot coordinator)
@@ -28,10 +28,12 @@ line; a page's stored values must be consecutive `jira_field` results).
 ## 1. Inputs
 
 - `today`: today's date, `YYYY-MM-DD` (UTC).
-- `mode`: `"weekly"` (the weekly health report) or `"checkin"` (the sprint-end check-in's data).
-- Weekly only: `scrum_master`, the Scrum Master's display name as the team roster or the
-  edge-context role documents name it (team actions are theirs). Leave it out when neither
-  names one: team actions then say "no owner set".
+- `mode`: `"weekly"` (the weekly health report) or `"checkin"` (the sprint-end check-in).
+- `scrum_master`, the Scrum Master's display name as the team roster or the edge-context
+  role documents name it: the weekly report's team actions are theirs, and the check-in tags
+  them for the sprint's tickets with no owner. Leave it out when neither names one: team
+  actions then say "no owner set", and the check-in's tickets with no owner are listed under
+  "Scrum Master".
 - Weekly only, for team availability: `absences`, `absence_window` and
   `engineer_count`, built exactly as the **scrum-context** skill's step 3 says (calendar
   absences mapped to anonymized ids outside the sandbox; never names, emails or event
@@ -215,12 +217,15 @@ that failed, was cut off, or names another issue, pull request or person than it
   `send_html_to_thread(result_id=<that result ID>, title="edge-weekly-health-<today>",
   comment="Everyone's items, filter by your name")`, after the report's replies, as the
   task's instructions say.
-- `"status": "checkin"`: the sprint-end check-in's data: `sprint`, `counts`,
-  `first_message_parts`, `replies` (each with `kind`, `buttons` and its `text`; a looks-done
-  reply also has its issue's `key`; the not-started issues share one reply without buttons) and
-  `component_candidates`. Follow the `sprint_end_checkin` task's instructions for the
-  planning-day check, the records, the component choices and posting; use each reply's
-  `text` exactly as returned.
+- `"status": "checkin"`: the sprint-end check-in. `out["text"]` is its whole Slack post: the
+  top message, then `---THREAD_DETAILS---` and its thread reply, the CC line naming everyone
+  with tickets (their mentions already in it); read it from the step's stored result with
+  `result_head`. The printed line's `html` label is the
+  **check-in page** (every ticket by section, filterable by name). It also has `sprint`,
+  `next_sprint`, `counts` and `empty` (true when no ticket needs its owner). It offers no
+  buttons and changes nothing in Jira. Follow the `sprint_end_checkin` task's instructions for
+  the day check (the weekday before planning), the record and posting; post the text exactly
+  as returned and attach the page as they say.
 - `"status": "incomplete"`: `out["text"]` is the one line to deliver, as section 5 says.
 
 ## 5. When the report cannot be posted

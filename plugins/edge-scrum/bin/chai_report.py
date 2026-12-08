@@ -1213,12 +1213,14 @@ def _left_out_line(entries):
     return "_Left out:_ " + "; ".join(shown) + (f"; +{rest} more {IN_FILE}" if rest else "")
 
 
-def cc_replies(names, attached=False):
+def cc_replies(names, attached=False, tail=None):
     """The CC line: "CC: " and every name, in as many replies as Slack's message limit needs
-    (none when nobody has items). Every name is kept; a short line is one reply."""
+    (none when nobody has items). Every name is kept; a short line is one reply. ``tail`` ends
+    the last reply (by default, with ``attached``, where the items are)."""
     if not names:
         return []
-    tail = " · your items are in the attached report: pick your name" if attached else ""
+    if tail is None:
+        tail = " · your items are in the attached report: pick your name" if attached else ""
     out, line = [], "CC: "
     for name in names:
         piece = name if line in ("CC: ", "CC (continued): ") else ", " + name
