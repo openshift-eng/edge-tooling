@@ -144,6 +144,11 @@ CSS = """\
         .toc-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
         .filter-toggle { cursor: pointer; user-select: none; font-size: 0.9em; color: var(--muted); font-weight: 400; }
         .filter-toggle input[type="checkbox"] { margin-right: 5px; vertical-align: middle; }
+        .recent-filter { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+        .recent-filter label { cursor: pointer; }
+        .recent-filter input[type="number"] { width: 4.5em; padding: 2px 4px; border: 1px solid var(--border); border-radius: 4px; font-size: 1em; background: var(--surface); color: var(--text); cursor: text; }
+        .recent-filter input[aria-invalid="true"] { border-color: var(--error); }
+        .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
         .timestamp { color: var(--muted); font-size: 0.9em; }
         a { color: var(--link); }
         .tab-bar { display: flex; gap: 0; margin: 20px 0 0 0; border-bottom: 2px solid var(--border); }
@@ -407,11 +412,77 @@ function matchIssueText(iss, q) {
     var fields = issueSearchFields(iss);
     return fields.some(function(field) { return matchSearch(field, q); });
 }
-function matchIssue(iss, q, day) {
+function matchIssue(iss, q, recent) {
     return matchIssueText(iss, q) || (iss.affected_jobs || []).some(function(job) {
-        return (!day || (job.date || '').substring(0, 10) === day) &&
-            matchSearch(job.name || '', q);
+        return recentAffectedJob(job, recent) && matchSearch(job.name || '', q);
     });
+}
+// === Last N hours window ===
+// The window ends at the report's embedded UTC generation instant, never the viewer's clock,
+// and includes both ends. While it is active, times that are missing, malformed or after
+// generation are outside it.
+var DEFAULT_RECENT_HOURS = 24;
+var recentHours = DEFAULT_RECENT_HOURS;
+function eventTime(value) {
+    var iso = finishedISO(value);
+    return iso ? Date.parse(iso) : NaN;
+}
+function reportGeneratedTime() {
+    var value = D.generated_at;
+    return typeof value === 'string' && /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$/.test(value) ? eventTime(value) : NaN;
+}
+function parseRecentHours(value) {
+    var text = String(value == null ? '' : value).trim();
+    var hours = /^\\d+$/.test(text) ? Number(text) : NaN;
+    return Number.isSafeInteger(hours) && hours >= 1 ? hours : null;
+}
+function recentHoursText(hours) {
+    return hours + (hours === 1 ? ' hour' : ' hours');
+}
+// Reads the hours box. An invalid count is reported and the last valid count stays in
+// effect, so an edit in progress never hides every row. The checkbox is named after the
+// count in effect.
+function syncRecentHours(toggle, input) {
+    var hours = parseRecentHours(input.value);
+    if (hours !== null) recentHours = hours;
+    input.setAttribute('aria-invalid', hours === null ? 'true' : 'false');
+    toggle.setAttribute('aria-label', 'Last ' + recentHoursText(recentHours));
+    var error = document.getElementById('filter-recent-error');
+    if (error) error.textContent = hours === null ?
+        'Enter a whole number of hours (1 or more). Using ' + recentHoursText(recentHours) + '.' : '';
+    var unit = document.getElementById('filter-recent-unit');
+    if (unit && hours !== null) unit.textContent = hours === 1 ? 'hour' : 'hours';
+}
+// The active Last N hours window, or null when the filter is off or the report has no
+// generation instant. Status rows are read each time because the report data is not cached.
+function recentWindow() {
+    var toggle = document.getElementById('filter-recent');
+    var input = document.getElementById('filter-recent-hours');
+    if (!toggle || !input) return null;
+    syncRecentHours(toggle, input);
+    var end = reportGeneratedTime();
+    if (!toggle.checked || !Number.isFinite(end)) return null;
+    var runTimes = new Map();
+    Object.keys(D.status_data || {}).forEach(function(version) {
+        var jobs = D.status_data[version];
+        if (!Array.isArray(jobs)) return;
+        jobs.forEach(function(job) {
+            var time = job && job.url ? eventTime(job.finished) : NaN;
+            if (Number.isFinite(time) && !runTimes.has(job.url)) runTimes.set(job.url, time);
+        });
+    });
+    return {start: end - recentHours * 3600000, end: end, runTimes: runTimes};
+}
+function inRecentWindow(time, recent) {
+    return !recent || (Number.isFinite(time) && time >= recent.start && time <= recent.end);
+}
+// A failure association records only the day its run finished; the run's Prow status entry
+// (matched by run URL) has the finish time. Without one, the association's own value is used
+// when it is a full timestamp.
+function recentAffectedJob(job, recent) {
+    if (!recent) return true;
+    var time = job.url && recent.runTimes.has(job.url) ? recent.runTimes.get(job.url) : eventTime(job.date);
+    return inRecentWindow(time, recent);
 }
 function relatedIssues(job, issues) {
     return issues.filter(function(issue) {
@@ -420,7 +491,7 @@ function relatedIssues(job, issues) {
         });
     });
 }
-function failureGroupCounts(issues, day) {
+function failureGroupCounts(issues, recent) {
     var runs = new Set();
     var counts = {groups: issues.length, runs: 0, unidentified: 0, build: 0, test: 0, infrastructure: 0, hasCritical: false};
     issues.forEach(function(issue) {
@@ -428,7 +499,7 @@ function failureGroupCounts(issues, day) {
         counts[type === 'build' || type === 'infrastructure' ? type : 'test']++;
         if ((issue.severity || '').toUpperCase() === 'CRITICAL') counts.hasCritical = true;
         (issue.affected_jobs || []).forEach(function(job) {
-            if (day && (job.date || '').substring(0, 10) !== day) return;
+            if (!recentAffectedJob(job, recent)) return;
             if (job.url) runs.add(job.url);
             else counts.unidentified++;
         });
@@ -481,13 +552,12 @@ function prStatusSummary(pr) {
         (!pr.analysis || (Array.isArray(pr.analysis.issues) && !pr.analysis.issues.length)) ? '' :
         ' \\u2014 All PR jobs: ' + tocStatusSummary(pr.status);
 }
-function periodicTocStatus(version, query, day) {
+function periodicTocStatus(version, query, recent) {
     var jobs = (D.status_data || {})[version];
     if (!Array.isArray(jobs)) return null;
     var issues = ((D.releases_data || {})[version] || {}).issues || [];
     jobs = jobs.filter(function(job) {
-        var date = finishedISO(job.finished);
-        return (!day || date.substring(0, 10) === day) &&
+        return inRecentWindow(eventTime(job.finished), recent) &&
             (matchSearch(job.job || '', query) ||
             relatedIssues(job, issues).some(function(issue) { return matchIssueText(issue, query); }));
     });
@@ -682,6 +752,7 @@ function renderAffectedJobs(parent, jobs) {
         var li = document.createElement('li');
         var dateSpan = h('span', 'job-date', '[' + (job.date || '') + ']');
         li.setAttribute('data-date', (job.date || '').substring(0, 10));
+        li.reportAffectedJob = job;
         li.appendChild(dateSpan); li.appendChild(document.createTextNode(' '));
         if (job.url) { li.appendChild(makeLink(job.url, job.name || '', '', '_blank')); }
         else { li.appendChild(document.createTextNode(job.name || '')); }
@@ -894,6 +965,34 @@ function renderOverview(parent) {
     parent.appendChild(prCard);
 }
 
+// === Last N hours control ===
+function renderRecentFilter() {
+    var generated = reportGeneratedTime();
+    var available = Number.isFinite(generated);
+    var tip = available ? 'Shows periodic jobs and failures whose runs finished within the chosen number of hours up to when this report was generated (' +
+        new Date(generated).toISOString().replace('T', ' ').substring(0, 19) + ' UTC). Counts back from report generation, not from when you view the report.' :
+        'Unavailable: this report does not record when it was generated.';
+    var group = setAttr(h('span', 'filter-toggle recent-filter'), {title: tip});
+    var toggle = document.createElement('input');
+    toggle.type = 'checkbox'; toggle.id = 'filter-recent'; toggle.disabled = !available;
+    setAttr(toggle, {'aria-label': 'Last ' + recentHoursText(DEFAULT_RECENT_HOURS),
+        'aria-describedby': 'filter-recent-help', title: tip});
+    var label = setAttr(h('label', '', 'Last'), {'for': 'filter-recent'});
+    label.id = 'filter-recent-label';
+    var hours = document.createElement('input');
+    hours.type = 'number'; hours.id = 'filter-recent-hours'; hours.value = String(DEFAULT_RECENT_HOURS); hours.disabled = !available;
+    setAttr(hours, {min: 1, step: 1, inputmode: 'numeric', 'aria-label': 'Hours to look back from report generation',
+        'aria-describedby': 'filter-recent-help filter-recent-error', 'aria-invalid': 'false', title: tip});
+    var unit = h('span', '', 'hours');
+    unit.id = 'filter-recent-unit';
+    var help = h('span', 'sr-only', tip);
+    help.id = 'filter-recent-help';
+    var error = setAttr(h('span', 'filter-error'), {'aria-live': 'polite'});
+    error.id = 'filter-recent-error';
+    [toggle, label, hours, unit, help, error].forEach(function(el) { group.appendChild(el); });
+    return {group: group, toggle: toggle, hours: hours};
+}
+
 // === Periodics tab ===
 function renderPeriodics(parent) {
     var rd = D.releases_data || {};
@@ -904,10 +1003,8 @@ function renderPeriodics(parent) {
     var toc = h('div', 'toc');
     var tocHeader = h('div', 'toc-header');
     tocHeader.appendChild(h('h3', '', 'Table of Contents'));
-    var todayLabel = document.createElement('label'); todayLabel.className = 'filter-toggle';
-    var todayCb = document.createElement('input'); todayCb.type = 'checkbox'; todayCb.id = 'filter-today';
-    todayLabel.appendChild(todayCb); todayLabel.appendChild(document.createTextNode(' Today only'));
-    tocHeader.appendChild(todayLabel);
+    var recentControl = renderRecentFilter();
+    tocHeader.appendChild(recentControl.group);
     var sbsLabel = document.createElement('label'); sbsLabel.className = 'filter-toggle';
     var sbsCb = document.createElement('input'); sbsCb.type = 'checkbox'; sbsCb.id = 'toggle-side-by-side';
     sbsLabel.appendChild(sbsCb); sbsLabel.appendChild(document.createTextNode(' Side by side'));
@@ -940,7 +1037,9 @@ function renderPeriodics(parent) {
         renderReleaseSection(parent, ver, rd[ver], sd[ver], jim);
     });
     // Event handlers
-    todayCb.addEventListener('change', applyReportFilter);
+    recentControl.toggle.addEventListener('change', applyReportFilter);
+    recentControl.hours.addEventListener('input', applyReportFilter);
+    recentControl.hours.addEventListener('change', applyReportFilter);
     sbsCb.addEventListener('change', function() { toggleSideBySide(this.checked); });
 }
 
@@ -1306,16 +1405,16 @@ document.querySelectorAll('.tab-btn').forEach(function(btn) {
 });
 
 // === Filtered periodic summaries ===
-function updatePeriodicSummaries(day) {
+function updatePeriodicSummaries(recent) {
     document.querySelectorAll('#tab-periodics .release-section').forEach(function(sec) {
         var id = sec.id.replace('release-', '');
         var rows = sec.querySelectorAll('.issue-row');
         var issues = Array.from(rows).filter(function(row) { return row.style.display !== 'none'; })
             .map(function(row) { return row.reportIssue; });
-        var counts = failureGroupCounts(issues, day);
+        var counts = failureGroupCounts(issues, recent);
         var summary = failureGroupSummary(counts);
         var tocEl = document.querySelector('.toc-counts[data-release="' + id + '"]');
-        var stats = periodicTocStatus(id, appliedFilter.query, day);
+        var stats = periodicTocStatus(id, appliedFilter.query, recent);
         if (tocEl) tocEl.textContent = tocAnalysisSummary((D.releases_data || {})[id], counts, stats);
         var statusEl = document.querySelector('.toc-status[data-release="' + id + '"]');
         if (statusEl) statusEl.textContent = ' \\u2014 ' + tocStatusSummary(stats);
@@ -1490,7 +1589,7 @@ document.querySelectorAll('.data-table').forEach(function(table) {
     window.addEventListener('hashchange', openAnchor);
 })();
 
-// === Text and Today-only filters ===
+// === Text and Last N hours filters ===
 function regexWorker() {
     self.onmessage = function(event) {
         try {
@@ -1575,15 +1674,14 @@ function renderAppliedFilter() {
     var countEl = document.getElementById('filter-count');
     if (!input || !countEl) return;
     var query = appliedFilter.query;
-    var todayToggle = document.getElementById('filter-today');
-    var day = todayToggle && todayToggle.checked ? new Date().toISOString().substring(0, 10) : null;
+    var recent = recentWindow();
     document.querySelectorAll('.issue-row').forEach(function(row) {
         var issue = row.reportIssue;
-        var issueDay = row.closest('#tab-periodics') ? day : null;
-        row.reportEligible = !issueDay || (issue.affected_jobs || []).some(function(job) {
-            return (job.date || '').substring(0, 10) === issueDay;
+        var issueRecent = row.closest('#tab-periodics') ? recent : null;
+        row.reportEligible = !issueRecent || (issue.affected_jobs || []).some(function(job) {
+            return recentAffectedJob(job, issueRecent);
         });
-        var visible = row.reportEligible && matchIssue(issue, query, issueDay);
+        var visible = row.reportEligible && matchIssue(issue, query, issueRecent);
         row.style.display = visible ? '' : 'none';
         var detail = row.nextElementSibling;
         if (detail && detail.classList.contains('detail-row')) {
@@ -1593,16 +1691,15 @@ function renderAppliedFilter() {
     });
     document.querySelectorAll('#tab-periodics .job-row').forEach(function(row) {
         var job = row.reportJob;
-        var finishedDate = finishedISO(job.finished);
-        row.reportEligible = !day || finishedDate.substring(0, 10) === day;
+        row.reportEligible = inRecentWindow(eventTime(job.finished), recent);
         var matches = matchSearch(job.job || '', query) ||
             row.reportIssues.some(function(issue) { return matchIssueText(issue, query); });
         row.style.display = row.reportEligible && matches ? '' : 'none';
     });
     document.querySelectorAll('#tab-periodics .detail-row li[data-date]').forEach(function(item) {
-        item.style.display = !day || item.getAttribute('data-date') === day ? '' : 'none';
+        item.style.display = recentAffectedJob(item.reportAffectedJob, recent) ? '' : 'none';
     });
-    updatePeriodicSummaries(day);
+    updatePeriodicSummaries(recent);
     updatePRSummaries();
     var active = document.querySelector('.tab-content.active');
     countEl.textContent = '';
@@ -2305,8 +2402,12 @@ def _read_commit_info():
 
 
 def generate_html(component_title, releases_data, all_bug_candidates, pr_data, pr_status, timestamp, pr_error=None, bugs_tab_data=None, images_tab_data=None, index_data=None, jira_cfg=None, status_data=None, diagnostics_text=None, bug_decisions=None, commit_version="unknown", commit_subject="", commit_date=""):
-    date_str = timestamp.strftime("%Y-%m-%d")
-    time_str = timestamp.strftime("%Y-%m-%d %H:%M:%S")
+    # The report states its generation time in UTC, and the Last N hours filter counts back
+    # from that instant (generated_at). A naive timestamp is already UTC.
+    generated = (timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    date_str = generated.strftime("%Y-%m-%d")
+    time_str = generated.strftime("%Y-%m-%d %H:%M:%S")
+    generated_at = generated.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     # --- Pre-compute bug matches and metrics for JSON data model ---
     for _ver, _rd in releases_data.items():
@@ -2347,6 +2448,7 @@ def generate_html(component_title, releases_data, all_bug_candidates, pr_data, p
     report_data = {
         "component_title": component_title,
         "timestamp": time_str,
+        "generated_at": generated_at,
         "commit_version": commit_version,
         "commit_subject": commit_subject,
         "commit_date": commit_date,

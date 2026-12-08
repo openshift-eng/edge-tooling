@@ -136,9 +136,12 @@ function testElementParentage() {
 }
 testElementParentage();
 
-const today = new Date().toISOString().substring(0, 10);
+// A fixed old report day: the Last N hours window counts back from the embedded generation
+// instant, so the fixtures never depend on the clock running the test.
+const reportDay = '2021-06-15';
+const generatedAt = reportDay + 'T18:00:00Z';
 const oldDay = '2020-01-01';
-function affected(name, suffix, date = today) { return {name, url: 'https://example.invalid/' + suffix, date}; }
+function affected(name, suffix, date = reportDay) { return {name, url: 'https://example.invalid/' + suffix, date}; }
 function issue(number, title, jobs, extra = {}) {
     return {number, title, affected_jobs: jobs, job_count: jobs.length, severity: 'HIGH', failure_type: 'test', ...extra};
 }
@@ -162,14 +165,14 @@ const periodicJobs = issues.flatMap(entry => entry.affected_jobs).map(status);
 periodicJobs.push(status(affected('passing-job', 'passing')));
 periodicJobs.push(status({...affected('repeated-job', 'missing'), url: undefined}));
 const data = {
-    component_title: 'Probe', timestamp: today, date: today, commit_version: 'probe', commit_subject: '<subject>', commit_date: today,
+    component_title: 'Probe', timestamp: reportDay + ' 18:00:00', generated_at: generatedAt, date: reportDay, commit_version: 'probe', commit_subject: '<subject>', commit_date: reportDay,
     releases_data: {'4.20': release(issues), '4.21': release([crossIssue])},
     status_data: {'4.20': periodicJobs, '4.21': crossIssue.affected_jobs.map(status)},
     pr_data: {has_content: true, prs: [{number: 7, title: 'PR', failed: 1, issues: [issue(1, 'add PR capability', [affected('pr-only-job', 'pr', oldDay)])]}]},
     bugs_tab_data: {linked: [{key: 'BUG_ONLY', summary: 'add hidden bug', status: 'New'}], unlinked: [], jira_query_available: false},
 };
 const originalFilterData = JSON.parse(JSON.stringify(data));
-const finishedTests = process.argv[6] === '--finished-tests' ? require('./test_report_finished.js')(data, today, release) : null;
+const finishedTests = process.argv[6] === '--finished-tests' ? require('./test_report_finished.js')(data, reportDay, release) : null;
 const body = new Element('body');
 const document = {
     body, createElement: tag => new Element(tag),
@@ -190,6 +193,7 @@ const container = skeleton('div', 'container', 'container');
 ['report-title', 'report-timestamp', 'diagnostics-slot', 'overview-slot', 'loading', 'filter-count', 'report-filter', 'report-filter-error', 'export-json', 'export-csv'].forEach(id => skeleton('div', id, '', container));
 const reportHTML = fs.readFileSync(process.argv[5], 'utf8');
 const jobsTableTests = process.argv[6] === '--jobs-table-tests' ? require('./test_report_jobs_table.js')(data, reportHTML, process.argv[7]) : null;
+const recentTests = process.argv[6] === '--recent-tests' ? require('./test_report_recent.js')(data, reportHTML) : null;
 assert(!reportHTML.includes('id="filter-regex"'));
 assert.equal(document.getElementById('filter-regex'), null);
 ['periodics', 'pull-requests', 'bugs', 'images'].forEach((tab, index) => {
@@ -260,6 +264,10 @@ if (jobsTableTests) {
     await jobsTableTests({document, reportTest});
     return;
 }
+if (recentTests) {
+    await recentTests({document, reportTest});
+    return;
+}
 assert(document.querySelector('#tab-periodics .issues-table'));
 assert(document.querySelector('#tab-pull-requests .issues-table'));
 console.log('PASS failure headers: periodic and PR semantic columns, aligned cells, detail spans, expansion and no added sorting');
@@ -320,11 +328,15 @@ assert.equal(visible('#tab-periodics .detail-row').length, 0);
 await filterQuery('');
 assert.equal(visible('#tab-periodics .detail-row').length, failureTotal);
 assert.equal(counts(), `Jobs: ${jobTotal}/${jobTotal}, Failures: ${failureTotal}/${failureTotal}`);
-const todayToggle = document.getElementById('filter-today');
-todayToggle.checked = true;
-todayToggle.dispatch('change');
-const dayJobs = periodicJobs.filter(job => new Date(/^\d+$/.test(job.finished) ? Number(job.finished) * 1000 : job.finished).toISOString().startsWith(today)).length + 1;
-const dayFailures = issues.filter(entry => entry.affected_jobs.some(job => job.date === today)).length + 1;
+const recentToggle = document.getElementById('filter-recent');
+recentToggle.checked = true;
+recentToggle.dispatch('change');
+// Last 24 hours of a report generated at 18:00 UTC: the reportDay noon runs, never oldDay.
+const finishedTime = job => /^\d+$/.test(job.finished) ? Number(job.finished) * 1000 : Date.parse(job.finished);
+const inLastDay = job => finishedTime(job) >= Date.parse(generatedAt) - 24 * 3600000 && finishedTime(job) <= Date.parse(generatedAt);
+const dayJobs = periodicJobs.filter(inLastDay).length + 1;
+const dayFailures = issues.filter(entry => entry.affected_jobs.some(job => inLastDay(periodicJobs.find(run => run.url === job.url)))).length + 1;
+assert.deepEqual([dayJobs, dayFailures], [6, 4]);
 await filterQuery('add');
 assert.equal(counts(), `Jobs: 1/${dayJobs}, Failures: 1/${dayFailures}`);
 await filterQuery('legacy-job');
@@ -341,12 +353,12 @@ document.getElementById('button-images').click();
 assert.equal(counts(), '');
 document.getElementById('button-periodics').click();
 assert.equal(counts(), `Jobs: 1/${dayJobs}, Failures: 1/${dayFailures}`);
-todayToggle.checked = false;
-todayToggle.dispatch('change');
+recentToggle.checked = false;
+recentToggle.dispatch('change');
 assert.equal(counts(), `Jobs: 2/${jobTotal}, Failures: 1/${failureTotal}`);
 await filterQuery('rootneedle');
-todayToggle.checked = true;
-todayToggle.dispatch('change');
+recentToggle.checked = true;
+recentToggle.dispatch('change');
 assert.equal(counts(), `Jobs: 1/${dayJobs}, Failures: 1/${dayFailures}`);
 await filterQuery('add');
 document.getElementById('export-json').click();
@@ -399,7 +411,7 @@ function assertGroupSummary(version, groupCount, runCount, breakdown, suffix = '
     assert.equal(document.querySelector(`.overview-count[data-release="${version}"]`).textContent, String(groupCount));
     assert.equal(document.querySelector(`.overview-summary[data-release="${version}"]`).textContent, expected);
 }
-const sameName = (run, date = today) => affected('same-job-name', run, date);
+const sameName = (run, date = reportDay) => affected('same-job-name', run, date);
 const sharedRun = sameName('shared');
 const groupedIssues = [
     issue(1, 'historical build', [sameName('old-run', oldDay)], {failure_type: 'build'}),
@@ -430,9 +442,9 @@ assert.equal(counts(), `Jobs: 1/${groupStatuses.length + 1}, Failures: 3/${group
 await filterQuery('two run');
 assertGroupSummary('5.0', 1, 2, [0, 0, 1]);
 assert.equal(document.getElementById('release-5.0').querySelector('.release-badge').textContent, '1 failure in 2 jobs');
-const groupToday = document.getElementById('filter-today');
-groupToday.checked = true;
-groupToday.dispatch('change');
+const groupRecent = document.getElementById('filter-recent');
+groupRecent.checked = true;
+groupRecent.dispatch('change');
 assertGroupSummary('5.0', 1, 1, [0, 0, 1]);
 await filterQuery('');
 assertGroupSummary('5.0', 5, 3, [0, 4, 1]);
@@ -445,8 +457,8 @@ assertGroupSummary('5.0', 5, 3, [0, 4, 1]);
 assertGroupSummary('other', 1, 1, [0, 1, 0]);
 await filterQuery('no-group-matches');
 assertGroupSummary('5.0', 0, 0, [0, 0, 0]);
-groupToday.checked = false;
-groupToday.dispatch('change');
+groupRecent.checked = false;
+groupRecent.dispatch('change');
 await filterQuery('');
 assertGroupSummary('5.0', 6, 5, [1, 4, 1]);
 const unidentified = release([issue(1, 'unknown one', [{name: 'same-name'}]), issue(2, 'unknown two', [{name: 'same-name'}])]);
@@ -454,12 +466,13 @@ renderGroupFixture({'unknown': unidentified});
 assertGroupSummary('unknown', 2, 0, [0, 2, 0], ' (+2 associations without run URLs)');
 await filterQuery('unknown one');
 assertGroupSummary('unknown', 1, 0, [0, 1, 0], ' (+1 associations without run URLs)');
-const mixed = release([issue(1, 'mixed known', [sameName('known'), {name: 'missing old URL', date: oldDay}]), issue(2, 'mixed unknown', [{name: 'missing URL', date: today}])]);
+// No status rows here, so each association's own full timestamp places it in the window.
+const mixed = release([issue(1, 'mixed known', [sameName('known', reportDay + 'T12:00:00Z'), {name: 'missing old URL', date: oldDay + 'T12:00:00Z'}]), issue(2, 'mixed unknown', [{name: 'missing URL', date: reportDay + 'T12:00:00Z'}])]);
 renderGroupFixture({'mixed': mixed});
 assertGroupSummary('mixed', 2, 1, [0, 2, 0], ' (+2 associations without run URLs)');
-const mixedToday = document.getElementById('filter-today');
-mixedToday.checked = true;
-mixedToday.dispatch('change');
+const mixedRecent = document.getElementById('filter-recent');
+mixedRecent.checked = true;
+mixedRecent.dispatch('change');
 assertGroupSummary('mixed', 2, 1, [0, 2, 0], ' (+1 associations without run URLs)');
 await filterQuery('mixed known');
 assertGroupSummary('mixed', 1, 1, [0, 1, 0]);
@@ -521,9 +534,9 @@ assert(prTOC(99).includes('1 failure in 1 job (1 build, 0 test, 0 infrastructure
 assert(prTOC(105).includes('0 failures in 0 jobs (0 build, 0 test, 0 infrastructure) — All PR jobs: 4/9 passed (44%)'));
 document.getElementById('button-pull-requests').click();
 assert.equal(counts(), 'Failures: 1/9');
-const tocToday = document.getElementById('filter-today');
-tocToday.checked = true;
-tocToday.dispatch('change');
+const tocRecent = document.getElementById('filter-recent');
+tocRecent.checked = true;
+tocRecent.dispatch('change');
 assert(periodicTOC('main').includes('0 failures in 0 jobs (0 build, 0 test, 0 infrastructure) — no job data'));
 assert(prTOC(99).includes('1 failure in 1 job'));
 assert(prTOC(99).includes('All PR jobs: 3/7 passed (43%)'));
@@ -532,8 +545,8 @@ assert(periodicTOC('main').includes('2 failures in 3 jobs (0 build, 0 test, 2 in
 assert.equal(prTOC(99), 'PR# 99 — ' + alignedPRSummary);
 document.getElementById('button-periodics').click();
 assert(periodicTOC('main').includes('3/6 passed (50%)'));
-tocToday.checked = false;
-tocToday.dispatch('change');
+tocRecent.checked = false;
+tocRecent.dispatch('change');
 assert.equal(periodicTOC('main'), 'Release main — ' + alignedSummary);
 await filterQuery('no matches');
 assert(periodicTOC('main').includes('0 failures in 0 jobs'));
@@ -541,7 +554,7 @@ assert(prTOC(99).includes('0 failures in 0 jobs'));
 await filterQuery('');
 assert.equal(periodicTOC('main'), 'Release main — ' + alignedSummary);
 assert.equal(prTOC(99), 'PR# 99 — ' + alignedPRSummary);
-console.log('PASS aligned TOCs: ' + alignedSummary + '; unavailable analysis, no job data, confirmed zero, pending, search/Today/tab/reset');
+console.log('PASS aligned TOCs: ' + alignedSummary + '; unavailable analysis, no job data, confirmed zero, pending, search/Last N hours/tab/reset');
 const savedPRData = reportTest.data.pr_data;
 const savedPRStatus = reportTest.data.pr_status;
 const compactZero = '0 failures (0 build, 0 test, 0 infrastructure)';
@@ -572,10 +585,10 @@ function assertCollectedZeros() {
 }
 assertCollectedZeros();
 await filterQuery('no matches'); assertCollectedZeros();
-tocToday.checked = true; tocToday.dispatch('change'); assertCollectedZeros();
+tocRecent.checked = true; tocRecent.dispatch('change'); assertCollectedZeros();
 document.getElementById('button-pull-requests').click(); assertCollectedZeros();
 await filterQuery(''); assertCollectedZeros();
-tocToday.checked = false; tocToday.dispatch('change');
+tocRecent.checked = false; tocRecent.dispatch('change');
 reportTest.data.pr_data = {prs: [{number: 205, issues: []}]};
 reportTest.data.pr_status = null;
 prTab.textContent = ''; reportTest.renderPRs(prTab);
@@ -594,7 +607,7 @@ reportTest.data.pr_error = null;
 reportTest.data.pr_data = savedPRData; reportTest.data.pr_status = savedPRStatus;
 prTab.textContent = ''; reportTest.renderPRs(prTab);
 document.getElementById('button-periodics').click();
-console.log('PASS PR zero summaries: supplied five explicit zero records, missing/partial status, pending, failed, analysis-empty, collection error and filter/Today/tab/reset');
+console.log('PASS PR zero summaries: supplied five explicit zero records, missing/partial status, pending, failed, analysis-empty, collection error and filter/Last N hours/tab/reset');
 
 // === Create Bug button and categorization decision badges (test_report_create_bug.js) ===
 require('./test_report_create_bug.js')({reportTest, Element, document, renderGroupFixture, prTab,
@@ -638,8 +651,8 @@ if (process.argv[3]) {
         console.log('SUPPLIED TOC ' + periodicTOC(version));
     });
 }
-console.log('PASS failure summaries: initial and dynamic 6 groups/5 distinct runs/7 associations, shared runs, multi-run groups, release scope, zero/empty, missing URLs and Today/search/tab reset');
-console.log('PASS renderer filter regressions: allowed fields, excluded fields, group/job relationships, empty reset, tabs, Today-only intersection, counters, exports and deep links');
+console.log('PASS failure summaries: initial and dynamic 6 groups/5 distinct runs/7 associations, shared runs, multi-run groups, release scope, zero/empty, missing URLs and Last N hours/search/tab reset');
+console.log('PASS renderer filter regressions: allowed fields, excluded fields, group/job relationships, empty reset, tabs, Last N hours intersection, counters, exports and deep links');
 if (process.argv[4] === '--regex-tests') {
     await require('./test_report_regex.js')({context, document, reportTest, query, counts, visible, visibleJobUrls,
         renderGroupFixture, originalFilterData, downloads, issue, affected, status, release});
