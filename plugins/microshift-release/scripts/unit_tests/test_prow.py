@@ -19,7 +19,7 @@ _AUTH_DIAGNOSTIC_SENTINELS = (
 )
 _AUTH_DIAGNOSTICS = "\n".join(_AUTH_DIAGNOSTIC_SENTINELS)
 _AUTH_COMMANDS = {
-    "gh": ["gh", "api", "/rate_limit", "-q", ".rate.core.limit"],
+    "gh": ["gh", "api", "/rate_limit", "-q", ".resources.core.limit"],
     "aws": ["aws", "sts", "get-caller-identity"],
     "gsutil": ["gsutil", "ls", "gs://test-platform-results-public/"],
 }

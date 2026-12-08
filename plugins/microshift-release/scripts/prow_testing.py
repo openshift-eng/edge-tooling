@@ -198,9 +198,9 @@ def _check_s3_rpms(v):
 def _check_gh_auth():
     """Check that the gh CLI is installed and can make API calls.
 
-    Uses ``gh api user`` rather than ``gh auth status``: the latter
-    does not reliably pass with GitHub App installation tokens (the
-    Prow pod's credential), while the former works with personal
+    Uses ``gh api /rate_limit`` rather than ``gh auth status``: the
+    latter does not reliably pass with GitHub App installation tokens
+    (the Prow pod's credential), while the former works with personal
     tokens, OAuth tokens and App tokens alike — and it verifies the
     thing that actually matters: the token can reach the GitHub API.
     """
@@ -213,7 +213,7 @@ def _check_gh_auth():
 
     try:
         result = subprocess.run(
-            ["gh", "api", "/rate_limit", "-q", ".rate.core.limit"],
+            ["gh", "api", "/rate_limit", "-q", ".resources.core.limit"],
             capture_output=True, text=True, timeout=30,
         )
     except subprocess.TimeoutExpired:
