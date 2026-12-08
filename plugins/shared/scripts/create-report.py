@@ -436,15 +436,20 @@ function parseRecentHours(value) {
     var hours = /^\\d+$/.test(text) ? Number(text) : NaN;
     return Number.isSafeInteger(hours) && hours >= 1 ? hours : null;
 }
+function recentHoursText(hours) {
+    return hours + (hours === 1 ? ' hour' : ' hours');
+}
 // Reads the hours box. An invalid count is reported and the last valid count stays in
-// effect, so an edit in progress never hides every row.
-function syncRecentHours(input) {
+// effect, so an edit in progress never hides every row. The checkbox is named after the
+// count in effect.
+function syncRecentHours(toggle, input) {
     var hours = parseRecentHours(input.value);
     if (hours !== null) recentHours = hours;
     input.setAttribute('aria-invalid', hours === null ? 'true' : 'false');
+    toggle.setAttribute('aria-label', 'Last ' + recentHoursText(recentHours));
     var error = document.getElementById('filter-recent-error');
-    if (error) error.textContent = hours === null ? 'Enter a whole number of hours (1 or more). Using ' +
-        recentHours + (recentHours === 1 ? ' hour.' : ' hours.') : '';
+    if (error) error.textContent = hours === null ?
+        'Enter a whole number of hours (1 or more). Using ' + recentHoursText(recentHours) + '.' : '';
     var unit = document.getElementById('filter-recent-unit');
     if (unit && hours !== null) unit.textContent = hours === 1 ? 'hour' : 'hours';
 }
@@ -454,7 +459,7 @@ function recentWindow() {
     var toggle = document.getElementById('filter-recent');
     var input = document.getElementById('filter-recent-hours');
     if (!toggle || !input) return null;
-    syncRecentHours(input);
+    syncRecentHours(toggle, input);
     var end = reportGeneratedTime();
     if (!toggle.checked || !Number.isFinite(end)) return null;
     var runTimes = new Map();
@@ -970,7 +975,7 @@ function renderRecentFilter() {
     var group = setAttr(h('span', 'filter-toggle recent-filter'), {title: tip});
     var toggle = document.createElement('input');
     toggle.type = 'checkbox'; toggle.id = 'filter-recent'; toggle.disabled = !available;
-    setAttr(toggle, {'aria-labelledby': 'filter-recent-label filter-recent-hours filter-recent-unit',
+    setAttr(toggle, {'aria-label': 'Last ' + recentHoursText(DEFAULT_RECENT_HOURS),
         'aria-describedby': 'filter-recent-help', title: tip});
     var label = setAttr(h('label', '', 'Last'), {'for': 'filter-recent'});
     label.id = 'filter-recent-label';

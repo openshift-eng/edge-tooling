@@ -58,10 +58,10 @@ module.exports = function(data, reportHTML) {
         assert.equal(hours().getAttribute('inputmode'), 'numeric');
         assert.equal(hours().getAttribute('aria-invalid'), 'false');
         assert(hours().getAttribute('aria-label').startsWith('Hours'));
-        const name = () => toggle().getAttribute('aria-labelledby').split(' ').map(id => {
-            const element = document.getElementById(id);
-            return element.tag === 'input' ? element.value : element.textContent;
-        }).join(' ');
+        // An explicit name: browsers and accessibility tools differ on whether a name taken
+        // from aria-labelledby includes a referenced number box's value.
+        const name = () => toggle().getAttribute('aria-label');
+        assert.equal(toggle().getAttribute('aria-labelledby'), null);
         assert.equal(name(), 'Last 24 hours');
         assert.equal(document.getElementById('filter-recent-label').getAttribute('for'), 'filter-recent');
         const help = document.getElementById('filter-recent-help');
@@ -141,7 +141,7 @@ module.exports = function(data, reportHTML) {
             assert.equal(hours().getAttribute('aria-invalid'), 'true', value);
             assert.equal(error().textContent, 'Enter a whole number of hours (1 or more). Using 1 hour.', value);
             assert.equal(counts(), 'Jobs: 3/3, Failures: 2/2', value);
-            assert.equal(name(), 'Last ' + value + ' hour', value);
+            assert.equal(name(), 'Last 1 hour', value);
         }
         edit('025');
         assert.equal(hours().getAttribute('aria-invalid'), 'false');
