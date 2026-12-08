@@ -148,6 +148,10 @@ _DEFAULT_RELEASE_WEEKDAY = 1  # unknown streams follow the earliest group
 _TERMINAL_JOB_STATUSES = {"SUCCESS", "FAILURE", "ABORTED", "ERROR"}
 _MUTATING_CI_ACTIONS = {"create-pr", "trigger", "download", "upload",
                         "complete", "refresh-cache"}
+# Seconds between retries of a CI status query that itself failed (e.g.
+# expired credentials): short, unlike the job-poll interval, so a dead
+# query is diagnosed within minutes instead of an hour of poll sleeps.
+_QUERY_FAILURE_BACKOFF = 60
 
 # --- Concurrency -----------------------------------------------------------
 # Auto mode (--max-workers 0) gives each active version its own worker,
@@ -601,14 +605,24 @@ def run_ci(action, version, execute, timeout=None, jobs=None):
         return rc, None
 
 
-def wait_for_ci(version, poll_interval, timeout):
+def wait_for_ci(version, poll_interval, timeout, max_query_failures=3):
     """Poll CI job statuses until every job is terminal or ``timeout`` hits.
 
     Returns the status JSON when all jobs finished, else None (the caller
     resumes waiting on its next run — job state is re-derived, so nothing
     is lost by giving up mid-wait).
+
+    A failed status query is not evidence that jobs are still running:
+    from the return code alone, an expired token reads the same as a
+    pending job. After ``max_query_failures`` consecutive query failures
+    the wait gives up for this run (the next run re-derives job state
+    and resumes) instead of sleeping away the whole budget on a poll
+    that cannot succeed. Failed queries retry on a short backoff rather
+    than the job-poll interval, so a persistent failure is detected in
+    minutes, not after hours of poll sleeps.
     """
     deadline = time.monotonic() + timeout
+    failures = 0
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -617,7 +631,25 @@ def wait_for_ci(version, poll_interval, timeout):
         # cannot outlive it.
         rc, status_json = run_ci("status", version, execute=False,
                                  timeout=max(remaining, 1))
-        if rc == 0 and job_statuses_all_terminal(status_json):
+        if rc != 0:
+            failures += 1
+            # The action reports its error as JSON on stdout (e.g.
+            # "gh pr list failed: ..."); surface it, never discard it.
+            reason = (status_json or {}).get("message") or "unknown error"
+            logger.warning("%s: CI status query failed (%d in a row): %s",
+                           version, failures, reason)
+            if failures >= max_query_failures:
+                logger.warning("%s: CI status query keeps failing; "
+                               "stopping this run's wait — the next run "
+                               "re-derives job state and resumes", version)
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            time.sleep(min(_QUERY_FAILURE_BACKOFF, remaining))
+            continue
+        failures = 0
+        if job_statuses_all_terminal(status_json):
             return status_json
         remaining = deadline - time.monotonic()
         if remaining <= 0:

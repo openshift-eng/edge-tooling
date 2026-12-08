@@ -10,7 +10,7 @@ import os
 import unittest
 from datetime import date, datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -405,6 +405,44 @@ class TestWaitForCi(unittest.TestCase):
             self.assertIsNone(wait_for_ci("4.21.8", 1200, 60))
         mock_sleep.assert_called_once_with(60)
         mock_ci.assert_called_once()
+
+    def test_gives_up_after_consecutive_query_failures(self):
+        # A failing status query (e.g. expired token) is not a pending
+        # job: after the third consecutive failure the wait stops for
+        # this run instead of sleeping away the whole budget. Failed
+        # queries back off on the short retry interval, not the poll
+        # interval.
+        failing = (1, {"action": "error",
+                       "message": "gh pr list failed: bad credentials"})
+        with patch("zstream_executor.run_ci",
+                   return_value=failing) as mock_ci, \
+             patch("zstream_executor.time.sleep") as mock_sleep:
+            self.assertIsNone(wait_for_ci("4.21.8", 300, 600))
+        self.assertEqual(mock_ci.call_count, 3)
+        mock_sleep.assert_has_calls([call(60), call(60)])
+
+    def test_transient_query_failure_does_not_abort(self):
+        # Fewer than the limit of consecutive failures: the wait
+        # continues and still returns once the jobs are terminal.
+        failing = (1, {"action": "error", "message": "transient"})
+        success = (0, {"jobs": [{"status": "SUCCESS"}]})
+        with patch("zstream_executor.run_ci",
+                   side_effect=[failing, failing, success]), \
+             patch("zstream_executor.time.sleep"):
+            out = wait_for_ci("4.21.8", 300, 600)
+        self.assertEqual(out, {"jobs": [{"status": "SUCCESS"}]})
+
+    def test_failure_streak_resets_on_success(self):
+        # Two failures, a success, then terminal on the next poll: the
+        # consecutive-failure counter must reset, not accumulate.
+        failing = (1, {"action": "error", "message": "transient"})
+        pending = (0, {"jobs": [{"status": "PENDING"}]})
+        success = (0, {"jobs": [{"status": "SUCCESS"}]})
+        with patch("zstream_executor.run_ci",
+                   side_effect=[failing, failing, pending, success]), \
+             patch("zstream_executor.time.sleep"):
+            out = wait_for_ci("4.21.8", 300, 600)
+        self.assertEqual(out, {"jobs": [{"status": "SUCCESS"}]})
 
 
 class TestDeriveDurableRecords(unittest.TestCase):
