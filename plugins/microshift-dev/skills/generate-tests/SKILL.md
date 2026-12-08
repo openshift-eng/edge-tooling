@@ -71,7 +71,7 @@ Walk the ticket's context **top-down**, not just its direct links:
   from "pre-work" — no stories yet, implementation just starting). If the
   code hasn't moved in months and the only PR activity is CI stale-markers
   and rebase bots, surface that to the user ("this feature appears dormant
-  — last code pushed <date>") and ask whether to proceed before generating
+  — last code pushed `<date>`") and ask whether to proceed before generating
   test cases for it
 - **Check `openshift-eng/edge-context`**: search it (local clone or `gh`
   search) for the ticket key and feature name; read any test plans, decision
@@ -225,6 +225,7 @@ key) to find cross-epic implementing stories and PRs.
 **No-scenarios completion**: two distinct outcomes both skip Steps 4
 and 5 (no branch, no test files, no validation) and complete the Step 6
 summary with the coverage map —
+
 - **coverage complete**: the gap analysis found no missing scenarios —
   the run is a clean success
 - **all gaps untestable or blocked**: gaps exist, but every candidate
@@ -362,7 +363,7 @@ that validation then corrects.
 
 **Output to user**:
 
-- Branch created: test-<TICKET-ID>-YYYYMMDD
+- Branch created: `test-<TICKET-ID>-YYYYMMDD`
 - Repository: `<user-provided-target-repo-path>`
 - Current branch: \[branch name\]
 - Test file(s) created (paths, with test count)
