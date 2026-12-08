@@ -103,13 +103,13 @@ module.exports = async function runRegexTests(harness) {
         assert.deepEqual(exported.issues.map(entry => entry.title), ['add capability']);
         document.getElementById('export-csv').click();
         assert(downloads.at(-1).content.includes('add capability'));
-        const today = document.getElementById('filter-today');
-        today.checked = true; today.dispatch('change');
+        const recent = document.getElementById('filter-recent');
+        recent.checked = true; recent.dispatch('change');
         assert(invalid()); assert(visibleJobUrls().length < retainedUrls.length);
         document.getElementById('button-pull-requests').click();
         assert.equal(counts(), 'Failures: 0/1'); assert(invalid());
         document.getElementById('button-periodics').click();
-        today.checked = false; today.dispatch('change');
+        recent.checked = false; recent.dispatch('change');
         assert.equal(counts(), retained);
         assert.equal(workers.length, invalidWorkers);
         await regex('^remove capability$'); assert(!invalid());
@@ -121,11 +121,11 @@ module.exports = async function runRegexTests(harness) {
         document.getElementById('button-bugs').click(); assert.equal(counts(), '');
         document.getElementById('button-periodics').click();
         await regex('^legacy-job$'); assert.equal(visibleJobUrls().length, 1);
-        today.checked = true; today.dispatch('change');
+        recent.checked = true; recent.dispatch('change');
         assert.equal(visible('#tab-periodics .issue-row').length, 0);
         assert.equal(visibleJobUrls().length, 0);
         assert(counts().startsWith('Jobs: 0/')); assert(counts().includes('Failures: 0/'));
-        today.checked = false; today.dispatch('change');
+        recent.checked = false; recent.dispatch('change');
         query(''); assert.equal(counts(), baseline); assert(!invalid());
         await regex('add|remove');
         assert.equal(visible('#tab-periodics .issue-row').length, 2);
@@ -161,7 +161,7 @@ module.exports = async function runRegexTests(harness) {
         assert(workers.every(worker => worker.terminated)); assert.equal(blobs.size, 0);
         assert(workers.every(worker => worker.payload.texts.every(text => !['SEVERITY_ONLY', 'BUG_ONLY', 'REMEDIATION_ONLY'].includes(text))));
         query('');
-        console.log('PASS isolated regex regressions: regex-only initial matching, escaped punctuation, field anchors/alternation/classes, allowed fields, invalid/recovery/export, Today/tabs/counters, reset, real worker timeout/heartbeat, one compilation and stale-response rejection');
+        console.log('PASS isolated regex regressions: regex-only initial matching, escaped punctuation, field anchors/alternation/classes, allowed fields, invalid/recovery/export, Last N hours/tabs/counters, reset, real worker timeout/heartbeat, one compilation and stale-response rejection');
     } finally {
         workers.forEach(worker => worker.terminate());
     }

@@ -22,10 +22,10 @@ function suppliedFinishedLabel(value) {
     return Number.isFinite(date.getTime()) ? date.toISOString().replace('T', ' ').slice(0, 16) : '';
 }
 
-module.exports = function(data, today, release) {
+module.exports = function(data, reportDay, release) {
     const sourceISO = '2026-10-15T01:21:52Z';
     const epoch = Date.parse(sourceISO) / 1000;
-    const yesterday = new Date(Date.parse(today) - 86400000).toISOString().slice(0, 10);
+    const yesterday = new Date(Date.parse(reportDay) - 86400000).toISOString().slice(0, 10);
     const fixtures = [
         [sourceISO, sourceISO], [epoch, sourceISO], [String(epoch), sourceISO],
         [0, '1970-01-01T00:00:00Z'], ['0', '1970-01-01T00:00:00Z'],
@@ -33,10 +33,10 @@ module.exports = function(data, today, release) {
         ['', ''], [null, ''], [undefined, ''], ['not-a-date', ''],
         ['2026junk', ''], ['2026-13-15T01:21:52Z', ''], ['2026-02-30T01:21:52Z', ''],
         ['2026-10-15T01:21:52', ''], [Infinity, ''], [1e30, ''], [true, ''], [{}, ''],
-        [today + 'T00:00:01Z', today + 'T00:00:01Z'],
-        [Date.parse(today + 'T00:00:02Z') / 1000, today + 'T00:00:02Z'],
-        [today + 'T00:30:00+02:00', yesterday + 'T22:30:00Z'],
-        [yesterday + 'T23:30:00-02:00', today + 'T01:30:00Z'],
+        [reportDay + 'T00:00:01Z', reportDay + 'T00:00:01Z'],
+        [Date.parse(reportDay + 'T00:00:02Z') / 1000, reportDay + 'T00:00:02Z'],
+        [reportDay + 'T00:30:00+02:00', yesterday + 'T22:30:00Z'],
+        [yesterday + 'T23:30:00-02:00', reportDay + 'T01:30:00Z'],
     ].map(([finished, iso], index) => ({job: 'timestamp-' + index, url: 'https://example.invalid/time-' + index,
         status: 'success', duration: 60, finished, iso}));
     fixtures.forEach(job => assert.equal(suppliedFinishedLabel(job.finished),
@@ -74,13 +74,19 @@ module.exports = function(data, today, release) {
             });
             console.log('PASS supplied Finished timestamps: ' + suppliedRows.length + ' actual job rows');
         }
-        const todayToggle = document.getElementById('filter-today');
-        todayToggle.checked = true; todayToggle.dispatch('change');
-        const expectedToday = fixtures.filter(job => job.iso.startsWith(today));
+        // Last 24 hours before generation: both reportDay times and the run that finished the
+        // evening before, across UTC midnight.
+        const recentToggle = document.getElementById('filter-recent');
+        recentToggle.checked = true; recentToggle.dispatch('change');
+        const generated = Date.parse(data.generated_at);
+        const expectedRecent = fixtures.filter(job => job.iso &&
+            Date.parse(job.iso) >= generated - 24 * 3600000 && Date.parse(job.iso) <= generated);
+        assert.deepEqual(expectedRecent.map(job => job.iso).sort(),
+            [yesterday + 'T22:30:00Z', reportDay + 'T00:00:01Z', reportDay + 'T00:00:02Z', reportDay + 'T01:30:00Z']);
         const visible = () => rows().filter(row => row.style.display !== 'none');
-        assert.deepEqual(visible().map(row => row.reportJob.job).sort(), expectedToday.map(job => job.job).sort());
+        assert.deepEqual(visible().map(row => row.reportJob.job).sort(), expectedRecent.map(job => job.job).sort());
         const toc = document.querySelector('.toc-status[data-release="timestamps"]');
-        assert(toc.textContent.includes(`${expectedToday.length}/${expectedToday.length} passed (100%)`));
+        assert(toc.textContent.includes(`${expectedRecent.length}/${expectedRecent.length} passed (100%)`));
         const input = document.getElementById('report-filter');
         input.value = '^timestamp-18$'; input.dispatch('input');
         const deadline = Date.now() + 5000;
@@ -89,11 +95,11 @@ module.exports = function(data, today, release) {
             await new Promise(resolve => setTimeout(resolve, 5));
         }
         assert.equal(visible().length, 1);
-        assert.equal(document.getElementById('filter-count').textContent, 'Jobs: 1/' + expectedToday.length + ', Failures: 0/0');
+        assert.equal(document.getElementById('filter-count').textContent, 'Jobs: 1/' + expectedRecent.length + ', Failures: 0/0');
         input.value = ''; input.dispatch('input');
-        assert.equal(visible().length, expectedToday.length);
-        todayToggle.checked = false; todayToggle.dispatch('change');
+        assert.equal(visible().length, expectedRecent.length);
+        recentToggle.checked = false; recentToggle.dispatch('change');
         assert.equal(visible().length, fixtures.length);
-        console.log('PASS Finished regressions: ISO/epoch seconds/zero/invalid, UTC boundaries, full-precision initial/click sorting, Today/regex/reset and TOC counts');
+        console.log('PASS Finished regressions: ISO/epoch seconds/zero/invalid, UTC boundaries, full-precision initial/click sorting, Last N hours across midnight/regex/reset and TOC counts');
     };
 };

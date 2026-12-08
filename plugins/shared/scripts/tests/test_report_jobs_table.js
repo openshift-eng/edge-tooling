@@ -3,7 +3,7 @@ const vm = require('node:vm');
 
 // Loads REPORT_DATA from a generated report into the harness data before rendering,
 // then records the All Jobs tables (duration cells, pass summary, visible rows) while
-// the Today only toggle and the search query change, and the row order after clicking
+// the Last N hours toggle and the search query change, and the row order after clicking
 // each column header twice (ascending and descending).
 module.exports = function(data, reportHTML, searchQuery) {
     const sandbox = {window: {}};
@@ -24,8 +24,8 @@ module.exports = function(data, reportHTML, searchQuery) {
                 }];
             }));
         }
-        const toggle = document.getElementById('filter-today');
-        function today(checked) {
+        const toggle = document.getElementById('filter-recent');
+        function recent(checked) {
             toggle.checked = checked;
             toggle.dispatch('change');
         }
@@ -43,8 +43,8 @@ module.exports = function(data, reportHTML, searchQuery) {
             section(version).querySelectorAll('.job-row').map(row => [row.reportJob.job, row.cells[3].textContent])));
         const states = {initial: observe()};
         for (const [name, change] of [
-            ['today', () => today(true)], ['reset', () => today(false)], ['todayAgain', () => today(true)],
-            ['todaySearch', () => search(searchQuery)], ['search', () => today(false)], ['cleared', () => search('')],
+            ['recent', () => recent(true)], ['reset', () => recent(false)], ['recentAgain', () => recent(true)],
+            ['recentSearch', () => search(searchQuery)], ['search', () => recent(false)], ['cleared', () => search('')],
         ]) {
             await change();
             states[name] = observe();
@@ -63,13 +63,13 @@ module.exports = function(data, reportHTML, searchQuery) {
             });
             return [version, clicks];
         }));
-        today(true);
-        states.sortedToday = observe();
-        today(false);
+        recent(true);
+        states.sortedRecent = observe();
+        recent(false);
         states.sortedReset = observe();
         console.log('JOBS TABLE ' + JSON.stringify({durations, states, sorts}));
         assert(!document.getElementById('tab-periodics').textContent.includes('NaN'));
         const headers = section(versions[0]).querySelectorAll('.jobs-table th').length;
-        console.log(`PASS All Jobs table: ${Object.keys(durations).length} duration cells, ${Object.keys(states).length} Today/search states, ${headers} headers sorted both ways`);
+        console.log(`PASS All Jobs table: ${Object.keys(durations).length} duration cells, ${Object.keys(states).length} Last N hours/search states, ${headers} headers sorted both ways`);
     };
 };
