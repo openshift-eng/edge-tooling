@@ -201,9 +201,11 @@ class TestGetPrCheckStatuses(unittest.TestCase):
 class TestFetchAllJobStatusesOverride(unittest.TestCase):
     """Verify that GitHub check statuses override stale GCS results."""
 
+    @mock.patch("lib.prow.count_build_attempts", return_value=1)
     @mock.patch("lib.prow.get_pr_check_statuses")
     @mock.patch("lib.prow.get_latest_build")
-    def test_in_progress_overrides_stale_success(self, mock_build, mock_checks):
+    def test_in_progress_overrides_stale_success(
+            self, mock_build, mock_checks, mock_attempts):
         mock_build.return_value = {
             "job": "pull-ci-openshift-microshift-release-4.22-e2e-aws-tests-release",
             "status": "SUCCESS",
@@ -223,9 +225,11 @@ class TestFetchAllJobStatusesOverride(unittest.TestCase):
         release_status = next(s for s in statuses if s["short_name"] == "e2e-aws-tests-release")
         self.assertEqual(release_status["status"], "PENDING")
 
+    @mock.patch("lib.prow.count_build_attempts", return_value=1)
     @mock.patch("lib.prow.get_pr_check_statuses")
     @mock.patch("lib.prow.get_latest_build")
-    def test_completed_does_not_override(self, mock_build, mock_checks):
+    def test_completed_does_not_override(
+            self, mock_build, mock_checks, mock_attempts):
         mock_build.return_value = {
             "job": "pull-ci-openshift-microshift-release-4.22-e2e-aws-tests-release",
             "status": "SUCCESS",

@@ -251,7 +251,10 @@ def count_build_attempts(pr_number, full_job_name):
            f"{full_job_name}/&delimiter=/")
     try:
         resp = _http_get(url)
-    except requests.RequestException:
+    except Exception:
+        # Best-effort metadata: a transport error (including exotic
+        # ones requests does not wrap, like test environments blocking
+        # sockets) must never break the status fetch itself.
         return 0
     if resp is None or resp.status_code != 200:
         return 0
