@@ -295,13 +295,35 @@ class TestCheckUpload(unittest.TestCase):
     @mock.patch.object(prow_testing.shutil, "which", return_value="/mock/aws")
     @mock.patch.object(prow_testing.subprocess, "run")
     def test_object_missing(self, mock_run, _which):
-        # A missing object is a valid query result, not an error.
-        mock_run.return_value = mock.Mock(returncode=254)
+        # A confirmed 404 is a valid query result, not an error.
+        mock_run.return_value = mock.Mock(
+            returncode=254,
+            stderr="An error occurred (404) when calling the HeadObject "
+                   "operation: Not Found")
         output = io.StringIO()
         with mock.patch("sys.stdout", output):
             prow_testing.cmd_check_upload(
                 argparse.Namespace(version="4.21.8"))
         self.assertFalse(json.loads(output.getvalue())["exists"])
+
+    @mock.patch.object(prow_testing.shutil, "which", return_value="/mock/aws")
+    @mock.patch.object(prow_testing.subprocess, "run")
+    def test_lookup_failure_is_not_a_miss(self, mock_run, _which):
+        # Access denied / expired credentials leave the question
+        # unanswered: reporting exists=false would send the caller into
+        # a redundant multi-GB re-upload.
+        mock_run.return_value = mock.Mock(
+            returncode=254,
+            stderr="An error occurred (403) when calling the HeadObject "
+                   "operation: Forbidden")
+        output = io.StringIO()
+        with mock.patch("sys.stdout", output):
+            with self.assertRaises(SystemExit):
+                prow_testing.cmd_check_upload(
+                    argparse.Namespace(version="4.21.8"))
+        data = json.loads(output.getvalue())
+        self.assertEqual(data["status"], "error")
+        self.assertNotIn("exists", data)
 
     @mock.patch.object(prow_testing.shutil, "which", return_value=None)
     @mock.patch.object(prow_testing.subprocess, "run")
@@ -314,10 +336,59 @@ class TestCheckUpload(unittest.TestCase):
         mock_run.assert_not_called()
 
 
+class TestFailureRecordTrust(unittest.TestCase):
+    """The failure record is only what release automation wrote."""
+
+    def _has_record(self, comments):
+        with mock.patch.object(prow_testing, "_pr_comments",
+                               return_value=comments), \
+             mock.patch.object(prow_testing.git_ops, "gh_identity",
+                               return_value=("bot", None)):
+            return prow_testing._pr_has_failure_record(7870)
+
+    def _comment(self, login, body):
+        return {"author": {"login": login}, "body": body}
+
+    def test_bot_marker_counts(self):
+        self.assertTrue(self._has_record([
+            self._comment("microshift-rebase-script[bot]",
+                          prow.FAILURE_MARKER + " — boom")]))
+
+    def test_human_marker_does_not_count(self):
+        # A human pasting the marker must not strand a release in a
+        # terminal failed state.
+        self.assertFalse(self._has_record([
+            self._comment("some-user", prow.FAILURE_MARKER + " — boom")]))
+
+    def test_no_marker(self):
+        self.assertFalse(self._has_record([
+            self._comment("microshift-rebase-script[bot]", "/test all")]))
+
+    def test_unreadable_lookup_is_unknown(self):
+        # None, not False: an unreadable comment list is not evidence
+        # that no record exists.
+        self.assertIsNone(self._has_record(None))
+
+
 class TestRecordFailure(unittest.TestCase):
     def setUp(self):
         self.pr = {"number": 7870, "title": "t", "url": "u",
                    "headRefName": "h"}
+
+    @mock.patch.object(prow_testing, "_pr_has_failure_record",
+                       return_value=None)
+    @mock.patch.object(prow_testing, "_require_pr")
+    @mock.patch.object(prow_testing.subprocess, "run")
+    def test_unreadable_record_errors_instead_of_duplicating(
+            self, mock_run, mock_req, _has):
+        mock_req.return_value = self.pr
+        output = io.StringIO()
+        with mock.patch("sys.stdout", output):
+            with self.assertRaises(SystemExit):
+                prow_testing.cmd_record_failure(argparse.Namespace(
+                    version="4.21.8", execute=True, message="boom"))
+        mock_run.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue())["status"], "error")
 
     @mock.patch.object(prow_testing, "_pr_has_failure_record",
                        return_value=False)

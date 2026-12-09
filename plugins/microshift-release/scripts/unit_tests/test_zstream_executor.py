@@ -24,7 +24,7 @@ from zstream_executor import (  # noqa: E402
     post_marker, derive_durable_records, release_weekday,
     scenario_failure_details, supported_stream, unretried_failed_jobs,
     wait_for_ci, worker_count,
-    _DEADLINE_MARKER, _FAILED_MARKER, _UPLOADED_MARKER,
+    _DEADLINE_MARKER, _FAILED_MARKER, _QUERY_FAILED, _UPLOADED_MARKER,
 )
 
 _IST = ZoneInfo("Asia/Kolkata")
@@ -444,15 +444,22 @@ class TestWaitForCi(unittest.TestCase):
         # job: after the third consecutive failure the wait stops for
         # this run instead of sleeping away the whole budget. Failed
         # queries back off on the short retry interval, not the poll
-        # interval.
+        # interval, and the outcome is distinguishable from a genuine
+        # budget timeout.
         failing = (1, {"action": "error",
                        "message": "gh pr list failed: bad credentials"})
         with patch("zstream_executor.run_ci",
                    return_value=failing) as mock_ci, \
              patch("zstream_executor.time.sleep") as mock_sleep:
-            self.assertIsNone(wait_for_ci("4.21.8", 300, 600))
+            self.assertIs(wait_for_ci("4.21.8", 300, 600), _QUERY_FAILED)
         self.assertEqual(mock_ci.call_count, 3)
         mock_sleep.assert_has_calls([call(60), call(60)])
+
+    def test_timeout_is_distinct_from_query_failure(self):
+        pending = (0, {"jobs": [{"status": "PENDING"}]})
+        with patch("zstream_executor.run_ci", return_value=pending), \
+             patch("zstream_executor.time.sleep"):
+            self.assertIsNone(wait_for_ci("4.21.8", 300, 0))
 
     def test_transient_query_failure_does_not_abort(self):
         # Fewer than the limit of consecutive failures: the wait
@@ -466,13 +473,16 @@ class TestWaitForCi(unittest.TestCase):
         self.assertEqual(out, {"jobs": [{"status": "SUCCESS"}]})
 
     def test_failure_streak_resets_on_success(self):
-        # Two failures, a success, then terminal on the next poll: the
-        # consecutive-failure counter must reset, not accumulate.
+        # Four failures in total, but never three in a row: the
+        # successful poll in the middle must reset the counter. Without
+        # the reset the fourth failure would trip the limit and the
+        # wait would abort instead of returning the terminal status.
         failing = (1, {"action": "error", "message": "transient"})
         pending = (0, {"jobs": [{"status": "PENDING"}]})
         success = (0, {"jobs": [{"status": "SUCCESS"}]})
         with patch("zstream_executor.run_ci",
-                   side_effect=[failing, failing, pending, success]), \
+                   side_effect=[failing, failing, pending,
+                                failing, failing, success]), \
              patch("zstream_executor.time.sleep"):
             out = wait_for_ci("4.21.8", 300, 600)
         self.assertEqual(out, {"jobs": [{"status": "SUCCESS"}]})
@@ -531,7 +541,10 @@ class TestPostMarker(unittest.TestCase):
         mock_add.return_value = True
         self.assertTrue(
             post_marker(self._entry(), _FAILED_MARKER, "the message"))
-        mock_add.assert_called_once_with("USHIFT-7661", "the message")
+        # The body carries the marker prefix: that is what makes it a
+        # record derive_durable_records can read back.
+        mock_add.assert_called_once_with(
+            "USHIFT-7661", f"{_FAILED_MARKER}\nthe message")
 
     @patch("zstream_executor.jira_client.add_comment")
     @patch("zstream_executor.jira_client.get_issue_comments")
@@ -561,6 +574,35 @@ class TestPostMarker(unittest.TestCase):
     def test_missing_ticket_key_blocks(self):
         self.assertFalse(
             post_marker({"ushift_key": None}, _FAILED_MARKER, "m"))
+
+    @patch("zstream_executor.jira_client.add_comment")
+    @patch("zstream_executor.jira_client.get_issue_comments")
+    def test_written_comment_is_recognized_as_a_record(self, mock_get,
+                                                       mock_add):
+        # The round trip that makes the record durable: what
+        # post_marker writes must be what derive_durable_records reads
+        # back. A body that does not start with the marker is not a
+        # record, and every later run would repeat the action.
+        mock_get.return_value = []
+        mock_add.return_value = True
+        handover = "MicroShift 4.21.8: builds are still not available."
+        self.assertTrue(
+            post_marker(self._entry(), _DEADLINE_MARKER, handover))
+        posted_body = mock_add.call_args[0][1]
+        self.assertTrue(posted_body.startswith(_DEADLINE_MARKER))
+        self.assertIn(handover, posted_body)
+        self.assertTrue(
+            derive_durable_records([posted_body])["needs_human"])
+
+    @patch("zstream_executor.jira_client.add_comment")
+    @patch("zstream_executor.jira_client.get_issue_comments")
+    def test_already_prefixed_text_is_not_double_prefixed(self, mock_get,
+                                                          mock_add):
+        mock_get.return_value = []
+        mock_add.return_value = True
+        text = f"{_UPLOADED_MARKER} — https://example.invalid/x.tar.gz"
+        post_marker(self._entry(), _UPLOADED_MARKER, text)
+        self.assertEqual(mock_add.call_args[0][1], text)
 
 
 class TestNewEntry(unittest.TestCase):

@@ -605,21 +605,35 @@ def _pr_comments(pr_number):
             for c in data if isinstance(c, dict)]
 
 
+def _is_trusted_author(comment, trusted_login=None):
+    """True when a comment was authored by release automation.
+
+    Trusted identities are GitHub App bots (login ending in ``[bot]``)
+    and the given trusted login (the current user). Every durable
+    record read from PR comments uses this rule, so a human's comment
+    can never stand in for one the pipeline wrote.
+    """
+    author = (comment.get("author") or {}).get("login", "")
+    return bool(author) and (
+        author.endswith("[bot]") or author == trusted_login)
+
+
+def _trusted_login():
+    """The current user's login when gh runs as a user, else None."""
+    identity, detail = git_ops.gh_identity()
+    return detail if identity == "user" else None
+
+
 def _has_trusted_completion_record(comments, version, trusted_login=None):
     """True when a completion-marker comment has a trusted author.
 
-    Trusted identities are GitHub App bots (login ending in ``[bot]``)
-    and the given trusted login (the current user). A matching comment
-    from any other author must not mark a release completed.
+    A matching comment from any other author must not mark a release
+    completed.
     """
     marker = f"Automated release testing for {version} completed"
-    for comment in comments:
-        author = (comment.get("author") or {}).get("login", "")
-        trusted = author.endswith("[bot]") or (
-            trusted_login and author == trusted_login)
-        if marker in (comment.get("body") or "") and trusted:
-            return True
-    return False
+    return any(marker in (c.get("body") or "")
+               and _is_trusted_author(c, trusted_login)
+               for c in comments)
 
 
 def _completed_release_pr(pr_title, version, trusted_login=None):
@@ -736,8 +750,7 @@ def cmd_create_pr(args):
 
     head_branch = f"release-testing-{v['version']}"
 
-    identity, detail = git_ops.gh_identity()
-    gh_username = detail if identity == "user" else None
+    gh_username = _trusted_login()
 
     record_status, record = _completed_release_pr(
         v["pr_title"], v["version"], trusted_login=gh_username)
@@ -1142,8 +1155,7 @@ def cmd_complete(args):
         # it would be recreated by a stateless create-pr.
         closed = prow.find_release_testing_pr(v["pr_title"], state="closed")
         if closed and not isinstance(closed, list):
-            identity, detail = git_ops.gh_identity()
-            trusted_login = detail if identity == "user" else None
+            trusted_login = _trusted_login()
             comments = _pr_comments(closed["number"])
             has_record = comments is not None and _has_trusted_completion_record(
                 comments, v["version"], trusted_login)
@@ -1535,6 +1547,17 @@ def _results_s3_location(version):
     return bucket, key, s3_dest, public_url
 
 
+def _s3_key_absent(stderr):
+    """True when an aws s3api failure means the key is confirmed absent.
+
+    Mirrors ``_cache_last_marker``: only a not-found response proves
+    absence; any other failure (access denied, expired credentials,
+    network) leaves the question unanswered.
+    """
+    err = (stderr or "").lower()
+    return ("404" in err or "not found" in err or "nosuchkey" in err)
+
+
 def cmd_check_upload(args):
     """Check whether the release-testing results archive exists in S3.
 
@@ -1557,6 +1580,18 @@ def cmd_check_upload(args):
         ["aws", "s3api", "head-object", "--bucket", bucket, "--key", key],
         capture_output=True, text=True,
     )
+    if head.returncode != 0 and not _s3_key_absent(head.stderr):
+        # An unavailable lookup is not a confirmed miss: reporting it as
+        # "not uploaded" would send the caller into a redundant multi-GB
+        # download and re-upload.
+        print(json.dumps({
+            "action": "check-upload",
+            "status": "error",
+            "version": v["version"],
+            "message": ("could not determine whether the results archive "
+                        f"exists: {head.stderr.strip()[-200:]}"),
+        }))
+        sys.exit(1)
     print(json.dumps({
         "action": "check-upload",
         "version": v["version"],
@@ -1587,7 +1622,17 @@ def cmd_record_failure(args):
         }))
         return
 
-    if _pr_has_failure_record(pr["number"]):
+    existing = _pr_has_failure_record(pr["number"])
+    if existing is None:
+        # Unresolved: posting now could duplicate a record already there.
+        print(json.dumps({
+            "action": "record-failure",
+            "status": "error",
+            "message": (f"could not read comments on PR #{pr['number']} "
+                        "to check for an existing failure record"),
+        }))
+        sys.exit(1)
+    if existing:
         print(json.dumps({
             "action": "record-failure", "status": "exists", "pr": pr,
         }))
@@ -1612,11 +1657,19 @@ def cmd_record_failure(args):
 
 
 def _pr_has_failure_record(pr_number):
-    """True when the PR carries the TEST FAILED marker comment."""
+    """Whether the PR carries a trusted TEST FAILED marker comment.
+
+    Returns True / False, or None when the lookup itself failed — an
+    unreadable comment list is not evidence that no record exists, and
+    treating it as False would let a later run re-record and re-notify
+    a failure that was already reported.
+    """
     comments = _pr_comments(pr_number)
-    if not comments:
-        return False
+    if comments is None:
+        return None
+    trusted = _trusted_login()
     return any((c.get("body") or "").startswith(prow.FAILURE_MARKER)
+               and _is_trusted_author(c, trusted)
                for c in comments)
 
 

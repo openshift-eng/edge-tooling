@@ -159,6 +159,11 @@ _MUTATING_CI_ACTIONS = {"create-pr", "trigger", "download", "upload",
 # expired credentials): short, unlike the job-poll interval, so a dead
 # query is diagnosed within minutes instead of an hour of poll sleeps.
 _QUERY_FAILURE_BACKOFF = 60
+# Returned by wait_for_ci when the status query itself kept failing, as
+# opposed to the jobs genuinely outliving the wait budget: the two need
+# different messages, since one points at credentials or GCS and the
+# other at slow CI.
+_QUERY_FAILED = object()
 
 # --- Concurrency -----------------------------------------------------------
 # Auto mode (--max-workers 0) gives each active version its own worker,
@@ -467,7 +472,11 @@ def post_marker(entry, marker, text):
         return False
     if any(c.get("body", "").startswith(marker) for c in comments):
         return True
-    return jira_client.add_comment(key, text)
+    # The posted body must start with the marker: that prefix is what
+    # derive_durable_records matches on, so a body without it is not a
+    # record at all and every later run would repeat the action.
+    body = text if text.startswith(marker) else f"{marker}\n{text}"
+    return jira_client.add_comment(key, body)
 
 
 # ---------------------------------------------------------------------------
@@ -669,7 +678,7 @@ def wait_for_ci(version, poll_interval, timeout, max_query_failures=3):
                 logger.warning("%s: CI status query keeps failing; "
                                "stopping this run's wait — the next run "
                                "re-derives job state and resumes", version)
-                return None
+                return _QUERY_FAILED
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
@@ -853,10 +862,22 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
                 f"Tracking: {entry['ushift_key']}"
                 + (f" / {entry['art_key']}" if entry.get("art_key") else "")
                 + ". Please take action — pipeline will not act further.")
-            if not post_marker(entry, _DEADLINE_MARKER, handover):
-                logger.warning("%s: handover not recorded on the tracking "
-                               "ticket; retrying on the next run", version)
+            if not execute:
+                # Plan-only runs must not write to Jira: the marker is a
+                # mutating, externally-visible action like any other.
+                logger.info("%s: deadline reached; would hand over "
+                            "(plan only): %s", version, handover)
                 return
+            if not post_marker(entry, _DEADLINE_MARKER, handover):
+                # The durable record could not be written (e.g. the Jira
+                # account cannot comment on the tracking ticket). Stalling
+                # here would hide a breached deadline from everyone, so
+                # deliver the handover anyway and warn that a stateless
+                # run may repeat it.
+                logger.warning("%s: deadline handover not recorded on the "
+                               "tracking ticket; delivering it anyway — "
+                               "later runs may repeat it until the record "
+                               "can be written", version)
             _deliver_or_queue(entry, "deadline", handover)
             entry["status"] = NEEDS_HUMAN
             record_event(entry, "deadline breached → NEEDS_HUMAN")
@@ -990,13 +1011,21 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
             # jobs that already ran — retrying confirmed failures is a
             # human decision, not the pipeline's.
             rc, pre_status = run_ci("status", version, execute)
-            if (pre_status or {}).get("failure_record"):
+            failure_record = (pre_status or {}).get("failure_record")
+            if failure_record:
                 # Durable terminal record: a TEST FAILED comment on the
                 # PR means a previous run declared failure after the
                 # retry — neither retrigger nor re-notify.
                 entry["status"] = FAILED
                 record_event(entry, "durable record: test failed "
                                     "(PR marker comment)")
+                return
+            if failure_record is None:
+                # The record could not be read (or the status call
+                # failed): an unknown terminal state must not be acted
+                # on — triggering here could resubmit a failed release.
+                logger.warning("%s: could not read the PR's failure "
+                               "record; retrying on the next run", version)
                 return
             prior_builds = any(
                 isinstance(j, dict) and j.get("build_id")
@@ -1068,6 +1097,18 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
                 return
             status_json = wait_for_ci(version, poll_interval,
                                       ci_deadline - time.monotonic())
+            if status_json is _QUERY_FAILED:
+                # Not a slow CI run: the status lookup itself failed
+                # repeatedly (credentials, GCS). Say so, rather than
+                # blaming jobs that may well have finished.
+                notify_once(
+                    entry, "error_ci_status_query",
+                    f"MicroShift {version}: could not read CI job status "
+                    f"(PR: {entry['pr_url']}) — check the gh/GCS "
+                    "credentials. Resuming on the next run.")
+                logger.warning("%s: CI status unreadable; resuming on the "
+                               "next run", version)
+                return
             if status_json is None:
                 notify_once(
                     entry, "error_ci_budget",
@@ -1197,7 +1238,15 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
             # run that finds it already present skips the multi-GB
             # re-download and re-upload entirely.
             rc, chk = run_ci("check-upload", version, execute=False)
-            if rc == 0 and (chk or {}).get("exists"):
+            if rc != 0:
+                # The lookup failed, so whether the archive is already
+                # in S3 is unknown: retry next run rather than repeating
+                # a multi-GB download and upload on a guess.
+                logger.warning("%s: could not determine whether the "
+                               "results are already uploaded; retrying "
+                               "on the next run", version)
+                return
+            if (chk or {}).get("exists"):
                 entry["s3_url"] = ((chk or {}).get("url")
                                    or entry.get("s3_url"))
                 entry["upload_done"] = True

@@ -421,13 +421,28 @@ the draft above, decided during implementation:
   dropped for v1 simplicity — retriggering is a human decision.
 - Notifications go to **#team-ocp-edge-notifications** (the Prow job's
   Slack reporter and the executor's webhooks use the same channel).
-- **Prow v1 is stateless per run** (fresh pod): the durable records are
-  Jira comment markers on the version's tracking ticket
-  (`[zstream-executor] TEST FAILED / DEADLINE HANDED OVER / RESULTS
-  UPLOADED`), derived at the start of every run, so a failed version is
-  never retriggered, a handed-over version never re-notifies, and a
-  completion retry does not repeat the upload; completion itself is the
-  closed PR carrying the completion comment.
+- **Prow v1 is stateless per run** (fresh pod): the durable records live
+  outside the pod and are derived at the start of every run, each on the
+  system that already owns the fact —
+  - *terminal test failure*: a `[zstream-executor] TEST FAILED` comment
+    on the release-testing PR, so a failed version is never retriggered
+    or re-notified. A first-attempt failure is **not** terminal: the CI
+    doctor (rebase-bot) retries failed jobs on open PRs daily, and the
+    retry ledger is each job's build-attempt count in GCS — two or more
+    attempts means the retry ran and failed too.
+  - *results uploaded*: the S3 results object itself, so a completion
+    retry never repeats the multi-GB download and upload.
+  - *deadline handover*: a `[zstream-executor] DEADLINE HANDED OVER`
+    marker comment on the Jira tracking ticket (no PR exists at that
+    point). This is the one remaining Jira write, and it needs the
+    pipeline's Jira account to hold comment permission on USHIFT; when
+    the record cannot be written the handover is still delivered, so a
+    breached deadline is never silently swallowed.
+  - *completion*: the closed PR carrying the completion comment.
+
+  Records read from PR comments count only when authored by release
+  automation (a `[bot]` login, or the current user when run by a human),
+  and an unreadable lookup is treated as unknown — never as "no record".
 - Credentials in Prow reuse the existing secret groups:
   `redhat-et/microshift-dev-access-keys` (Jira + AWS build-cache keys),
   `redhat-et/create-pr-credentials` (GitHub App), `ocp-edge/slack-webhooks`.

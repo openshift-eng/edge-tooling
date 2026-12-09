@@ -372,6 +372,25 @@ def fetch_all_job_statuses(pr_number, matched_jobs, minor):
 
     jobs_to_fetch = {short: full for short, full in matched_jobs.items() if full}
 
+    # Count attempts BEFORE reading status. A retry that starts between
+    # the two reads must not pair a fresh attempt count with the
+    # previous attempt's FAILURE — that combination reads as "failed
+    # after its retry" and would declare a false terminal failure while
+    # the retry is still running. Counting first can only under-count,
+    # which keeps the job "unretried" and waits: the safe direction.
+    attempts = {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        attempt_futures = {
+            pool.submit(count_build_attempts, pr_number, full): short
+            for short, full in jobs_to_fetch.items()
+        }
+        for future in as_completed(attempt_futures):
+            short = attempt_futures[future]
+            try:
+                attempts[short] = future.result()
+            except Exception:
+                attempts[short] = 0
+
     with ThreadPoolExecutor(max_workers=6) as pool:
         futures = {
             pool.submit(get_latest_build, pr_number, full): short
@@ -413,10 +432,7 @@ def fetch_all_job_statuses(pr_number, matched_jobs, minor):
         # Build-attempt count: the durable retry ledger (a failed job
         # with one attempt has not been retried; two or more means the
         # retry ran and failed too). Unmatched jobs never ran: zero.
-        entry["attempts"] = (
-            count_build_attempts(pr_number, entry["job"])
-            if entry.get("job") else 0
-        )
+        entry["attempts"] = attempts.get(short, 0) if entry.get("job") else 0
 
         ordered.append(entry)
 

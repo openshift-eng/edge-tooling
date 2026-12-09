@@ -161,58 +161,78 @@ def _adf_to_text(node):
                    for child in node.get("content") or [])
 
 
-def get_issue_comments(issue_key, max_results=100):
-    """Fetch an issue's comments as plain-text bodies.
+def get_issue_comments(issue_key, max_results=100, max_pages=20):
+    """Fetch all of an issue's comments as plain-text bodies.
 
     Comment bodies arrive in Atlassian Document Format on API v3; they
     are flattened to text for marker matching. Bodies that are already
     plain strings (older/other endpoints) pass through unchanged.
 
+    Every page is fetched: callers use the result to decide whether a
+    durable marker comment already exists, and a truncated list would
+    read as "no marker" on a busy ticket — re-posting the comment and
+    repeating the action it records. A fetch that cannot be completed
+    returns None (the caller's retry signal), never a partial list.
+
     Args:
         issue_key: e.g. "USHIFT-7661".
-        max_results: Page size; comments are requested newest first.
+        max_results: Page size.
+        max_pages: Safety cap on the number of pages fetched.
 
     Returns:
-        list[dict] with author/body/created keys, or None on failure.
+        list[dict] with author/body/created keys (oldest first), or
+        None on failure / incomplete pagination.
     """
     auth = _get_auth()
     if auth is None:
         return None
-    try:
-        resp = requests.get(
-            f"{_JIRA_API}/issue/{issue_key}/comment",
-            params={"maxResults": max_results, "orderBy": "-created"},
-            auth=auth, timeout=30,
-        )
-        if resp.status_code == 404:
-            logger.warning("Jira issue %s not found", issue_key)
-            return None
-        resp.raise_for_status()
-        data = resp.json()
-    except requests.RequestException as exc:
-        logger.warning("Jira comment fetch failed for %s: %s",
-                       issue_key, exc)
-        return None
-    except ValueError:
-        logger.warning("Jira comment fetch returned non-JSON for %s",
-                       issue_key)
-        return None
 
-    raw = data.get("comments") if isinstance(data, dict) else None
-    if not isinstance(raw, list):
-        return None
     comments = []
-    for comment in raw:
-        if not isinstance(comment, dict):
-            continue
-        body = comment.get("body")
-        text = body if isinstance(body, str) else _adf_to_text(body)
-        comments.append({
-            "author": (comment.get("author") or {}).get("displayName", ""),
-            "body": text,
-            "created": comment.get("created", ""),
-        })
-    return comments
+    start_at = 0
+    for _ in range(max_pages):
+        try:
+            resp = requests.get(
+                f"{_JIRA_API}/issue/{issue_key}/comment",
+                params={"maxResults": max_results, "startAt": start_at},
+                auth=auth, timeout=30,
+            )
+            if resp.status_code == 404:
+                logger.warning("Jira issue %s not found", issue_key)
+                return None
+            resp.raise_for_status()
+            data = resp.json()
+        except requests.RequestException as exc:
+            logger.warning("Jira comment fetch failed for %s: %s",
+                           issue_key, exc)
+            return None
+        except ValueError:
+            logger.warning("Jira comment fetch returned non-JSON for %s",
+                           issue_key)
+            return None
+
+        raw = data.get("comments") if isinstance(data, dict) else None
+        if not isinstance(raw, list):
+            return None
+        for comment in raw:
+            if not isinstance(comment, dict):
+                continue
+            body = comment.get("body")
+            text = body if isinstance(body, str) else _adf_to_text(body)
+            comments.append({
+                "author": (comment.get("author") or {}).get("displayName", ""),
+                "body": text,
+                "created": comment.get("created", ""),
+            })
+
+        total = data.get("total")
+        start_at += len(raw)
+        if not raw or not isinstance(total, int) or start_at >= total:
+            return comments
+
+    logger.warning("Jira comment fetch for %s exceeded %d pages; treating "
+                   "as a failure rather than returning partial comments",
+                   issue_key, max_pages)
+    return None
 
 
 def add_comment(issue_key, text):
