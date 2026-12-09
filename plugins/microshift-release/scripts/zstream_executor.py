@@ -62,14 +62,20 @@ Usage:
     zstream_executor.py status [--state-file PATH] [--json]
 
 Durable records: on hosts whose local disk does not persist between
-runs (Prow pods), the invariants that must survive — a failed version
-is never retriggered, a handed-over version never re-notifies, a
-completion retry does not repeat the upload — are carried as marker
-comments on the version's Jira tracking ticket (``[zstream-executor]
-TEST FAILED / DEADLINE HANDED OVER / RESULTS UPLOADED``), derived at
-the start of every run. Completion itself is the closed PR carrying
-the completion comment. The local state file remains the per-run
-working copy and the pilot's persistent record.
+runs (Prow pods), the invariants that must survive are carried by
+records outside the pod, derived at the start of every run:
+- a terminally failed version is never retriggered or re-notified —
+  a ``[zstream-executor] TEST FAILED`` comment on the release PR
+  (first-attempt failures are not terminal: the CI rebase-bot
+  retries failed jobs, and the retry ledger is the job's
+  build-attempt count in GCS)
+- a completion retry does not repeat the multi-GB upload — the S3
+  results object itself is the record
+- a handed-over version never re-notifies — a DEADLINE HANDED OVER
+  marker comment on the version's Jira tracking ticket
+Completion itself is the closed PR carrying the completion comment.
+The local state file remains the per-run working copy and the
+pilot's persistent record.
 
 Credentials — the same methodology the sibling scripts in this plugin
 already use; nothing new is invented here:
@@ -87,7 +93,8 @@ already use; nothing new is invented here:
     Errata Tool (Kerberos via requests_gssapi, kinit/keytab) is only
     needed by the errata-promotion follow-up, not by this chain.
 
-Mutating actions (create-pr, trigger, download, upload, complete) are
+Mutating actions (create-pr, trigger, download, upload, complete,
+record-failure) are
 planned but not executed unless --execute is given, mirroring
 run_ci-testing.sh's own safety convention — and plan-only runs never
 write the state file, so a dry run cannot commit checkpoints (a later
@@ -147,7 +154,7 @@ _DEFAULT_RELEASE_WEEKDAY = 1  # unknown streams follow the earliest group
 # --- CI job handling -------------------------------------------------------
 _TERMINAL_JOB_STATUSES = {"SUCCESS", "FAILURE", "ABORTED", "ERROR"}
 _MUTATING_CI_ACTIONS = {"create-pr", "trigger", "download", "upload",
-                        "complete", "refresh-cache"}
+                        "complete", "refresh-cache", "record-failure"}
 # Seconds between retries of a CI status query that itself failed (e.g.
 # expired credentials): short, unlike the job-poll interval, so a dead
 # query is diagnosed within minutes instead of an hour of poll sleeps.
@@ -377,6 +384,24 @@ def job_statuses_all_terminal(status_json):
     return all(j.get("status") in _TERMINAL_JOB_STATUSES for j in jobs)
 
 
+def unretried_failed_jobs(jobs):
+    """Failed jobs that have not been retried yet.
+
+    A failed job with a single build attempt has not been retried —
+    the CI rebase-bot's automatic retry (or any manual retrigger)
+    creates a second attempt in GCS. Two or more attempts on a failed
+    job means the retry ran and failed too. A missing attempt count
+    reads as unretried: wait for evidence of a retry rather than
+    declaring terminal failure on incomplete data.
+    """
+    return [
+        j for j in jobs or []
+        if isinstance(j, dict)
+        and j.get("status") != "SUCCESS"
+        and (j.get("attempts") or 0) <= 1
+    ]
+
+
 def active_versions(state):
     """Sorted (version, entry) pairs for versions still being worked.
 
@@ -590,7 +615,7 @@ def run_validation(version):
         return None
 
 
-def run_ci(action, version, execute, timeout=None, jobs=None):
+def run_ci(action, version, execute, timeout=None, jobs=None, message=None):
     """Run a run_ci-testing.sh action. Returns (rc, parsed_json_or_None)."""
     cmd = ["bash", str(SCRIPTS_DIR / "run_ci-testing.sh"), action, version,
            "--json"]
@@ -598,6 +623,8 @@ def run_ci(action, version, execute, timeout=None, jobs=None):
         cmd.append("--execute")
     if jobs:
         cmd += ["--jobs", ",".join(jobs)]
+    if message:
+        cmd += ["--message", message]
     rc, out, _ = _run_script(cmd, timeout=timeout or _SCRIPT_TIMEOUT)
     try:
         return rc, (json.loads(out) if out.strip() else None)
@@ -762,10 +789,13 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
     if status in _TERMINAL_STATUSES:
         return
 
-    # Durable records from the tracking ticket: stateless runs derive
-    # terminal states and upload progress from Jira marker comments, so
-    # a failed version is never retriggered and a handed-over version
-    # never re-notifies. Without readable comments, do not act.
+    # Durable records: stateless runs derive what must survive the
+    # ephemeral pod from records outside it — the deadline handover
+    # from its Jira marker comment (still posted on the tracking
+    # ticket), terminal test failure from the TEST FAILED comment on
+    # the release PR (checked in the testing phase below), and upload
+    # progress from the S3 results object itself (checked in the
+    # publishing phase). Without readable ticket comments, do not act.
     comments = jira_client.get_issue_comments(entry.get("ushift_key") or "")
     if comments is None:
         logger.warning("%s: tracking-ticket comments unreadable; "
@@ -773,22 +803,12 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
         return
     records = derive_durable_records(
         [c.get("body", "") for c in comments])
-    if records["failed"]:
-        if entry["status"] != FAILED:
-            entry["status"] = FAILED
-            record_event(entry, "durable record: test failed (Jira marker)")
-        return
     if records["needs_human"]:
         if entry["status"] != NEEDS_HUMAN:
             entry["status"] = NEEDS_HUMAN
             record_event(entry, "durable record: deadline handed over "
                                 "(Jira marker)")
         return
-    if records["upload_done"] and not entry.get("upload_done"):
-        entry["upload_done"] = True
-        if records["s3_url"]:
-            entry["s3_url"] = entry.get("s3_url") or records["s3_url"]
-        record_event(entry, "durable record: results uploaded (Jira marker)")
 
     # --- Artifact phase ----------------------------------------------------
     if status in (AWAITING_BUILDS, ARTIFACTS_FAILED):
@@ -970,6 +990,14 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
             # jobs that already ran — retrying confirmed failures is a
             # human decision, not the pipeline's.
             rc, pre_status = run_ci("status", version, execute)
+            if (pre_status or {}).get("failure_record"):
+                # Durable terminal record: a TEST FAILED comment on the
+                # PR means a previous run declared failure after the
+                # retry — neither retrigger nor re-notify.
+                entry["status"] = FAILED
+                record_event(entry, "durable record: test failed "
+                                    "(PR marker comment)")
+                return
             prior_builds = any(
                 isinstance(j, dict) and j.get("build_id")
                 for j in (pre_status or {}).get("jobs") or [])
@@ -1028,9 +1056,10 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
         # next run (state is re-derived from Prow).
         ci_deadline = time.monotonic() + ci_timeout
 
-        # Wait for the jobs, then validate scenarios. No retries: the
-        # first failure is terminal and is posted for the team to debug;
-        # retriggering is a human decision.
+        # Wait for the jobs, then validate scenarios. A first-attempt
+        # failure is not terminal (the CI rebase-bot retries failed
+        # jobs); a failure that persists after the retry is, and is
+        # posted for the team to debug.
         rc, status_json = run_ci("status", version, execute)
         if rc != 0 or not job_statuses_all_terminal(status_json):
             if not execute:
@@ -1071,17 +1100,42 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
             for j in jobs if j.get("status") != "SUCCESS"
         ]
         if unsuccessful:
+            # The CI doctor (rebase-bot) automatically retries failed
+            # jobs on open PRs once daily, so a first-attempt failure is
+            # not terminal: notify that it will be reattempted and wait.
+            # The retry ledger is the job's build-attempt count in GCS.
+            unretried = unretried_failed_jobs(jobs)
+            if unretried:
+                notify_once(
+                    entry, "test_failed_first_attempt",
+                    f"MicroShift {version}: release testing failed on "
+                    f"first attempt.\nFailed: {', '.join(unsuccessful)} "
+                    f"did not succeed.\nPR: {entry['pr_url']}. "
+                    "The failed jobs will be reattempted (the CI "
+                    "rebase-bot retries failed runs); the pipeline "
+                    "re-checks on the next run.")
+                record_event(entry, "jobs failed (first attempt): "
+                             + ", ".join(unsuccessful)
+                             + " — awaiting automatic retry")
+                return
             msg = (f"MicroShift {version}: release testing failed."
-                   f"\nFailed: {', '.join(unsuccessful)} did not succeed."
+                   f"\nFailed: {', '.join(unsuccessful)} did not succeed "
+                   "after retry."
                    f"\nPR: {entry['pr_url']}. Tracking: {entry['ushift_key']}. "
                    "Please debug — pipeline will not act further.")
-            if not post_marker(entry, _FAILED_MARKER, msg):
-                logger.warning("%s: failure not recorded on the tracking "
-                               "ticket; retrying on the next run", version)
+            rc, _ = run_ci("record-failure", version, execute,
+                           message=(f"MicroShift {version}: "
+                                    f"{', '.join(unsuccessful)} did not "
+                                    "succeed after retry. Tracking: "
+                                    f"{entry['ushift_key']}."))
+            if rc != 0:
+                logger.warning("%s: failure record could not be posted "
+                               "on the PR; retrying on the next run",
+                               version)
                 return
             _deliver_or_queue(entry, "test_failed", msg)
             entry["status"] = FAILED
-            record_event(entry, "jobs not successful → FAILED: "
+            record_event(entry, "jobs not successful after retry → FAILED: "
                          + ", ".join(unsuccessful))
             return
 
@@ -1114,9 +1168,14 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
                    + (f"\nFailed: {details}." if details else f" ({summary})")
                    + f"\nPR: {entry['pr_url']}. Tracking: {entry['ushift_key']}. "
                    "Please debug — pipeline will not act further.")
-            if not post_marker(entry, _FAILED_MARKER, msg):
-                logger.warning("%s: failure not recorded on the tracking "
-                               "ticket; retrying on the next run", version)
+            rc, _ = run_ci("record-failure", version, execute,
+                           message=(f"Scenario validation failed for "
+                                    f"{version}: {details or summary}. "
+                                    f"Tracking: {entry['ushift_key']}."))
+            if rc != 0:
+                logger.warning("%s: failure record could not be posted "
+                               "on the PR; retrying on the next run",
+                               version)
                 return
             _deliver_or_queue(entry, "test_failed", msg)
             entry["status"] = FAILED
@@ -1129,52 +1188,55 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
         # download/upload/complete, then the handoff notification asking
         # for the errata REL_PREP move and the docs docs_approved label —
         # both human actions by design (Errata enforces its own entry
-        # criteria; docs owns the label). The successful upload is
-        # persisted (upload_done) so a completion retry does not repeat
-        # it, and DONE is only reached once the PR completion succeeded.
+        # criteria; docs owns the label). The upload is durably recorded
+        # by the S3 object itself, so a stateless completion retry does
+        # not repeat it; DONE is only reached once the PR completion
+        # succeeded.
         if not entry.get("upload_done"):
-            rc, dl = run_ci("download", version, execute)
-            dl_status = (dl or {}).get("status")
-            if rc != 0 or (execute and dl_status != "completed"):
-                # A 'partial' download exits 0 but must not be uploaded:
-                # only a fully successful attempt proceeds. Each retry
-                # starts from a clean download directory (cmd_download),
-                # so the archive holds only that attempt's files.
-                notify_once(
-                    entry, "error_download",
-                    f"MicroShift {version}: downloading the CI artifacts "
-                    f"failed (PR: {entry['pr_url']}"
-                    + (f", status: {dl_status}" if dl_status else "")
-                    + "). The pipeline will retry on the next run — "
-                    "someone may want to take a look.")
-                logger.warning("%s: artifact download failed (status: %s)",
-                               version, dl_status)
-                return
-            rc, up = run_ci("upload", version, execute)
-            if rc != 0:
-                notify_once(
-                    entry, "error_upload",
-                    f"MicroShift {version}: uploading results to S3 failed "
-                    f"(PR: {entry['pr_url']}). The pipeline will retry on "
-                    "the next run — someone may want to take a look.")
-                logger.warning("%s: S3 upload failed", version)
-                return
-            entry["s3_url"] = (up or {}).get("public_url")
-            if execute:
-                # Record the upload on the ticket before trusting it: a
-                # stateless completion retry derives upload_done from
-                # this marker instead of repeating the upload. If the
-                # record cannot be posted, the next run repeats the
-                # upload (same content, idempotent S3 PUT) and retries.
-                if not post_marker(entry, _UPLOADED_MARKER,
-                                   f"{_UPLOADED_MARKER} — {entry['s3_url']}"):
-                    logger.warning("%s: upload not recorded on the "
-                                   "tracking ticket; the next run repeats "
-                                   "the upload and retries the record",
-                                   version)
-                    return
+            # The S3 object is the durable upload record: a stateless
+            # run that finds it already present skips the multi-GB
+            # re-download and re-upload entirely.
+            rc, chk = run_ci("check-upload", version, execute=False)
+            if rc == 0 and (chk or {}).get("exists"):
+                entry["s3_url"] = ((chk or {}).get("url")
+                                   or entry.get("s3_url"))
                 entry["upload_done"] = True
-            record_event(entry, f"results uploaded (s3: {entry['s3_url']})")
+                record_event(entry, "durable record: results uploaded "
+                             f"(S3 object present: {entry['s3_url']})")
+            else:
+                rc, dl = run_ci("download", version, execute)
+                dl_status = (dl or {}).get("status")
+                if rc != 0 or (execute and dl_status != "completed"):
+                    # A 'partial' download exits 0 but must not be
+                    # uploaded: only a fully successful attempt proceeds.
+                    # Each retry starts from a clean download directory
+                    # (cmd_download), so the archive holds only that
+                    # attempt's files.
+                    notify_once(
+                        entry, "error_download",
+                        f"MicroShift {version}: downloading the CI "
+                        f"artifacts failed (PR: {entry['pr_url']}"
+                        + (f", status: {dl_status}" if dl_status else "")
+                        + "). The pipeline will retry on the next run — "
+                        "someone may want to take a look.")
+                    logger.warning("%s: artifact download failed "
+                                   "(status: %s)", version, dl_status)
+                    return
+                rc, up = run_ci("upload", version, execute)
+                if rc != 0:
+                    notify_once(
+                        entry, "error_upload",
+                        f"MicroShift {version}: uploading results to S3 "
+                        f"failed (PR: {entry['pr_url']}). The pipeline "
+                        "will retry on the next run — someone may want "
+                        "to take a look.")
+                    logger.warning("%s: S3 upload failed", version)
+                    return
+                entry["s3_url"] = (up or {}).get("public_url")
+                if execute:
+                    entry["upload_done"] = True
+                record_event(entry, f"results uploaded "
+                             f"(s3: {entry['s3_url']})")
         rc, comp = run_ci("complete", version, execute)
         if rc != 0:
             if execute:

@@ -20,6 +20,12 @@ GCS_BASE = "https://storage.googleapis.com/test-platform-results-public"
 GCS_PR_PREFIX = "pr-logs/pull/openshift_microshift"
 PROW_VIEW = "https://prow.ci.openshift.org/view/gs/test-platform-results-public"
 S3_BUCKET = "s3://release-testing-results/microshift"
+
+# Durable failure record: the marker comment posted on the release
+# testing PR when a version fails terminally. A stateless run derives
+# FAILED from it, so the version is neither retriggered nor
+# re-notified on later runs.
+FAILURE_MARKER = "[zstream-executor] TEST FAILED"
 S3_BUILD_CACHE = "s3://microshift-build-cache-us-west-2"
 
 _CI_JOBS_421 = [
@@ -225,6 +231,36 @@ def match_ci_jobs(gcs_jobs, minor):
     return matched
 
 
+def count_build_attempts(pr_number, full_job_name):
+    """Count build attempts (runs) for a job on a PR.
+
+    Each run of a Prow job creates a numbered build directory under
+    the job's GCS prefix, so listing those directories counts how many
+    times the job has run — the durable retry ledger for the failure
+    decision: a failed job with one attempt has not been retried yet,
+    one with two or more attempts has failed after a retry.
+
+    Args:
+        pr_number: PR number (int or str).
+        full_job_name: Full GCS job name.
+
+    Returns:
+        int: Number of build attempts; 0 when the listing fails.
+    """
+    url = (f"{GCS_API}?prefix={GCS_PR_PREFIX}/{pr_number}/"
+           f"{full_job_name}/&delimiter=/")
+    try:
+        resp = _http_get(url)
+    except requests.RequestException:
+        return 0
+    if resp is None or resp.status_code != 200:
+        return 0
+    try:
+        return len(resp.json().get("prefixes") or [])
+    except (ValueError, AttributeError):
+        return 0
+
+
 def get_latest_build(pr_number, full_job_name):
     """Fetch the latest build status for a job from GCS.
 
@@ -370,6 +406,14 @@ def fetch_all_job_statuses(pr_number, matched_jobs, minor):
         gh_state = check_statuses.get(short)
         if gh_state in _GH_ACTIVE_STATES:
             entry["status"] = "PENDING"
+
+        # Build-attempt count: the durable retry ledger (a failed job
+        # with one attempt has not been retried; two or more means the
+        # retry ran and failed too). Unmatched jobs never ran: zero.
+        entry["attempts"] = (
+            count_build_attempts(pr_number, entry["job"])
+            if entry.get("job") else 0
+        )
 
         ordered.append(entry)
 

@@ -235,12 +235,32 @@ def add_comment(issue_key, text):
         if resp.status_code == 404:
             logger.warning("Jira issue %s not found", issue_key)
             return False
+        if resp.status_code >= 400:
+            # Jira's error body says exactly what was rejected; never
+            # discard it — a bare status code turned a diagnosable
+            # failure into a blind "400 Bad Request".
+            logger.warning("Jira comment post failed for %s: HTTP %d: %s",
+                           issue_key, resp.status_code,
+                           _jira_error_summary(resp))
+            return False
         resp.raise_for_status()
         return True
     except requests.RequestException as exc:
         logger.warning("Jira comment post failed for %s: %s",
                        issue_key, exc)
         return False
+
+
+def _jira_error_summary(resp):
+    """Jira's errorMessages (or a truncated body) from a failed response."""
+    try:
+        data = resp.json()
+        messages = [str(m) for m in data.get("errorMessages") or []]
+        if messages:
+            return "; ".join(messages)[:500]
+    except ValueError:
+        pass
+    return (resp.text or "").strip()[:500]
 
 
 def enrich_ocpbugs(keys):

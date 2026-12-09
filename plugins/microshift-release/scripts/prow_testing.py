@@ -1085,14 +1085,21 @@ def cmd_status(args):
     logger.info("Fetching build statuses...")
     statuses = prow.fetch_all_job_statuses(pr["number"], matched, v["minor"])
 
+    # Durable failure record: a TEST FAILED marker comment on the PR
+    # makes the terminal state survive stateless runs.
+    failure_record = _pr_has_failure_record(pr["number"])
+
     if args.json_output:
         print(json.dumps({
             "action": "status",
             "pr": pr,
             "jobs": statuses,
+            "failure_record": failure_record,
         }))
     else:
         print(_format_status_table(v, pr, statuses))
+        if failure_record:
+            logger.info("PR carries a TEST FAILED record comment.")
 
 
 def cmd_complete(args):
@@ -1501,6 +1508,112 @@ def cmd_upload(args):
     }))
 
 
+def _results_s3_location(version):
+    """The canonical S3 key and public URL for a version's results."""
+    tar_name = f"{version}_prow_ci_release_testing_logs.tar.gz"
+    s3_dest = f"{prow.S3_BUCKET}/{version}/{tar_name}"
+    public_url = s3_dest.replace(
+        "s3://release-testing-results",
+        "https://release-testing-results.s3.us-west-2.amazonaws.com",
+    )
+    bucket = prow.S3_BUCKET.split("/")[2]
+    key = f"{prow.S3_BUCKET.split('/', 3)[3]}/{version}/{tar_name}"
+    return bucket, key, s3_dest, public_url
+
+
+def cmd_check_upload(args):
+    """Check whether the release-testing results archive exists in S3.
+
+    The S3 object is the durable upload record: a stateless run that
+    finds it knows the multi-GB upload already happened and must not
+    be repeated. Read-only; exits 0 whether or not the object exists.
+    """
+    v = prow.parse_version(args.version)
+
+    if not shutil.which("aws"):
+        print(json.dumps({
+            "action": "check-upload",
+            "status": "error",
+            "message": "aws CLI not found. Install and configure AWS CLI.",
+        }))
+        sys.exit(1)
+
+    bucket, key, s3_dest, public_url = _results_s3_location(v["version"])
+    head = subprocess.run(
+        ["aws", "s3api", "head-object", "--bucket", bucket, "--key", key],
+        capture_output=True, text=True,
+    )
+    print(json.dumps({
+        "action": "check-upload",
+        "version": v["version"],
+        "exists": head.returncode == 0,
+        "s3_destination": s3_dest,
+        "url": public_url,
+    }))
+
+
+def cmd_record_failure(args):
+    """Post the durable TEST FAILED record comment on the release PR.
+
+    The marker comment is what makes the terminal failure state survive
+    stateless runs (a later run derives FAILED from it and neither
+    retriggers nor re-notifies). Idempotent: an existing marker counts
+    as recorded.
+    """
+    v = prow.parse_version(args.version)
+    pr = _require_pr(v)
+
+    if not args.execute:
+        print(json.dumps({
+            "action": "record-failure",
+            "status": "plan",
+            "pr": pr,
+            "marker": prow.FAILURE_MARKER,
+            "message": args.message,
+        }))
+        return
+
+    if _pr_has_failure_record(pr["number"]):
+        print(json.dumps({
+            "action": "record-failure", "status": "exists", "pr": pr,
+        }))
+        return
+
+    body = f"{prow.FAILURE_MARKER} — {args.message}"
+    comment = subprocess.run(
+        ["gh", "pr", "comment", str(pr["number"]), "--repo", prow.GH_REPO,
+         "--body", body],
+        capture_output=True, text=True,
+    )
+    if comment.returncode != 0:
+        print(json.dumps({
+            "action": "record-failure",
+            "status": "error",
+            "message": f"gh pr comment failed: {comment.stderr.strip()}",
+        }))
+        sys.exit(1)
+    print(json.dumps({
+        "action": "record-failure", "status": "recorded", "pr": pr,
+    }))
+
+
+def _pr_has_failure_record(pr_number):
+    """True when the PR carries the TEST FAILED marker comment."""
+    view = subprocess.run(
+        ["gh", "pr", "view", str(pr_number), "--repo", prow.GH_REPO,
+         "--json", "comments"],
+        capture_output=True, text=True,
+    )
+    if view.returncode != 0:
+        return False
+    try:
+        comments = json.loads(view.stdout).get("comments") or []
+    except ValueError:
+        return False
+    return any((c.get("body") or "").startswith(prow.FAILURE_MARKER)
+               for c in comments)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="MicroShift Prow CI release testing",
@@ -1515,9 +1628,11 @@ def main():
         ("trigger", cmd_trigger, True, "Trigger CI jobs via /test comment"),
         ("status", cmd_status, False, "Check CI job statuses"),
         ("scenarios", cmd_scenarios, False, "Validate scenarios and versions in completed jobs"),
+        ("check-upload", cmd_check_upload, False, "Check if results are uploaded to S3"),
         ("download", cmd_download, True, "Download artifacts from GCS"),
         ("upload", cmd_upload, True, "Compress and upload artifacts to S3"),
         ("complete", cmd_complete, True, "Post comment, close PR, delete branch"),
+        ("record-failure", cmd_record_failure, True, "Post the TEST FAILED record on the release PR"),
     ]:
         sp = subparsers.add_parser(name, help=help_text)
         sp.add_argument("version", help="MicroShift version (X.Y.Z, X.Y.Z-rc.N, X.Y.Z-ec.N)")
@@ -1526,6 +1641,9 @@ def main():
             sp.add_argument("--jobs", default="",
                             help="Comma-separated job short names to submit "
                                  "(default: all not-started and failed)")
+        if name == "record-failure":
+            sp.add_argument("--message", required=True,
+                            help="Failure summary recorded alongside the marker")
         if mutating:
             sp.add_argument("--execute", action="store_true", help="Execute (default: dry-run)")
         sp.set_defaults(func=handler)

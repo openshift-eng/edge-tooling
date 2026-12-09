@@ -22,7 +22,8 @@ from zstream_executor import (  # noqa: E402
     deadline_for, default_since, diagnose, extract_art_key,
     extract_qe_version, job_statuses_all_terminal, new_entry,
     post_marker, derive_durable_records, release_weekday,
-    scenario_failure_details, supported_stream, wait_for_ci, worker_count,
+    scenario_failure_details, supported_stream, unretried_failed_jobs,
+    wait_for_ci, worker_count,
     _DEADLINE_MARKER, _FAILED_MARKER, _UPLOADED_MARKER,
 )
 
@@ -257,6 +258,38 @@ class TestDiagnose(unittest.TestCase):
 
     def test_no_data(self):
         self.assertIn("not validated", diagnose({}))
+
+
+class TestUnretriedFailedJobs(unittest.TestCase):
+    def test_first_attempt_failure_is_unretried(self):
+        jobs = [{"short_name": "a", "status": "FAILURE", "attempts": 1},
+                {"short_name": "b", "status": "SUCCESS", "attempts": 1}]
+        self.assertEqual(
+            [j["short_name"] for j in unretried_failed_jobs(jobs)], ["a"])
+
+    def test_failure_after_retry_is_terminal(self):
+        jobs = [{"short_name": "a", "status": "FAILURE", "attempts": 2}]
+        self.assertEqual(unretried_failed_jobs(jobs), [])
+
+    def test_missing_attempts_reads_as_unretried(self):
+        # Incomplete data must wait for retry evidence, not declare
+        # terminal failure.
+        jobs = [{"short_name": "a", "status": "FAILURE"}]
+        self.assertEqual(len(unretried_failed_jobs(jobs)), 1)
+
+    def test_mixed_attempts_waits_for_every_retry(self):
+        jobs = [{"short_name": "a", "status": "FAILURE", "attempts": 2},
+                {"short_name": "b", "status": "FAILURE", "attempts": 1}]
+        self.assertEqual(
+            [j["short_name"] for j in unretried_failed_jobs(jobs)], ["b"])
+
+    def test_aborted_counts_like_failure(self):
+        jobs = [{"short_name": "a", "status": "ABORTED", "attempts": 2}]
+        self.assertEqual(unretried_failed_jobs(jobs), [])
+
+    def test_garbage(self):
+        self.assertEqual(unretried_failed_jobs(None), [])
+        self.assertEqual(unretried_failed_jobs(["not-a-dict"]), [])
 
 
 class TestJobStatuses(unittest.TestCase):
