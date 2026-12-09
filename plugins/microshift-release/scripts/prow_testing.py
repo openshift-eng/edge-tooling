@@ -573,6 +573,38 @@ def _completion_comment_body(version):
             "Artifacts uploaded to S3.")
 
 
+def _pr_comments(pr_number):
+    """Fetch a PR's comments via the REST API, GraphQL-shaped.
+
+    REST reports GitHub App actors with their ``[bot]``-suffixed login
+    (e.g. ``microshift-rebase-script[bot]``); GraphQL — what
+    ``gh pr view --json comments`` returns — reports the bare app
+    slug. The completion record's trust rule matches on the ``[bot]``
+    suffix, so comment fetches that feed it must use REST. Comments
+    are normalized to ``{"author": {"login": ...}, "body": ...}`` so
+    GraphQL-shaped consumers are unaffected.
+
+    Returns:
+        list[dict] or None on fetch/parse failure.
+    """
+    result = subprocess.run(
+        ["gh", "api",
+         f"repos/{prow.GH_REPO}/issues/{pr_number}/comments?per_page=100"],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        return None
+    if not isinstance(data, list):
+        return None
+    return [{"author": {"login": (c.get("user") or {}).get("login", "")},
+             "body": c.get("body", "")}
+            for c in data if isinstance(c, dict)]
+
+
 def _has_trusted_completion_record(comments, version, trusted_login=None):
     """True when a completion-marker comment has a trusted author.
 
@@ -610,18 +642,10 @@ def _completed_release_pr(pr_title, version, trusted_login=None):
         return "none", None
     candidates = closed if isinstance(closed, list) else [closed]
     for pr in candidates:
-        view = subprocess.run(
-            ["gh", "pr", "view", str(pr["number"]),
-             "--repo", prow.GH_REPO, "--json", "comments"],
-            capture_output=True, text=True,
-        )
-        if view.returncode != 0:
-            return "error", (f"gh pr view failed for PR #{pr['number']}: "
-                             f"{view.stderr.strip()}")
-        try:
-            comments = json.loads(view.stdout).get("comments", [])
-        except ValueError:
-            return "error", f"non-JSON comment data for PR #{pr['number']}"
+        comments = _pr_comments(pr["number"])
+        if comments is None:
+            return "error", (f"comment fetch failed for PR "
+                             f"#{pr['number']}")
         if _has_trusted_completion_record(comments, version, trusted_login):
             return "completed", pr
     return "none", None
@@ -1120,19 +1144,9 @@ def cmd_complete(args):
         if closed and not isinstance(closed, list):
             identity, detail = git_ops.gh_identity()
             trusted_login = detail if identity == "user" else None
-            view = subprocess.run(
-                ["gh", "pr", "view", str(closed["number"]),
-                 "--repo", prow.GH_REPO, "--json", "comments"],
-                capture_output=True, text=True,
-            )
-            has_record = False
-            if view.returncode == 0:
-                try:
-                    comments = json.loads(view.stdout).get("comments", [])
-                    has_record = _has_trusted_completion_record(
-                        comments, v["version"], trusted_login)
-                except ValueError:
-                    pass
+            comments = _pr_comments(closed["number"])
+            has_record = comments is not None and _has_trusted_completion_record(
+                comments, v["version"], trusted_login)
             if not has_record:
                 if not args.execute:
                     print(json.dumps({
@@ -1599,16 +1613,8 @@ def cmd_record_failure(args):
 
 def _pr_has_failure_record(pr_number):
     """True when the PR carries the TEST FAILED marker comment."""
-    view = subprocess.run(
-        ["gh", "pr", "view", str(pr_number), "--repo", prow.GH_REPO,
-         "--json", "comments"],
-        capture_output=True, text=True,
-    )
-    if view.returncode != 0:
-        return False
-    try:
-        comments = json.loads(view.stdout).get("comments") or []
-    except ValueError:
+    comments = _pr_comments(pr_number)
+    if not comments:
         return False
     return any((c.get("body") or "").startswith(prow.FAILURE_MARKER)
                for c in comments)
