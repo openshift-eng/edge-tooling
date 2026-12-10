@@ -397,6 +397,21 @@ def _gitlab_headers():
     return {"PRIVATE-TOKEN": token}
 
 
+def _internal_proxies():
+    """Proxy configuration for internal Red Hat services, or None.
+
+    On hosts without VPN access to the Red Hat internal network (e.g.
+    Prow build-farm pods), setting ``INTERNAL_HTTP_PROXY`` routes GitLab
+    requests through an HTTP proxy that can reach them (the CI squid
+    proxy, ``http://squid.corp.redhat.com:3128``). Public services are
+    never proxied.
+    """
+    proxy = os.environ.get("INTERNAL_HTTP_PROXY", "").strip()
+    if not proxy:
+        return None
+    return {"http": proxy, "https": proxy}
+
+
 def _gitlab_get(path):
     """Perform a GET against the internal GitLab API.
 
@@ -412,7 +427,7 @@ def _gitlab_get(path):
         # Trusted origin (_GITLAB_BASE); verify TLS and never follow a redirect
         # that could forward PRIVATE-TOKEN to another host.
         return _http_get(url, headers=headers, timeout=15,
-                         allow_redirects=False)
+                         allow_redirects=False, proxies=_internal_proxies())
     except requests.exceptions.SSLError as exc:
         _gitlab_tls_failed = True
         logger.error("%s: %s", _GITLAB_TLS_HINT, exc)
@@ -504,6 +519,7 @@ def fetch_shipment_mr(version):
     if resp is None or resp.status_code != 200:
         return {
             "found": False,
+            "search_failed": True,
             "reason": f"GitLab MR search failed: "
                       f"{resp.status_code if resp else 'no response'}",
         }
@@ -513,6 +529,7 @@ def fetch_shipment_mr(version):
     except (json.JSONDecodeError, ValueError):
         return {
             "found": False,
+            "search_failed": True,
             "reason": "GitLab MR search returned non-JSON response",
         }
     # Trailing space on both sides guards against 4.22.4 matching 4.22.40.
@@ -535,6 +552,7 @@ def fetch_shipment_mr(version):
     # Fetch MR changes to find the YAML file
     changes_resp = _gitlab_get(f"projects/{project_id}/merge_requests/{mr_iid}/changes")
     if changes_resp is None or changes_resp.status_code != 200:
+        result["changes_failed"] = True
         result["yaml_file"] = None
         result["yaml_count"] = 0
         return result
@@ -542,6 +560,7 @@ def fetch_shipment_mr(version):
     try:
         changes = changes_resp.json().get("changes", [])
     except (json.JSONDecodeError, ValueError):
+        result["changes_failed"] = True
         result["yaml_file"] = None
         result["yaml_count"] = 0
         return result
@@ -644,6 +663,21 @@ def validate_shipment_yaml(shipment, release_type):
 
     content = shipment.get("yaml_content")
     if content is None:
+        # The YAML could not be fetched or parsed. Returning only the
+        # count check would drop the remaining checks from the result
+        # entirely, and a consumer that classifies on statuses (the
+        # z-stream executor) would read their absence as "nothing
+        # failed" and call the artifacts ready. Report them as
+        # retryable instead.
+        unchecked = ["bootc_stage_advisory_url"]
+        if release_type in ("X", "Y", "XY"):
+            unchecked = ["bootc_shipment_xy0_type",
+                         "bootc_shipment_xy0_release_notes",
+                         "bootc_prod_xy0_type",
+                         "bootc_prod_advisory_url"] + unchecked
+        for check_id in unchecked:
+            _check(check_id, None,
+                   "Shipment YAML unavailable — retryable")
         return results
 
     # X/Y-only checks

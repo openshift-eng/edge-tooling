@@ -324,11 +324,24 @@ def check_rpm_xy0_commit_match(version_info, build_info, vpn_ok):
                   f"{latest_rc_version} commit: {latest_rc_commit}"])
 
 
-def run_rpm_checks(version_info):
-    """Run all RPM artifact checks and return results."""
+def run_rpm_checks(version_info, meta=None):
+    """Run all RPM artifact checks and return results.
+
+    Args:
+        version_info: classify_version() output.
+        meta: optional dict populated with discovery facts for automation:
+            ``vpn_ok``, ``build_found``, ``build_nvr``. Lets callers (e.g. the
+            z-stream executor) distinguish "not built yet" from "built, checks
+            failed" without parsing check reason strings.
+    """
     vpn_ok = brew.check_vpn()
     if not vpn_ok:
         logger.warning("VPN not connected — Brew checks will be skipped or degraded")
+    if meta is not None:
+        meta["vpn_ok"] = vpn_ok
+        if not vpn_ok:
+            meta["build_found"] = False
+            meta["build_nvr"] = None
 
     build_info = {"found": False}
     brew_packages = None
@@ -384,6 +397,13 @@ def run_rpm_checks(version_info):
             _warn("rpm_xy0_commit_match", "VPN required for Brew checks"),
         ]
 
+    if meta is not None:
+        found = build_info.get("found")
+        # Preserve None (lookup failure): only a completed lookup that
+        # found no match records False.
+        meta["build_found"] = None if found is None else bool(found)
+        meta["build_nvr"] = build_info.get("nvr")
+
     def _run():
         with ThreadPoolExecutor(max_workers=4) as ex:
             futures = {
@@ -416,8 +436,14 @@ def run_rpm_checks(version_info):
     return _run()
 
 
-def run_bootc_checks(version_info):
-    """Run all bootc artifact checks and return results."""
+def run_bootc_checks(version_info, meta=None):
+    """Run all bootc artifact checks and return results.
+
+    Args:
+        version_info: classify_version() output.
+        meta: optional dict populated with ``shipment_found`` (absent when
+            bootc checks do not apply, e.g. nightlies or pre-4.19 versions).
+    """
     minor = version_info["minor"]
     if _minor_tuple(minor) < _BOOTC_MIN_MINOR:
         return [_skip(c, f"N/A (bootc checks require 4.19+, version is {minor})")
@@ -433,13 +459,21 @@ def run_bootc_checks(version_info):
     # Fetch shipment MR (shared across multiple checks)
     logger.info("Fetching shipment MR for %s...", version)
     shipment = artifacts.fetch_shipment_mr(version)
+    if meta is not None:
+        if shipment.get("skipped") or shipment.get("search_failed"):
+            # A skipped or failed lookup is not a missing shipment: keep
+            # None so consumers can distinguish "not checked" from
+            # "searched and absent".
+            meta["shipment_found"] = None
+        else:
+            meta["shipment_found"] = bool(shipment.get("found"))
 
     _SHIPMENT_DEPENDENT = {"bootc_shipment_mr", "bootc_shipment_yaml_count",
                            "bootc_shipment_xy0_type", "bootc_shipment_xy0_release_notes",
                            "bootc_stage_advisory_url", "bootc_prod_xy0_type",
                            "bootc_prod_advisory_url"}
 
-    if shipment.get("skipped"):
+    if shipment.get("skipped") or shipment.get("search_failed"):
         shipment_results = [_warn(c, shipment["reason"])
                             for c in _BOOTC_CHECKS
                             if c in _SHIPMENT_DEPENDENT]
@@ -450,10 +484,25 @@ def run_bootc_checks(version_info):
                              if c in _SHIPMENT_DEPENDENT and c != "bootc_shipment_mr"]
     else:
         shipment_results = [_pass("bootc_shipment_mr", shipment["reason"])]
-        yaml_checks = artifacts.validate_shipment_yaml(shipment, vtype)
-        for yc in yaml_checks:
-            status = "PASS" if yc["valid"] else "FAIL"
-            shipment_results.append(_result(yc["check"], status, yc["reason"]))
+        if shipment.get("changes_failed"):
+            # The MR exists but its /changes lookup was unavailable: the
+            # YAML checks are retryable, not failed — a successful
+            # lookup returning zero YAML files is the real failure.
+            shipment_results += [_warn(c, "Shipment /changes lookup "
+                                       "unavailable — retryable")
+                                 for c in _BOOTC_CHECKS
+                                 if c in _SHIPMENT_DEPENDENT
+                                 and c != "bootc_shipment_mr"]
+        else:
+            yaml_checks = artifacts.validate_shipment_yaml(shipment, vtype)
+            for yc in yaml_checks:
+                # valid=None means the check could not be run (e.g. the
+                # shipment YAML was unavailable): retryable, not failed.
+                if yc["valid"] is None:
+                    status = "WARN"
+                else:
+                    status = "PASS" if yc["valid"] else "FAIL"
+                shipment_results.append(_result(yc["check"], status, yc["reason"]))
 
     # Add skips for X/Y-only checks if this is Z/RC/EC
     covered_checks = {r["check"] for r in shipment_results}
@@ -641,14 +690,19 @@ def main():
 
     logger.info("Validating %s artifacts (%s)...", args.version, version_info["type"])
 
-    rpm_results = run_rpm_checks(version_info)
-    bootc_results = run_bootc_checks(version_info)
+    meta = {}
+    rpm_results = run_rpm_checks(version_info, meta)
+    bootc_results = run_bootc_checks(version_info, meta)
 
     if args.json_output:
         output = {
             "version": args.version,
             "type": version_info["type"],
             "minor": version_info["minor"],
+            "build_found": meta.get("build_found"),
+            "build_nvr": meta.get("build_nvr"),
+            "vpn_ok": meta.get("vpn_ok"),
+            "shipment_found": meta.get("shipment_found"),
             "rpm_checks": rpm_results,
             "bootc_checks": bootc_results,
         }

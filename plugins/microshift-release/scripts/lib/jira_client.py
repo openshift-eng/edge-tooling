@@ -40,8 +40,21 @@ def _get_auth():
     return (user, token)
 
 
-def _jira_search(jql, fields="summary,status,resolution,labels", max_results=50):
-    """Run a JQL search against Jira Cloud.
+def _jira_search(jql, fields="summary,status,resolution,labels", max_results=50,
+                 max_pages=20):
+    """Run a JQL search against Jira Cloud, following pagination.
+
+    Uses the cursor-based ``/search/jql`` endpoint: pages are fetched
+    until ``isLast`` is true, so the result set is always complete. A
+    failing later page, an incomplete pagination response (``isLast``
+    false without a ``nextPageToken``), or exceeding ``max_pages``
+    returns None — partial results are never reported as complete.
+
+    Args:
+        jql: JQL query string.
+        fields: Comma-separated Jira fields to request.
+        max_results: Page size.
+        max_pages: Safety cap on the number of pages fetched.
 
     Returns:
         list[dict] of issues, or None on failure.
@@ -50,32 +63,234 @@ def _jira_search(jql, fields="summary,status,resolution,labels", max_results=50)
     if auth is None:
         return None
 
+    issues = []
+    token = None
+    for page in range(max_pages):
+        body = {
+            "jql": jql,
+            "fields": fields.split(","),
+            "maxResults": max_results,
+        }
+        if token:
+            body["nextPageToken"] = token
+        try:
+            resp = requests.post(
+                f"{_JIRA_API}/search/jql",
+                json=body,
+                auth=auth,
+                headers={"Content-Type": "application/json"},
+                timeout=30,
+            )
+            if resp.status_code == 401:
+                logger.warning("Jira auth failed (HTTP 401) — check JIRA_API_TOKEN")
+                return None
+            resp.raise_for_status()
+            data = resp.json()
+        except requests.RequestException as exc:
+            logger.warning("Jira search failed (page %d): %s", page + 1, exc)
+            return None
+        except ValueError as exc:
+            logger.warning("Jira search returned non-JSON (page %d): %s",
+                           page + 1, exc)
+            return None
+
+        # A malformed page (not an object, or no issues list) must not
+        # be treated as a complete result: an explicit empty list is a
+        # valid final page, a missing field is a failure.
+        if not isinstance(data, dict) or not isinstance(data.get("issues"), list):
+            logger.warning("Jira search returned a malformed page %d; "
+                           "treating as a failure", page + 1)
+            return None
+
+        issues.extend(data["issues"])
+
+        if data.get("isLast") is True:
+            return issues
+        token = data.get("nextPageToken")
+        if not token:
+            logger.warning(
+                "Jira search pagination incomplete: no nextPageToken after "
+                "page %d (%d issues fetched); treating as a failure",
+                page + 1, len(issues))
+            return None
+
+    logger.warning(
+        "Jira search exceeded %d pages (%d issues fetched); treating as a "
+        "failure rather than returning partial results",
+        max_pages, len(issues))
+    return None
+
+
+def search_jql(jql, fields="summary,status,resolution,labels", max_results=50):
+    """Run an arbitrary JQL search against Jira Cloud.
+
+    Public wrapper around _jira_search for callers outside CVE discovery,
+    e.g. the z-stream executor's tracking-ticket discovery.
+
+    Args:
+        jql: JQL query string.
+        fields: Comma-separated Jira fields to request.
+        max_results: Page size; all pages are fetched, so the returned
+            result set is complete (or the call fails).
+
+    Returns:
+        list[dict] of issues, or None on failure / missing credentials.
+    """
+    return _jira_search(jql, fields=fields, max_results=max_results)
+
+
+def _text_to_adf(text):
+    """Wrap plain text as an Atlassian Document Format body (API v3)."""
+    return {
+        "type": "doc",
+        "version": 1,
+        "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": line}]}
+            for line in text.split("\n")
+        ],
+    }
+
+
+def _adf_to_text(node):
+    """Extract plain text from an Atlassian Document Format node."""
+    if not isinstance(node, dict):
+        return ""
+    if node.get("type") == "text":
+        return node.get("text") or ""
+    return "".join(_adf_to_text(child)
+                   for child in node.get("content") or [])
+
+
+def get_issue_comments(issue_key, max_results=100, max_pages=20):
+    """Fetch all of an issue's comments as plain-text bodies.
+
+    Comment bodies arrive in Atlassian Document Format on API v3; they
+    are flattened to text for marker matching. Bodies that are already
+    plain strings (older/other endpoints) pass through unchanged.
+
+    Every page is fetched: callers use the result to decide whether a
+    durable marker comment already exists, and a truncated list would
+    read as "no marker" on a busy ticket — re-posting the comment and
+    repeating the action it records. A fetch that cannot be completed
+    returns None (the caller's retry signal), never a partial list.
+
+    Args:
+        issue_key: e.g. "USHIFT-7661".
+        max_results: Page size.
+        max_pages: Safety cap on the number of pages fetched.
+
+    Returns:
+        list[dict] with author/body/created keys (oldest first), or
+        None on failure / incomplete pagination.
+    """
+    auth = _get_auth()
+    if auth is None:
+        return None
+
+    comments = []
+    start_at = 0
+    for _ in range(max_pages):
+        try:
+            resp = requests.get(
+                f"{_JIRA_API}/issue/{issue_key}/comment",
+                params={"maxResults": max_results, "startAt": start_at},
+                auth=auth, timeout=30,
+            )
+            if resp.status_code == 404:
+                logger.warning("Jira issue %s not found", issue_key)
+                return None
+            resp.raise_for_status()
+            data = resp.json()
+        except requests.RequestException as exc:
+            logger.warning("Jira comment fetch failed for %s: %s",
+                           issue_key, exc)
+            return None
+        except ValueError:
+            logger.warning("Jira comment fetch returned non-JSON for %s",
+                           issue_key)
+            return None
+
+        raw = data.get("comments") if isinstance(data, dict) else None
+        if not isinstance(raw, list):
+            return None
+        for comment in raw:
+            if not isinstance(comment, dict):
+                continue
+            body = comment.get("body")
+            text = body if isinstance(body, str) else _adf_to_text(body)
+            comments.append({
+                "author": (comment.get("author") or {}).get("displayName", ""),
+                "body": text,
+                "created": comment.get("created", ""),
+            })
+
+        total = data.get("total")
+        start_at += len(raw)
+        # Complete when the page was empty, when it was short of a full
+        # page, or when the reported total is reached. Without one of
+        # those signals another page may exist, so keep going rather
+        # than returning a list that only looks complete.
+        if not raw or len(raw) < max_results:
+            return comments
+        if isinstance(total, int) and start_at >= total:
+            return comments
+
+    logger.warning("Jira comment fetch for %s exceeded %d pages; treating "
+                   "as a failure rather than returning partial comments",
+                   issue_key, max_pages)
+    return None
+
+
+def add_comment(issue_key, text):
+    """Post a plain-text comment on an issue (API v3 ADF body).
+
+    Returns:
+        bool: True when posted.
+    """
+    auth = _get_auth()
+    if auth is None:
+        return False
     try:
         resp = requests.post(
-            f"{_JIRA_API}/search/jql",
-            json={
-                "jql": jql,
-                "fields": fields.split(","),
-                "maxResults": max_results,
-            },
+            f"{_JIRA_API}/issue/{issue_key}/comment",
+            json={"body": _text_to_adf(text)},
             auth=auth,
             headers={"Content-Type": "application/json"},
             timeout=30,
         )
-        if resp.status_code == 401:
-            logger.warning("Jira auth failed (HTTP 401) — check JIRA_API_TOKEN")
-            return None
+        if resp.status_code == 404:
+            logger.warning("Jira issue %s not found", issue_key)
+            return False
+        if resp.status_code >= 400:
+            # Jira's error body says exactly what was rejected; never
+            # discard it — a bare status code turned a diagnosable
+            # failure into a blind "400 Bad Request".
+            logger.warning("Jira comment post failed for %s: HTTP %d: %s",
+                           issue_key, resp.status_code,
+                           _jira_error_summary(resp))
+            return False
         resp.raise_for_status()
-        data = resp.json()
-        issues = data.get("issues", [])
-        total = data.get("total", len(issues))
-        if total > max_results:
-            logger.warning("Jira search returned %d of %d results — "
-                           "some may be missing", len(issues), total)
-        return issues
+        return True
     except requests.RequestException as exc:
-        logger.warning("Jira search failed: %s", exc)
-        return None
+        logger.warning("Jira comment post failed for %s: %s",
+                       issue_key, exc)
+        return False
+
+
+def _jira_error_summary(resp):
+    """Jira's errorMessages (or a truncated body) from a failed response."""
+    try:
+        data = resp.json()
+    except ValueError:
+        data = None
+    # Only an object carries errorMessages; a list or scalar body must
+    # fall back to the text, never raise — add_comment's caller relies
+    # on a False return (e.g. to deliver the deadline handover anyway).
+    if isinstance(data, dict):
+        messages = [str(m) for m in data.get("errorMessages") or []]
+        if messages:
+            return "; ".join(messages)[:500]
+    return (resp.text or "").strip()[:500]
 
 
 def enrich_ocpbugs(keys):

@@ -5,10 +5,14 @@ import os
 import unittest
 from unittest.mock import patch, MagicMock
 
+import requests
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from lib.jira_client import (  # noqa: E402
-    enrich_ocpbugs, search_cve_tickets, find_microshift_component_cves,
+    _adf_to_text, _text_to_adf, add_comment, enrich_ocpbugs,
+    find_microshift_component_cves, get_issue_comments,
+    search_cve_tickets,
 )
 
 
@@ -407,22 +411,106 @@ class TestFindMicroshiftComponentCves(unittest.TestCase):
 
 class TestJiraSearch(unittest.TestCase):
 
+    @staticmethod
+    def _page(issues, is_last, token=None):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = MagicMock()
+        body = {"issues": issues, "isLast": is_last}
+        if token:
+            body["nextPageToken"] = token
+        resp.json.return_value = body
+        return resp
+
     @patch("lib.jira_client.requests.post")
     @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
-    def test_pagination_warning(self, mock_post):
+    def test_single_page(self, mock_post):
         from lib.jira_client import _jira_search
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.json.return_value = {
-            "issues": [_mock_issue("OCPBUGS-1", "bug", "New")] * 50,
-            "total": 120,
-        }
-        mock_post.return_value = mock_resp
-        with self.assertLogs("lib.jira_client", level="WARNING") as cm:
+        issues = [_mock_issue("OCPBUGS-1", "bug", "New")]
+        mock_post.return_value = self._page(issues, is_last=True)
+        result = _jira_search("project = OCPBUGS")
+        self.assertEqual(result, issues)
+        self.assertEqual(mock_post.call_count, 1)
+
+    @patch("lib.jira_client.requests.post")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_follows_next_page_token_until_is_last(self, mock_post):
+        from lib.jira_client import _jira_search
+        page1 = [_mock_issue("OCPBUGS-1", "bug", "New")]
+        page2 = [_mock_issue("OCPBUGS-2", "bug", "New")]
+        mock_post.side_effect = [
+            self._page(page1, is_last=False, token="cursor-1"),
+            self._page(page2, is_last=True),
+        ]
+        result = _jira_search("project = OCPBUGS")
+        self.assertEqual(result, page1 + page2)
+        # The second request must carry the cursor.
+        self.assertEqual(
+            mock_post.call_args_list[1].kwargs["json"]["nextPageToken"],
+            "cursor-1")
+
+    @patch("lib.jira_client.requests.post")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_later_page_failure_returns_none(self, mock_post):
+        from lib.jira_client import _jira_search
+        failing = MagicMock()
+        failing.status_code = 500
+        failing.raise_for_status.side_effect = requests.HTTPError("500")
+        mock_post.side_effect = [
+            self._page([_mock_issue("OCPBUGS-1", "bug", "New")],
+                       is_last=False, token="cursor-1"),
+            failing,
+        ]
+        with self.assertLogs("lib.jira_client", level="WARNING"):
             result = _jira_search("project = OCPBUGS")
-        self.assertEqual(len(result), 50)
-        self.assertTrue(any("120" in msg for msg in cm.output))
+        self.assertIsNone(result)
+
+    @patch("lib.jira_client.requests.post")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_missing_token_with_is_last_false_returns_none(self, mock_post):
+        from lib.jira_client import _jira_search
+        mock_post.return_value = self._page(
+            [_mock_issue("OCPBUGS-1", "bug", "New")], is_last=False)
+        with self.assertLogs("lib.jira_client", level="WARNING"):
+            result = _jira_search("project = OCPBUGS")
+        self.assertIsNone(result)
+
+    @patch("lib.jira_client.requests.post")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_malformed_page_returns_none(self, mock_post):
+        from lib.jira_client import _jira_search
+        for body in (
+            {"issues": "not-a-list"},          # issues not a list
+            {"isLast": True},                  # issues field missing
+            ["not", "an", "object"],           # page not an object
+        ):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.raise_for_status = MagicMock()
+            resp.json.return_value = body
+            mock_post.return_value = resp
+            with self.assertLogs("lib.jira_client", level="WARNING"):
+                self.assertIsNone(_jira_search("project = OCPBUGS"))
+
+    @patch("lib.jira_client.requests.post")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_explicit_empty_final_page_is_complete(self, mock_post):
+        from lib.jira_client import _jira_search
+        mock_post.return_value = self._page([], is_last=True)
+        self.assertEqual(_jira_search("project = OCPBUGS"), [])
+
+    @patch("lib.jira_client.requests.post")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_page_cap_returns_none(self, mock_post):
+        from lib.jira_client import _jira_search
+        # isLast never arrives: every page offers another cursor.
+        page = self._page([_mock_issue("OCPBUGS-1", "bug", "New")],
+                          is_last=False, token="cursor")
+        mock_post.return_value = page
+        with self.assertLogs("lib.jira_client", level="WARNING"):
+            result = _jira_search("project = OCPBUGS", max_pages=3)
+        self.assertIsNone(result)
+        self.assertEqual(mock_post.call_count, 3)
 
     @patch("lib.jira_client.requests.post")
     @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
@@ -433,6 +521,146 @@ class TestJiraSearch(unittest.TestCase):
         mock_post.return_value = mock_resp
         result = _jira_search("project = OCPBUGS")
         self.assertIsNone(result)
+
+
+class TestAdfHelpers(unittest.TestCase):
+    def test_text_to_adf_roundtrip(self):
+        adf = _text_to_adf("line one\nline two")
+        self.assertEqual(adf["type"], "doc")
+        self.assertEqual(len(adf["content"]), 2)  # one paragraph per line
+        self.assertEqual(_adf_to_text(adf), "line oneline two")
+
+    def test_adf_to_text_nested(self):
+        adf = {"type": "doc", "version": 1, "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "hello "},
+                {"type": "text", "text": "world"},
+            ]},
+        ]}
+        self.assertEqual(_adf_to_text(adf), "hello world")
+
+    def test_adf_to_text_garbage(self):
+        self.assertEqual(_adf_to_text(None), "")
+        self.assertEqual(_adf_to_text("string"), "")
+        self.assertEqual(_adf_to_text({}), "")
+
+
+class TestIssueComments(unittest.TestCase):
+    @staticmethod
+    def _adf_body(text):
+        return _text_to_adf(text)
+
+    @patch("lib.jira_client.requests.get")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_get_flattens_adf_bodies(self, mock_get):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = MagicMock()
+        resp.json.return_value = {"comments": [
+            {"author": {"displayName": "Claude Bot"},
+             "body": self._adf_body("[zstream-executor] TEST FAILED — x"),
+             "created": "2026-12-04T10:00:00"},
+            {"author": {"displayName": "Human"},
+             "body": "plain string body",
+             "created": "2026-12-04T11:00:00"},
+        ]}
+        mock_get.return_value = resp
+        comments = get_issue_comments("USHIFT-7661")
+        self.assertEqual(comments[0]["body"],
+                         "[zstream-executor] TEST FAILED — x")
+        self.assertEqual(comments[0]["author"], "Claude Bot")
+        self.assertEqual(comments[1]["body"], "plain string body")
+
+    @patch("lib.jira_client.requests.get")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_get_failure_returns_none(self, mock_get):
+        resp = MagicMock()
+        resp.status_code = 500
+        resp.raise_for_status.side_effect = requests.HTTPError("500")
+        mock_get.return_value = resp
+        self.assertIsNone(get_issue_comments("USHIFT-7661"))
+
+    @staticmethod
+    def _comment_page(bodies, total):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = MagicMock()
+        resp.json.return_value = {
+            "total": total,
+            "comments": [{"author": {"displayName": "Bot"}, "body": b,
+                          "created": "2026-12-04T10:00:00"} for b in bodies],
+        }
+        return resp
+
+    @patch("lib.jira_client.requests.get")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_marker_on_a_later_page_is_found(self, mock_get):
+        # The marker is posted last, so on a busy ticket it lands on the
+        # final page: stopping at page one would read as "no marker" and
+        # repeat the action the marker records.
+        marker = "[zstream-executor] DEADLINE HANDED OVER — no build"
+        mock_get.side_effect = [
+            self._comment_page([f"chatter {i}" for i in range(2)], total=3),
+            self._comment_page([marker], total=3),
+        ]
+        comments = get_issue_comments("USHIFT-7661", max_results=2)
+        self.assertEqual(len(comments), 3)
+        self.assertEqual(comments[-1]["body"], marker)
+
+    @patch("lib.jira_client.requests.get")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_later_page_failure_returns_none(self, mock_get):
+        failing = MagicMock()
+        failing.status_code = 500
+        failing.raise_for_status.side_effect = requests.HTTPError("500")
+        mock_get.side_effect = [
+            self._comment_page(["a", "b"], total=4), failing,
+        ]
+        self.assertIsNone(get_issue_comments("USHIFT-7661", max_results=2))
+
+    @patch("lib.jira_client.requests.get")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_page_cap_returns_none_not_partial(self, mock_get):
+        # Full pages that never reach 'total': incomplete, so None
+        # rather than a list that merely looks complete.
+        mock_get.return_value = self._comment_page(["a", "b"], total=999)
+        with self.assertLogs("lib.jira_client", level="WARNING"):
+            self.assertIsNone(
+                get_issue_comments("USHIFT-7661", max_results=2, max_pages=3))
+        self.assertEqual(mock_get.call_count, 3)
+
+    @patch("lib.jira_client.requests.get")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_short_page_completes_without_total(self, mock_get):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = MagicMock()
+        resp.json.return_value = {"comments": [
+            {"author": {"displayName": "Bot"}, "body": "only one"}]}
+        mock_get.return_value = resp
+        comments = get_issue_comments("USHIFT-7661", max_results=50)
+        self.assertEqual(len(comments), 1)
+
+    @patch("lib.jira_client.requests.post")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_add_comment_posts_adf(self, mock_post):
+        resp = MagicMock()
+        resp.status_code = 201
+        resp.raise_for_status = MagicMock()
+        mock_post.return_value = resp
+        self.assertTrue(add_comment("USHIFT-7661", "marker text"))
+        body = mock_post.call_args.kwargs["json"]["body"]
+        self.assertEqual(body["type"], "doc")
+        self.assertEqual(_adf_to_text(body), "marker text")
+
+    @patch("lib.jira_client.requests.post")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_add_comment_failure(self, mock_post):
+        resp = MagicMock()
+        resp.status_code = 500
+        resp.raise_for_status.side_effect = requests.HTTPError("500")
+        mock_post.return_value = resp
+        self.assertFalse(add_comment("USHIFT-7661", "marker text"))
 
 
 if __name__ == "__main__":
