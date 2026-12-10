@@ -1,9 +1,9 @@
 ---
 name: innovation-label-check
 description: Use when checking whether unlabeled OCPEDGE tickets qualify for the OCPEDGE:Innovation label — evaluates a bounded batch against the reviewed edge-context innovation-labeling policy, caps label writes per run, and spot-checks matches and misses
-allowed-tools: Agent, AskUserQuestion, Write, Read, Bash, mcp__plugin_mcp-atlassian_mcp-atlassian__jira_search, mcp__plugin_mcp-atlassian_mcp-atlassian__jira_update_issue
+allowed-tools: Agent, AskUserQuestion, Write, Read, Bash, mcp__plugin_mcp-atlassian_mcp-atlassian__jira_search, mcp__plugin_mcp-atlassian_mcp-atlassian__jira_get_issue, mcp__plugin_mcp-atlassian_mcp-atlassian__jira_update_issue
 user-invocable: true
-argument-hint: "[batch-size:25] [cap:5] [--dry-run]"
+argument-hint: "[--write] [batch-size:25] [cap:5]"
 ---
 
 # Innovation Label Eligibility Check
@@ -42,6 +42,20 @@ reports_dir: .reports
 # Closed, Dev Complete, Testing, Release Pending
 ```
 
+### Rollout and operations
+
+- **Trigger**: this is a separate on-demand job (`/innovation-label-check`) — it
+  is NOT part of the weekly report, which stays read-only; weekly-report
+  integration is optional, not an acceptance criterion of this skill.
+- **Cadence**: weekly until the initial pass reports `complete: true`; after
+  that, changed tickets and policy revisions surface automatically via the
+  revision/policy tracking in the state file. Any restart frequency is safe:
+  the cursor and retryable state make a missed run harmless.
+- **Authorized Jira identity**: writes use the same authenticated identity as
+  the rest of the plugin (`JIRA_USERNAME` via `mcp-atlassian`). Only the write
+  step (below) is authorized to mutate issues, only via an explicit add-label
+  operation, and only for tickets in `to_label`.
+
 ## Procedure
 
 ### 1. Load the policy
@@ -53,16 +67,18 @@ stamp in the report.
 
 ### 2. Fetch the candidate pool
 
-Use MCP `jira_search` with (page through however many results the search returns —
+Use MCP `jira_search` (page through however many results the search returns —
 this is a read, batch sizing happens in the next step):
 
 ```text
-project = OCPEDGE AND labels != "OCPEDGE:Innovation" AND status not in (Closed, "Dev Complete", Testing, "Release Pending") ORDER BY created ASC
+project = OCPEDGE AND (labels IS EMPTY OR labels NOT IN ("OCPEDGE:Innovation")) AND status not in (Closed, "Dev Complete", Testing, "Release Pending") ORDER BY created ASC
 ```
 
-Tickets with other labels are in scope — only the missing `OCPEDGE:Innovation`
-label matters, and the JQL above does not depend on sprint membership. Save the
-raw issues JSON to `.reports/innovation_pool.json`.
+Both tickets with no Labels at all and tickets with other labels are in scope —
+only the missing `OCPEDGE:Innovation` label matters, and the query does not
+depend on sprint membership. (The `labels IS EMPTY OR` form exists because a
+bare `labels != "OCPEDGE:Innovation"` clause silently drops tickets whose
+Labels field is empty.) Save the raw issues JSON to `.reports/innovation_pool.json`.
 
 ### 3. Select the batch
 
@@ -70,14 +86,18 @@ raw issues JSON to `.reports/innovation_pool.json`.
 python3 plugins/edge-scrum/bin/innovation_scan.py select \
   --tickets .reports/innovation_pool.json \
   --state .reports/innovation_scan_state.json \
-  --batch-size <batch-size> --output .reports/innovation_batch.json
+  --batch-size <batch-size> --policy-version "<stamp from step 1>" \
+  --output .reports/innovation_batch.json
 ```
 
-The batch is oldest-first, stable, and skips tickets already evaluated in earlier
-passes (cursor in the state file) — older tickets are never starved by newer ones.
-The output reports `remaining_after_batch` and `complete` so you can tell the user
-how much of the backlog is left. Do not hand a bigger batch to the next step than
-was selected.
+The batch is oldest-first, stable, and skips tickets already evaluated **at the
+same revision and policy version** — older tickets are never starved by newer
+ones, and changed tickets or a changed policy are automatically re-evaluated.
+Tickets awaiting recheck (carried past the cap, or with a previously failed
+write) are always re-selected first; `recheck_due` lists them. The output
+reports `remaining_after_batch` and `complete` so you can tell the user how much
+of the backlog is left. Do not hand a bigger batch to the next step than was
+selected.
 
 ### 4. Evaluate each ticket against the policy
 
@@ -107,31 +127,70 @@ re-read those tickets against the policy, including the borderline framing ("doe
 this change what the team or product can do, or only improve what exists?").
 Correct any verdicts before proceeding.
 
-### 6. Apply the cap and persist state
+### 6. Produce the write plan (always a dry run)
 
 ```bash
 python3 plugins/edge-scrum/bin/innovation_scan.py apply \
   --tickets .reports/innovation_pool.json \
   --state .reports/innovation_scan_state.json \
   --verdicts .reports/innovation_verdicts.json \
-  --label-cap <cap> --output .reports/innovation_write_plan.json --write-state
+  --label-cap <cap> --output .reports/innovation_write_plan.json
 ```
 
 `apply` validates every verdict (enums, required criterion + quote for eligible,
 quote present in ticket text) and splits eligible results into `to_label` (at most
 `cap`, replenished eldest-first) and `carried_forward` (eligible beyond the cap).
+**`apply` never touches the state file** — progress is recorded only at step 8,
+after the write outcome is known, so a dry run or a failed write can never make
+a later scan skip a ticket that never received the label.
 
-### 7. Write labels (dry run first)
+### 7. Write labels (skipped in dry-run mode — the default for pilots)
 
-Unless `--dry-run` was requested, add the `OCPEDGE:Innovation` label **only to the
-tickets in `to_label`** from the write plan — nothing else. Use MCP
-`jira_update_issue` and add the label, preserving existing labels.
+Only if `--write` was passed (without it this whole step is skipped — the run is a dry run): for each ticket in `to_label`, **right before the
+write**, re-read the ticket with MCP `jira_get_issue` and confirm ALL of:
 
-Carried-forward matches are intentionally not labeled this run. On the next run,
-they are re-checked before writing (`recheck_required` in the state file): re-verify
-each ticket still qualifies, then include the re-verdicts in that run's batch.
+1. It is still in scope (not done-ish, still missing `OCPEDGE:Innovation`)
+2. Its evidence-relevant content is unchanged from what was evaluated
+   (compare the summary/description against the evidence quote; if the
+   `updated` timestamp advanced past evaluation, re-verdict instead of writing)
+3. The label is not already present (someone may have labeled it meanwhile)
 
-### 8. Report
+If any check fails, do not write that ticket — record it as failed and move on.
+Otherwise add the label with an **explicit add-label operation**
+(`jira_add_label` if available; otherwise `jira_update_issue` appending to the
+list of existing labels read in the re-check above — never a labels overwrite).
+Record the actual outcomes in `.reports/innovation_outcomes.json`:
+
+```json
+{"labeled": ["OCPEDGE-1"], "failed": [{"key": "OCPEDGE-3", "why": "out of scope on re-read"}]}
+```
+
+Carried-forward matches are intentionally not written this run; `select` will
+re-select them next run (`recheck_required`), where they must be re-verified
+before writing.
+
+### 8. Commit progress with the known outcomes
+
+```bash
+python3 plugins/edge-scrum/bin/innovation_scan.py commit \
+  --tickets .reports/innovation_pool.json \
+  --state .reports/innovation_scan_state.json \
+  --verdicts .reports/innovation_verdicts.json \
+  --outcomes .reports/innovation_outcomes.json \
+  --label-cap <cap> --policy-version "<stamp from step 1>"
+```
+
+`commit` records progress only for tickets whose outcome is known: resolved
+verdicts (not-eligible, insufficient-evidence, eligible + labeled) are marked
+evaluated at their current revision and cleared from every carry list; eligible
+tickets whose write failed or was never attempted stay retryable and are
+re-selected next run. In a pure dry run, `outcomes` is `{"labeled": [], "failed": []}`
+— and eligible tickets still wait for their write later.
+
+Run it even for dry runs: commit also records non-eligible verdicts so progress
+isn't re-done. A `commit` error leaves the state file untouched.
+
+### 9. Report
 
 Write `.reports/innovation_check_<YYYY-MM-DD>.md`:
 
@@ -147,5 +206,17 @@ Write `.reports/innovation_check_<YYYY-MM-DD>.md`:
 
 - Never decide eligibility from anything other than the loaded policy text plus the ticket's own content.
 - Never write the label outside the `to_label` list, and never exceed the cap.
+- Never overwrite labels — always an explicit add operation, after the pre-write re-read.
+- Never persist state before write outcomes are known; `apply` is always a dry run, `commit` runs last.
 - Never take "the newest N" — always continue the stable oldest-first pass.
-- Keep the run read-only for the pilot: until a pilot batch has been spot-checked and its verdicts look sound, pass `--dry-run` (or simply skip step 7).
+- Dry-run is the default: labeling requires the explicit `--write` argument. Until a pilot batch has been spot-checked and its verdicts look sound, run without `--write`.
+
+### Stage verification (before production writes)
+
+Verify against a Stage/rest Jira project that:
+
+1. An eligible ticket receives the label; its existing labels are preserved
+2. Non-qualifying tickets are left untouched
+3. A rerun with no verdict changes makes no edit (idempotent)
+4. A failed write is retried and succeeds on the next run (retryable state)
+5. `apply` alone never modifies the state file

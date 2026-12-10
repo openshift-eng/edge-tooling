@@ -9,28 +9,33 @@ deterministically:
 * **select** — from a pool of OCPEDGE tickets (fetched via MCP ``jira_search``),
   pick the next bounded batch of tickets that lack the ``OCPEDGE:Innovation``
   label and are not in a done-ish status, in a *stable, oldest-first* order
-  (never "newest 25 every week"), skipping tickets already evaluated in
-  earlier passes. The cursor lives in a state file, so a pass that does not
-  fit the run's budget resumes where it stopped.
-* **apply** — validate agent verdicts, enforce the per-run label-write cap
-  (default 5, so a bad classification rule cannot mislabel the whole backlog
-  at once), carry matches beyond the cap forward with a recheck requirement,
-  and update the state file.
+  (never "newest 25 every week"), skipping tickets already evaluated **at the
+  same ticket revision and policy version** — so a changed ticket or a changed
+  policy becomes a candidate again. Tickets awaiting recheck (carried forward
+  past the label cap, or with failed writes) are always re-selected.
+* **apply** — validate agent verdicts and produce a **write plan**. Always a
+  pure dry run: never touches the state file. Eligible verdicts must state the
+  matched criterion and quote supporting ticket text; ``apply`` verifies the
+  quote actually appears in the ticket.
+* **commit** — run **after** the Jira writes, with the actual outcomes
+  (``{"labeled": [...], "failed": [...]}``): record progress only for tickets
+  whose outcome is known. Not-eligible and insufficient-evidence verdicts are
+  marked evaluated only at commit time; eligible tickets whose write was not
+  attempted or failed stay retryable (carried forward, recheck required) and
+  are never skipped by a later scan.
 
 Verdicts (produced by the agent, applying the policy text to each ticket):
 
     eligible | not-eligible | insufficient-evidence
 
-Eligible verdicts must state the matched criterion and quote supporting ticket
-text; ``apply`` verifies the quote actually appears in the ticket before it can
-be labeled.
-
 Usage:
 
     python3 innovation_scan.py select --tickets pool.json --state state.json \
-        [--batch-size 25] [--output batch.json]
+        [--batch-size 25] [--policy-version <stamp>] [--output batch.json]
     python3 innovation_scan.py apply --tickets pool.json --state state.json \
         --verdicts verdicts.json [--label-cap 5] [--output write_plan.json]
+    python3 innovation_scan.py commit --tickets pool.json --state state.json \
+        --verdicts verdicts.json --outcomes outcomes.json [--label-cap 5]
 """
 
 from __future__ import annotations
@@ -91,6 +96,7 @@ def as_issue(raw) -> Dict:
         "issuetype": (fields.get("issuetype") or {}).get("name") or "",
         "labels": fields.get("labels") or [],
         "created": fields.get("created") or "",
+        "updated": fields.get("updated") or fields.get("created") or "",
     }
 
 
@@ -109,18 +115,39 @@ def load_state(path: str) -> Dict:
     state = load_json(path) if os.path.exists(path) else {}
     for key in ("evaluated", "carried_forward", "recheck_required"):
         state.setdefault(key, [])
+    state.setdefault("revisions", {})
     if any(not isinstance(state[key], list) for key in
-           ("evaluated", "carried_forward", "recheck_required")):
-        raise ScanError(f"corrupt state file {path}: expected lists")
+           ("evaluated", "carried_forward", "recheck_required")) \
+            or not isinstance(state["revisions"], dict):
+        raise ScanError(f"corrupt state file {path}: expected lists and a revisions map")
     return state
 
 
-def is_candidate(issue: Dict, evaluated: set) -> bool:
+def policy_changed(state: Dict, policy_version: Optional[str]) -> bool:
+    """True when a given policy version differs from the recorded one.
+
+    A policy revision invalidates earlier verdicts: every in-scope ticket
+    becomes a candidate again for rescanning.
+    """
+    if not policy_version:
+        return False
+    recorded = state.get("policy_version")
+    return recorded is not None and recorded != policy_version
+
+
+def is_candidate(issue: Dict, state: Dict, policy_version: Optional[str] = None) -> bool:
     if INNOVATION_LABEL in issue["labels"]:
         return False
     if issue["status"] in DONE_STATUSES:
         return False
-    return issue["key"] not in evaluated
+    if issue["key"] in state["recheck_required"]:
+        return True  # carried forward or a failed write — always retryable
+    if policy_changed(state, policy_version):
+        return True  # criteria changed — rescan affected tickets
+    if issue["key"] not in state["evaluated"]:
+        return True
+    # Evaluated at an older ticket revision — the ticket changed; re-evaluate.
+    return state["revisions"].get(issue["key"]) != issue["updated"]
 
 
 def sort_candidates(issues: List[Dict]) -> List[Dict]:
@@ -129,22 +156,21 @@ def sort_candidates(issues: List[Dict]) -> List[Dict]:
     return sorted(issues, key=lambda issue: (issue["created"], issue["key"]))
 
 
-def select_batch(pool: List[Dict], state: Dict, batch_size: int) -> Dict:
+def select_batch(pool: List[Dict], state: Dict, batch_size: int,
+                 policy_version: Optional[str] = None) -> Dict:
     issues = [as_issue(raw) for raw in pool]
-    evaluated = set(state["evaluated"])
-    candidates = sort_candidates([i for i in issues if is_candidate(i, evaluated)])
+    candidates = sort_candidates(
+        [i for i in issues if is_candidate(i, state, policy_version)])
     batch = candidates[:batch_size]
     remaining = len(candidates) - len(batch)
     return {
         "batch": batch,
+        "policy_changed": policy_changed(state, policy_version),
+        "recheck_due": sorted(set(state["recheck_required"]) &
+                              {i["key"] for i in issues}),
         "scanned_so_far": len(state["evaluated"]),
         "remaining_after_batch": remaining,
         "complete": remaining == 0,
-        "state_snapshot": {
-            "evaluated": len(state["evaluated"]),
-            "carried_forward": state["carried_forward"],
-            "recheck_required": state["recheck_required"],
-        },
     }
 
 
@@ -178,6 +204,7 @@ def validate_verdict(verdict: Dict, issues: Dict[str, Dict]) -> Dict:
 
 
 def apply_verdicts(pool: List[Dict], state: Dict, raw_verdicts: List[Dict], label_cap: int) -> Dict:
+    """Validate verdicts and produce the write plan. Pure: never touches state."""
     issues = {issue["key"]: issue for issue in (as_issue(raw) for raw in pool)}
     verdicts = [validate_verdict(v, issues) for v in raw_verdicts]
 
@@ -186,20 +213,6 @@ def apply_verdicts(pool: List[Dict], state: Dict, raw_verdicts: List[Dict], labe
     eligible.sort(key=lambda v: (issues[v["key"]]["created"], v["key"]))
 
     to_label, carried = eligible[:label_cap], eligible[label_cap:]
-    carried_keys = {v["key"] for v in carried}
-    resolved = {v["key"] for v in verdicts if v["verdict"] != "eligible"} | {
-        v["key"] for v in to_label}  # labeled this run — no longer waiting
-    # A previously carried ticket leaves the list when it is resolved; new matches
-    # past the cap join the list and MUST be rechecked before a later run writes them.
-    still_carried = (set(state["carried_forward"]) - resolved) | carried_keys
-    new_state = {
-        "evaluated": sorted(set(state["evaluated"]) | {v["key"] for v in verdicts},
-                            key=lambda k: (issues[k]["created"], k) if k in issues else ("", k)),
-        "carried_forward": sorted(still_carried),
-        "recheck_required": sorted(set(state["recheck_required"]) | carried_keys),
-        "label_cap_per_run": label_cap,
-        "updated": _now(),
-    }
     return {
         "verdicts": verdicts,
         "stats": {
@@ -214,6 +227,83 @@ def apply_verdicts(pool: List[Dict], state: Dict, raw_verdicts: List[Dict], labe
         },
         "to_label": to_label,          # the ONLY tickets allowed a label write this run
         "carried_forward": carried,    # eligible past the cap — recheck before writing
+    }
+
+
+def commit_outcomes(pool: List[Dict], state: Dict, raw_verdicts: List[Dict],
+                    outcomes: Dict, label_cap: int) -> Dict:
+    """Record progress only after the Jira write outcome is known.
+
+    Runs AFTER the writer attempted the writes from the ``to_label`` plan.
+    ``outcomes`` is ``{"labeled": [keys], "failed": [keys]}`` — keys the
+    authorized writer actually labeled or failed to label.
+
+    * ``not-eligible`` / ``insufficient-evidence`` → evaluated (cleared from
+      every carry list).
+    * eligible + write succeeded → evaluated, cleared from carry lists.
+    * eligible + write failed or never attempted → NOT evaluated; carried
+      forward and marked recheck-required so a later scan retries it.
+    * eligible past the cap → stays carried forward / recheck-required.
+
+    Ticket revisions (the Jira ``updated`` timestamp at write time, re-read by
+    the writer) and the policy version are recorded so a changed ticket or a
+    changed policy is re-evaluated instead of skipped.
+    """
+    plan = apply_verdicts(pool, state, raw_verdicts, label_cap)
+    issues = {issue["key"]: issue for issue in (as_issue(raw) for raw in pool)}
+    verdicts = {v["key"]: v for v in plan["verdicts"]}
+
+    labeled = {k for k in outcomes.get("labeled", []) if k in verdicts}
+    failed = {k for k in outcomes.get("failed", []) if k in verdicts}
+    unexpected = ({k for k in outcomes.get("labeled", []) + outcomes.get("failed", [])}
+                  - set(verdicts))
+    if unexpected:
+        raise ScanError(
+            f"outcomes name tickets with no verdict this run: {sorted(unexpected)}")
+
+    resolved = set()      # decided this run; never scan again at this revision
+    retryable = set()     # eligible but unlabeled — retryable, never skipped
+    for key, verdict in verdicts.items():
+        issue = issues[key]
+        if verdict["verdict"] != "eligible":
+            resolved.add(key)
+        elif key in labeled:
+            resolved.add(key)
+        elif key in failed or key in {v["key"] for v in plan["to_label"]}:
+            # Write failed or was planned but outcome unknown — retryable.
+            retryable.add(key)
+        else:
+            # Eligible past the cap: stays pending a recheck.
+            retryable.add(key)
+
+    carried_keys = set(state["carried_forward"])
+    for key in resolved:
+        carried_keys.discard(key)  # resolved verdicts clear any stale carry state
+
+    revisions = dict(state["revisions"])
+    for key in resolved:
+        revisions[key] = issues[key]["updated"]
+
+    new_state = {
+        "evaluated": sorted(set(state["evaluated"]) | resolved,
+                            key=lambda k: (issues[k]["created"], k) if k in issues else ("", k)),
+        "revisions": revisions,
+        "carried_forward": sorted(carried_keys | retryable),
+        "recheck_required": sorted((set(state["recheck_required"]) - resolved) | retryable),
+        "policy_version": state.get("policy_version"),
+        "label_cap_per_run": label_cap,
+        "updated_at": _now(),
+    }
+    return {
+        "stats": {
+            "resolved": len(resolved),
+            "labeled": len(labeled),
+            "failed_writes": len(failed & {v["key"] for v in plan["to_label"]}),
+            "retryable": len(retryable),
+            **plan["stats"],
+        },
+        "resolved": sorted(resolved),
+        "retryable": sorted(retryable),
         "new_state": new_state,
     }
 
@@ -230,42 +320,69 @@ def main(argv=None) -> int:
     p_select.add_argument("--tickets", required=True, help="JSON pool from jira_search")
     p_select.add_argument("--state", required=True)
     p_select.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+    p_select.add_argument("--policy-version", default=None,
+                          help="version stamp from load_policy.py; a difference triggers a rescan")
     p_select.add_argument("--output", help="write batch JSON here (default: stdout)")
 
-    p_apply = sub.add_parser("apply", help="validate verdicts, enforce the cap, update state")
+    p_apply = sub.add_parser("apply", help="validate verdicts, produce the capped write plan")
     p_apply.add_argument("--tickets", required=True)
     p_apply.add_argument("--state", required=True)
     p_apply.add_argument("--verdicts", required=True, help="JSON list of agent verdicts")
     p_apply.add_argument("--label-cap", type=int, default=DEFAULT_LABEL_CAP)
     p_apply.add_argument("--output", help="write plan JSON here (default: stdout)")
-    p_apply.add_argument("--write-state", action="store_true",
-                         help="persist new_state to --state (dry run without it)")
+
+    p_commit = sub.add_parser(
+        "commit", help="record progress after the Jira writes, using actual outcomes")
+    p_commit.add_argument("--tickets", required=True)
+    p_commit.add_argument("--state", required=True)
+    p_commit.add_argument("--verdicts", required=True)
+    p_commit.add_argument("--outcomes", required=True,
+                          help='JSON object: {"labeled": [keys], "failed": [keys]}')
+    p_commit.add_argument("--label-cap", type=int, default=DEFAULT_LABEL_CAP)
+    p_commit.add_argument("--policy-version", default=None,
+                          help="policy version this run evaluated under")
+    p_commit.add_argument("--output", help="write result JSON here (default: stdout)")
 
     args = parser.parse_args(argv)
     try:
         if args.command == "select":
             if args.batch_size < 1:
                 raise ScanError("--batch-size must be >= 1")
-            result = select_batch(_pool(args), load_state(args.state), args.batch_size)
+            result = select_batch(_pool(args), load_state(args.state), args.batch_size,
+                                  args.policy_version)
+        elif args.command == "apply":
+            if args.label_cap < 1:
+                raise ScanError("--label-cap must be >= 1")
+            raw_verdicts = load_json(args.verdicts)
+            if not isinstance(raw_verdicts, list):
+                raise ScanError("--verdicts must be a JSON list")
+            # apply is always a pure dry run: it never writes the state file.
+            result = apply_verdicts(_pool(args), load_state(args.state), raw_verdicts,
+                                    args.label_cap)
         else:
             if args.label_cap < 1:
                 raise ScanError("--label-cap must be >= 1")
             raw_verdicts = load_json(args.verdicts)
             if not isinstance(raw_verdicts, list):
                 raise ScanError("--verdicts must be a JSON list")
-            result = apply_verdicts(_pool(args), load_state(args.state), raw_verdicts,
-                                    args.label_cap)
-            if args.write_state:
-                write_json(args.state, result["new_state"])
+            outcomes = load_json(args.outcomes)
+            if not isinstance(outcomes, dict):
+                raise ScanError('--outcomes must be a JSON object like '
+                                '{"labeled": [...], "failed": [...]}')
+            result = commit_outcomes(_pool(args), load_state(args.state), raw_verdicts,
+                                    outcomes, args.label_cap)
+            if args.policy_version:
+                result["new_state"]["policy_version"] = args.policy_version
+            # Only commit persists — and only after write outcomes are known.
+            write_json(args.state, result["new_state"])
     except ScanError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    text = json.dumps(result, indent=2, ensure_ascii=False)
     if args.output:
         write_json(args.output, result)
     else:
-        print(text)
+        print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
 
 

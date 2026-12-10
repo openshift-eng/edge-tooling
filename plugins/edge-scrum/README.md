@@ -71,12 +71,12 @@ See [`skills/release-health/README.md`](skills/release-health/README.md) for ful
 
 #### `innovation-label-check`
 
-Checks whether OCPEDGE tickets missing the `OCPEDGE:Innovation` label qualify for it — evaluated against the **reviewed policy** [`procedures/innovation-labeling.md`](https://github.com/openshift-eng/edge-context/blob/main/procedures/innovation-labeling.md) in edge-context ([PR #123](https://github.com/openshift-eng/edge-context/pull/123)), fetched at runtime by [`bin/load_policy.py`](bin/load_policy.py) via `gh`. The criteria live only in that document — never in the code. Each ticket gets a verdict (`eligible` / `not-eligible` / `insufficient-evidence`); eligible verdicts must name the matched category and quote supporting ticket text, which [`bin/innovation_scan.py`](bin/innovation_scan.py) verifies. Batches are bounded (pilot: 25/run) but cover the whole backlog over time in a stable oldest-first order with a persistent cursor — never the newest slice every run. Label writes are capped at 5 per run (bad rule ⇒ bounded damage); eligible matches beyond the cap are carried forward and rechecked before a later run writes them. Independent of sprint membership; done-ish statuses are excluded per law 07.
+Checks whether OCPEDGE tickets missing the `OCPEDGE:Innovation` label qualify for it — evaluated against the **reviewed policy** [`procedures/innovation-labeling.md`](https://github.com/openshift-eng/edge-context/blob/main/procedures/innovation-labeling.md) in edge-context ([PR #123](https://github.com/openshift-eng/edge-context/pull/123)), fetched at runtime by [`bin/load_policy.py`](bin/load_policy.py) via `gh`. The criteria live only in that document — never in the code. Each ticket gets a verdict (`eligible` / `not-eligible` / `insufficient-evidence`); eligible verdicts must name the matched category and quote supporting ticket text, which [`bin/innovation_scan.py`](bin/innovation_scan.py) verifies. Batches are bounded (pilot: 25/run) but cover the whole backlog over time in a stable oldest-first order — tickets with no labels at all and tickets with other labels are both in scope, and changed tickets or changed policy versions are automatically re-evaluated. Label writes are **dry by default** (`--write` to enable), capped at 5 per run, with a mandatory pre-write re-read of each ticket (still in scope, evidence unchanged, label not yet present) and an explicit add-label operation that preserves existing labels; state is committed only after write outcomes are known, so a dry run or a failed write leaves the ticket retryable instead of skipped. Independent of sprint membership; done-ish statuses are excluded per law 07.
 
 **Usage:**
 
 ```shell
-/innovation-label-check [batch-size:25] [cap:5] [--dry-run]
+/innovation-label-check [--write] [batch-size:25] [cap:5]
 ```
 
 See [`skills/innovation-label-check/SKILL.md`](skills/innovation-label-check/SKILL.md) for the full procedure.
