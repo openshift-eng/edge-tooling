@@ -201,6 +201,18 @@ class TestClassifyValidation(unittest.TestCase):
                                {"check": "rpm_ok", "status": "PASS"}])
         self.assertEqual(classify_validation(out), "failed")
 
+    def test_confirmed_missing_build_beats_unavailable_shipment(self):
+        # A confirmed "no Brew build" is knowable on its own: a flaky
+        # shipment lookup must not downgrade it to inconclusive, or the
+        # version retries past its deadline instead of handing over.
+        out = _validation(build_found=False, shipment_found=None,
+                          rpm=[{"check": "rpm_packages_list", "status": "FAIL"}])
+        self.assertEqual(classify_validation(out), "not_ready")
+
+    def test_unavailable_shipment_alone_is_inconclusive(self):
+        out = _validation(shipment_found=None)
+        self.assertEqual(classify_validation(out), "inconclusive")
+
     def test_vpn_down_is_inconclusive(self):
         # The producer's combined VPN-down flags: it cannot query Brew,
         # so it reports build_found=False alongside vpn_ok=False. That

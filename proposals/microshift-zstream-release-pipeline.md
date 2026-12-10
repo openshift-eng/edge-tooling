@@ -190,13 +190,21 @@ so the next run's reattempt sees a fresh cache.
 
 ### Failure handling (no retries)
 
-Release testing runs **once**. Any job or scenario failure posts to the
-notifications channel with the job links, the PR link and the failure
-summary for the team to debug, and the version is marked `FAILED` — the
-pipeline performs no further write actions on it. Retriggering is a human
-decision (a person can rerun the release-testing step or post `/test`
-comments on the PR); the reconciler picks the version back up on its next
-run if the external state changes. Transient *infrastructure* failures
+A first-attempt job failure is **not** terminal: the CI doctor
+(rebase-bot) retries failed jobs on open PRs daily, so the pipeline
+reports "will be reattempted" and waits. A failure that persists after
+that retry — or a scenario mismatch, which is terminal at once — posts
+to the notifications channel with the job links, the PR link and the
+failure summary, and the version is marked `FAILED`.
+
+`FAILED` is **sticky**: it is recorded as a marker comment on the
+release PR, so later runs re-derive it and perform no further write
+actions. A human who retriggers the jobs and gets them green must
+therefore also clear that record (delete the
+`[zstream-executor] TEST FAILED` comment) for the pipeline to resume
+the version; otherwise the remaining steps — upload, PR completion,
+the REL_PREP ask — are finished manually with the
+`microshift-release` skills. Transient *infrastructure* failures
 (VPN down, preflight credential problems, a CI wait outliving its budget,
 download/upload errors) are different: they do not fail the version —
 the run exits cleanly and the next scheduled run retries them — but each
@@ -208,10 +216,11 @@ S3 hiccup gets eyes the same morning instead of after Tuesday's retry.
 
 1. `download` + `upload` — CI artifacts to the existing S3 location.
 2. Slack to `#edge`: version, test summary, S3 links, PR link.
-3. Move the RPM advisory to **REL_PREP** via the Errata API. Note: Errata
-   enforces entry criteria (RPMDiff, cnv-todo, etc.); the automated call
-   succeeds only when the advisory is actually clean, which is the desired
-   behavior — the pipeline cannot force a dirty advisory through.
+3. Ask a human to move the RPM advisory to **REL_PREP** — the success
+   notification carries that request; the pipeline does not perform the
+   transition itself. (Errata enforces its own entry criteria — RPMDiff,
+   cnv-todo and so on — so the move succeeds only when the advisory is
+   actually clean, whoever makes it.)
 4. Ask docs for the `docs_approved` label: Jira comment on the release
    ticket (or docs-channel Slack ping) with the shipped version and notes
    link. A human applies the label.
@@ -398,12 +407,19 @@ default; `--execute` for mutating actions), with unit tests. deltas from
 the draft above, decided during implementation:
 
 - **Part 1 runs Friday 09:00 IST** (step 0a → review → ticket creation),
-  and the executor runs **Monday–Thursday 09:00 IST** (Monday is the main
-  run; Tue–Thu reattempt pending versions). Each stream's artifact
-  deadline is **its own release day at 09:00 IST** (5.0/4.22/4.21
-  Tuesday, 4.20/4.19 Wednesday, 4.18/4.16 Thursday), judged on a fresh
+  and the executor runs **Monday–Thursday at 09:00 and 15:00 IST**
+  (`cron: 30 3,9 * * 1-4`; Monday morning is the main run, the later
+  runs reattempt pending versions). Each stream's artifact deadline is
+  **its own release day at 09:00 IST** (5.0/4.22/4.21 Tuesday,
+  4.20/4.19 Wednesday, 4.18/4.16 Thursday), judged on a fresh
   validation: a deadline-day run whose artifacts landed overnight still
   proceeds with testing instead of handing over on stale information.
+- **Only 4.21 and newer are handled.** Prow release testing exists for
+  4.21+; older streams (4.20, 4.19, 4.18, 4.16) release-test on Jenkins
+  and are skipped at discovery — they get no testing, no deadline
+  handover and no notifications from this pipeline, and continue
+  through the existing manual process. Their release days are listed
+  above only because the deadline table is shared.
 - **Stale build cache is handled programmatically**: on a preflight
   cache miss the executor creates the release-testing PR and runs a new
   `refresh-cache` action in `run_ci-testing.sh` — `manage_build_cache.sh

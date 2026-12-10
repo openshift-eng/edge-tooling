@@ -663,6 +663,21 @@ def validate_shipment_yaml(shipment, release_type):
 
     content = shipment.get("yaml_content")
     if content is None:
+        # The YAML could not be fetched or parsed. Returning only the
+        # count check would drop the remaining checks from the result
+        # entirely, and a consumer that classifies on statuses (the
+        # z-stream executor) would read their absence as "nothing
+        # failed" and call the artifacts ready. Report them as
+        # retryable instead.
+        unchecked = ["bootc_stage_advisory_url"]
+        if release_type in ("X", "Y", "XY"):
+            unchecked = ["bootc_shipment_xy0_type",
+                         "bootc_shipment_xy0_release_notes",
+                         "bootc_prod_xy0_type",
+                         "bootc_prod_advisory_url"] + unchecked
+        for check_id in unchecked:
+            _check(check_id, None,
+                   "Shipment YAML unavailable — retryable")
         return results
 
     # X/Y-only checks

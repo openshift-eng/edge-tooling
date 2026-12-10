@@ -205,10 +205,18 @@ def list_pr_jobs(pr_number):
     url = f"{GCS_API}?prefix={GCS_PR_PREFIX}/{pr_number}/&delimiter=/"
     resp = _http_get(url)
     if resp is None or resp.status_code != 200:
-        logger.warning("GCS API returned %s for PR %s", resp.status_code if resp else "None", pr_number)
-        return []
+        # None, not []: a failed listing is not an empty one. Reported as
+        # empty it reads as "no job has started", which would have the
+        # caller submit jobs that are already running.
+        logger.warning("GCS API returned %s for PR %s",
+                       resp.status_code if resp else "None", pr_number)
+        return None
 
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError:
+        logger.warning("GCS job listing for PR %s was not JSON", pr_number)
+        return None
     prefixes = data.get("prefixes", [])
     prefix_to_strip = f"{GCS_PR_PREFIX}/{pr_number}/"
     return [p.replace(prefix_to_strip, "").rstrip("/") for p in prefixes]

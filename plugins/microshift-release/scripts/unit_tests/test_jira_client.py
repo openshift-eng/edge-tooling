@@ -580,6 +580,67 @@ class TestIssueComments(unittest.TestCase):
         mock_get.return_value = resp
         self.assertIsNone(get_issue_comments("USHIFT-7661"))
 
+    @staticmethod
+    def _comment_page(bodies, total):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = MagicMock()
+        resp.json.return_value = {
+            "total": total,
+            "comments": [{"author": {"displayName": "Bot"}, "body": b,
+                          "created": "2026-12-04T10:00:00"} for b in bodies],
+        }
+        return resp
+
+    @patch("lib.jira_client.requests.get")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_marker_on_a_later_page_is_found(self, mock_get):
+        # The marker is posted last, so on a busy ticket it lands on the
+        # final page: stopping at page one would read as "no marker" and
+        # repeat the action the marker records.
+        marker = "[zstream-executor] DEADLINE HANDED OVER — no build"
+        mock_get.side_effect = [
+            self._comment_page([f"chatter {i}" for i in range(2)], total=3),
+            self._comment_page([marker], total=3),
+        ]
+        comments = get_issue_comments("USHIFT-7661", max_results=2)
+        self.assertEqual(len(comments), 3)
+        self.assertEqual(comments[-1]["body"], marker)
+
+    @patch("lib.jira_client.requests.get")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_later_page_failure_returns_none(self, mock_get):
+        failing = MagicMock()
+        failing.status_code = 500
+        failing.raise_for_status.side_effect = requests.HTTPError("500")
+        mock_get.side_effect = [
+            self._comment_page(["a", "b"], total=4), failing,
+        ]
+        self.assertIsNone(get_issue_comments("USHIFT-7661", max_results=2))
+
+    @patch("lib.jira_client.requests.get")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_page_cap_returns_none_not_partial(self, mock_get):
+        # Full pages that never reach 'total': incomplete, so None
+        # rather than a list that merely looks complete.
+        mock_get.return_value = self._comment_page(["a", "b"], total=999)
+        with self.assertLogs("lib.jira_client", level="WARNING"):
+            self.assertIsNone(
+                get_issue_comments("USHIFT-7661", max_results=2, max_pages=3))
+        self.assertEqual(mock_get.call_count, 3)
+
+    @patch("lib.jira_client.requests.get")
+    @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
+    def test_short_page_completes_without_total(self, mock_get):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = MagicMock()
+        resp.json.return_value = {"comments": [
+            {"author": {"displayName": "Bot"}, "body": "only one"}]}
+        mock_get.return_value = resp
+        comments = get_issue_comments("USHIFT-7661", max_results=50)
+        self.assertEqual(len(comments), 1)
+
     @patch("lib.jira_client.requests.post")
     @patch.dict(os.environ, {"JIRA_API_TOKEN": "tok", "JIRA_USERNAME": "user"})
     def test_add_comment_posts_adf(self, mock_post):

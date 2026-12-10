@@ -51,6 +51,25 @@ def _require_pr(version_info):
     return pr
 
 
+def _require_job_listing(action, pr_number):
+    """List the PR's GCS jobs, or exit with an error.
+
+    A failed listing must never read as "no jobs have run": callers use
+    it to decide whether to submit jobs, and an empty-looking failure
+    would resubmit jobs that are already running.
+    """
+    gcs_jobs = prow.list_pr_jobs(pr_number)
+    if gcs_jobs is None:
+        print(json.dumps({
+            "action": action,
+            "status": "error",
+            "message": (f"Could not list CI jobs for PR #{pr_number} "
+                        "(GCS listing failed); retry later."),
+        }))
+        sys.exit(1)
+    return gcs_jobs
+
+
 def _format_status_table(version_info, pr, statuses):
     """Format job statuses as a human-readable table."""
     lines = [
@@ -382,7 +401,7 @@ def cmd_scenarios(args):
     pr = _require_pr(v)
     pr_number = pr["number"]
 
-    gcs_jobs = prow.list_pr_jobs(pr_number)
+    gcs_jobs = _require_job_listing("scenarios", pr_number)
     matched = prow.match_ci_jobs(gcs_jobs, v["minor"])
     statuses = prow.fetch_all_job_statuses(pr_number, matched, v["minor"])
 
@@ -588,21 +607,29 @@ def _pr_comments(pr_number):
         list[dict] or None on fetch/parse failure.
     """
     result = subprocess.run(
-        ["gh", "api",
+        ["gh", "api", "--paginate", "--slurp",
          f"repos/{prow.GH_REPO}/issues/{pr_number}/comments?per_page=100"],
         capture_output=True, text=True,
     )
     if result.returncode != 0:
         return None
     try:
-        data = json.loads(result.stdout)
+        pages = json.loads(result.stdout)
     except ValueError:
         return None
-    if not isinstance(data, list):
+    # --slurp wraps each page's array in an outer array; every page must
+    # be read before concluding a marker is absent, since the markers
+    # this feeds are posted last and would fall on the final page.
+    if not isinstance(pages, list):
         return None
+    comments = []
+    for page in pages:
+        if not isinstance(page, list):
+            return None
+        comments.extend(c for c in page if isinstance(c, dict))
     return [{"author": {"login": (c.get("user") or {}).get("login", "")},
              "body": c.get("body", "")}
-            for c in data if isinstance(c, dict)]
+            for c in comments]
 
 
 def _is_trusted_author(comment, trusted_login=None):
@@ -1038,7 +1065,7 @@ def cmd_trigger(args):
     pr = _require_pr(v)
 
     logger.info("Fetching job statuses for PR #%s...", pr["number"])
-    gcs_jobs = prow.list_pr_jobs(pr["number"])
+    gcs_jobs = _require_job_listing("trigger", pr["number"])
     matched = prow.match_ci_jobs(gcs_jobs, v["minor"])
     statuses = prow.fetch_all_job_statuses(pr["number"], matched, v["minor"])
 
@@ -1116,7 +1143,7 @@ def cmd_status(args):
     pr = _require_pr(v)
 
     logger.info("Fetching job list from GCS for PR #%s...", pr["number"])
-    gcs_jobs = prow.list_pr_jobs(pr["number"])
+    gcs_jobs = _require_job_listing("status", pr["number"])
     matched = prow.match_ci_jobs(gcs_jobs, v["minor"])
 
     logger.info("Fetching build statuses...")
@@ -1157,7 +1184,17 @@ def cmd_complete(args):
         if closed and not isinstance(closed, list):
             trusted_login = _trusted_login()
             comments = _pr_comments(closed["number"])
-            has_record = comments is not None and _has_trusted_completion_record(
+            if comments is None:
+                # Unresolved read: posting the completion record now
+                # could duplicate one already there.
+                print(json.dumps({
+                    "action": "complete",
+                    "status": "error",
+                    "message": (f"could not read comments on PR "
+                                f"#{closed['number']}; retry later"),
+                }))
+                sys.exit(1)
+            has_record = _has_trusted_completion_record(
                 comments, v["version"], trusted_login)
             if not has_record:
                 if not args.execute:
@@ -1274,9 +1311,12 @@ def cmd_complete(args):
         if len(parts) != 3 or "null" in parts:
             return None
         owner, repo_name, ref_name = parts
-        # The documented singular ref route; the slash in "heads/…"
-        # is percent-encoded in the path.
+        # Reading a single ref is the singular route; deleting one is
+        # the plural route. Using the singular path for DELETE 404s,
+        # which would leave the branch behind and report it as
+        # undeletable. The slash in "heads/…" is percent-encoded.
         ref = f"repos/{owner}/{repo_name}/git/ref/heads%2F{ref_name}"
+        ref_delete = f"repos/{owner}/{repo_name}/git/refs/heads%2F{ref_name}"
 
         def _absent(check):
             err = (check.stderr or "")
@@ -1286,7 +1326,7 @@ def cmd_complete(args):
                                capture_output=True, text=True)
         if check.returncode == 0:
             # Branch present: delete it, then confirm.
-            subprocess.run(["gh", "api", "-X", "DELETE", ref],
+            subprocess.run(["gh", "api", "-X", "DELETE", ref_delete],
                            capture_output=True, text=True)
             recheck = subprocess.run(["gh", "api", ref],
                                      capture_output=True, text=True)
@@ -1357,7 +1397,7 @@ def cmd_download(args):
         sys.exit(1)
 
     logger.info("Checking job statuses for PR #%s...", pr["number"])
-    gcs_jobs = prow.list_pr_jobs(pr["number"])
+    gcs_jobs = _require_job_listing("download", pr["number"])
     matched = prow.match_ci_jobs(gcs_jobs, v["minor"])
     statuses = prow.fetch_all_job_statuses(pr["number"], matched, v["minor"])
 
@@ -1554,8 +1594,14 @@ def _s3_key_absent(stderr):
     absence; any other failure (access denied, expired credentials,
     network) leaves the question unanswered.
     """
+    # Match the AWS CLI's own error-code phrasing rather than a bare
+    # "404" anywhere in the text: an endpoint or proxy error that
+    # happens to contain "404" must stay unresolved so the caller
+    # retries instead of re-uploading.
     err = (stderr or "").lower()
-    return ("404" in err or "not found" in err or "nosuchkey" in err)
+    return ("an error occurred (404)" in err
+            or "an error occurred (nosuchkey)" in err
+            or "an error occurred (notfound)" in err)
 
 
 def cmd_check_upload(args):

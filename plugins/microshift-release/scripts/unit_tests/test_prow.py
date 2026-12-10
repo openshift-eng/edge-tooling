@@ -336,6 +336,75 @@ class TestCheckUpload(unittest.TestCase):
         mock_run.assert_not_called()
 
 
+class TestPrComments(unittest.TestCase):
+    """REST parsing feeding the completion and failure records."""
+
+    def _run(self, returncode=0, stdout=""):
+        with mock.patch.object(prow_testing.subprocess, "run",
+                               return_value=mock.Mock(
+                                   returncode=returncode, stdout=stdout)) as r:
+            return prow_testing._pr_comments(7871), r
+
+    def test_flattens_slurped_pages(self):
+        # --slurp wraps each page in an outer array; a marker posted
+        # last lands on the final page and must still be seen.
+        stdout = json.dumps([
+            [{"user": {"login": "someone"}, "body": "first"}],
+            [{"user": {"login": "microshift-rebase-script[bot]"},
+              "body": "Automated release testing for 5.0.3 completed."}],
+        ])
+        comments, run = self._run(stdout=stdout)
+        self.assertEqual(len(comments), 2)
+        self.assertEqual(comments[1]["author"]["login"],
+                         "microshift-rebase-script[bot]")
+        self.assertIn("--paginate", run.call_args[0][0])
+        self.assertIn("--slurp", run.call_args[0][0])
+
+    def test_trusted_completion_record_recognized(self):
+        comments, _ = self._run(stdout=json.dumps([[
+            {"user": {"login": "microshift-rebase-script[bot]"},
+             "body": "Automated release testing for 5.0.3 completed."}]]))
+        self.assertTrue(prow_testing._has_trusted_completion_record(
+            comments, "5.0.3", None))
+
+    def test_untrusted_completion_record_rejected(self):
+        comments, _ = self._run(stdout=json.dumps([[
+            {"user": {"login": "a-human"},
+             "body": "Automated release testing for 5.0.3 completed."}]]))
+        self.assertFalse(prow_testing._has_trusted_completion_record(
+            comments, "5.0.3", None))
+
+    def test_command_failure_is_unresolved(self):
+        comments, _ = self._run(returncode=1)
+        self.assertIsNone(comments)
+
+    def test_invalid_json_is_unresolved(self):
+        comments, _ = self._run(stdout="not json")
+        self.assertIsNone(comments)
+
+    def test_unexpected_shape_is_unresolved(self):
+        for stdout in ('{"not": "a list"}', '["not-a-page"]'):
+            with self.subTest(stdout=stdout):
+                comments, _ = self._run(stdout=stdout)
+                self.assertIsNone(comments)
+
+
+class TestRequireJobListing(unittest.TestCase):
+    def test_failed_listing_exits(self):
+        # A failed GCS listing must not read as "no jobs have run" —
+        # that would resubmit jobs that are already running.
+        with mock.patch.object(prow, "list_pr_jobs", return_value=None), \
+             mock.patch("sys.stdout", io.StringIO()) as out:
+            with self.assertRaises(SystemExit):
+                prow_testing._require_job_listing("trigger", 7871)
+        self.assertEqual(json.loads(out.getvalue())["status"], "error")
+
+    def test_empty_listing_is_returned(self):
+        with mock.patch.object(prow, "list_pr_jobs", return_value=[]):
+            self.assertEqual(
+                prow_testing._require_job_listing("trigger", 7871), [])
+
+
 class TestFailureRecordTrust(unittest.TestCase):
     """The failure record is only what release automation wrote."""
 

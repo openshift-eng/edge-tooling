@@ -226,7 +226,13 @@ def get_issue_comments(issue_key, max_results=100, max_pages=20):
 
         total = data.get("total")
         start_at += len(raw)
-        if not raw or not isinstance(total, int) or start_at >= total:
+        # Complete when the page was empty, when it was short of a full
+        # page, or when the reported total is reached. Without one of
+        # those signals another page may exist, so keep going rather
+        # than returning a list that only looks complete.
+        if not raw or len(raw) < max_results:
+            return comments
+        if isinstance(total, int) and start_at >= total:
             return comments
 
     logger.warning("Jira comment fetch for %s exceeded %d pages; treating "
@@ -275,11 +281,15 @@ def _jira_error_summary(resp):
     """Jira's errorMessages (or a truncated body) from a failed response."""
     try:
         data = resp.json()
+    except ValueError:
+        data = None
+    # Only an object carries errorMessages; a list or scalar body must
+    # fall back to the text, never raise — add_comment's caller relies
+    # on a False return (e.g. to deliver the deadline handover anyway).
+    if isinstance(data, dict):
         messages = [str(m) for m in data.get("errorMessages") or []]
         if messages:
             return "; ".join(messages)[:500]
-    except ValueError:
-        pass
     return (resp.text or "").strip()[:500]
 
 

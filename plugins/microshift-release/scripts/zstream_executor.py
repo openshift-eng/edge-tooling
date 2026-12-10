@@ -107,6 +107,7 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -299,12 +300,22 @@ def classify_validation(out):
     # build_found=False because it cannot query Brew — that is an
     # unavailable lookup, not a confirmed absence, and must not be
     # classified as "not built yet".
-    if out.get("vpn_ok") is False or build_found is None or shipment_found is None:
+    if out.get("vpn_ok") is False or build_found is None:
         return "inconclusive"
 
-    # Flags next, before FAIL statuses: a missing build produces FAIL
-    # checks ("no build found"), but the flag says "wait", not "broken".
-    if build_found is False or shipment_found is False:
+    # A confirmed missing build is decided before any unavailable
+    # shipment lookup: "no Brew build" is knowable on its own, and
+    # letting a flaky GitLab lookup downgrade it to "inconclusive"
+    # would keep the version retrying past its deadline instead of
+    # handing it over with the right diagnosis.
+    if build_found is False:
+        return "not_ready"
+    if shipment_found is None:
+        return "inconclusive"
+
+    # Flags next, before FAIL statuses: a missing shipment MR produces
+    # FAIL checks, but the flag says "wait", not "broken".
+    if shipment_found is False:
         return "not_ready"
 
     statuses = [c.get("status") for c in
@@ -564,18 +575,41 @@ def discover_tickets(since_date):
 
 
 def _run_script(cmd, timeout=_SCRIPT_TIMEOUT):
+    """Run a wrapper script, killing its whole process group on timeout.
+
+    The wrapper spawns children of its own (python, aws, gsutil), and
+    killing only the shell would leave a multi-GB upload running after
+    this run exits and releases the lock — where it could still be
+    writing while the next run reads. ``start_new_session`` puts the
+    wrapper in its own process group so the timeout can take the
+    children with it.
+    """
     logger.info("$ %s", " ".join(cmd))
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=timeout)
+        stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         logger.warning("timed out after %ss: %s", timeout,
                        " ".join(cmd)[:120])
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except OSError:
+            proc.kill()
+        try:
+            proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            proc.communicate()
         return 124, "", "timed out"
     if proc.returncode != 0:
         logger.warning("exit %d: %s", proc.returncode,
-                       proc.stderr.strip()[-500:])
-    return proc.returncode, proc.stdout, proc.stderr
+                       (stderr or "").strip()[-500:])
+    return proc.returncode, stdout, stderr
 
 
 def _warm_script_venv():

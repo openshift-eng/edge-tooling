@@ -496,7 +496,12 @@ def run_bootc_checks(version_info, meta=None):
         else:
             yaml_checks = artifacts.validate_shipment_yaml(shipment, vtype)
             for yc in yaml_checks:
-                status = "PASS" if yc["valid"] else "FAIL"
+                # valid=None means the check could not be run (e.g. the
+                # shipment YAML was unavailable): retryable, not failed.
+                if yc["valid"] is None:
+                    status = "WARN"
+                else:
+                    status = "PASS" if yc["valid"] else "FAIL"
                 shipment_results.append(_result(yc["check"], status, yc["reason"]))
 
     # Add skips for X/Y-only checks if this is Z/RC/EC
