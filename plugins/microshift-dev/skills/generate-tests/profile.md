@@ -92,25 +92,37 @@ run that taught them, so staleness is visible).
 
 ### Harness facts (all features)
 
-- **Clock**: Robot `Sleep` and Robot timeouts are wall-clock — a backward
-  clock step mid-sleep hangs them; use monotonic `Evaluate time.sleep` for
-  anything time-sensitive
-- **Runtime environment**: Robot runs on the VM itself; the kubeadmin
-  kubeconfig verifies only against its issuing address; kubeconfigs live in
-  per-host directories
-- **Logs**: the pre-merge secrets scan removes `output.xml` and
-  `rf-debug.log` when certificate material appears in them — keyword-level
-  detail must be recoverable from junit messages and the VM journal
+- **Runtime environment**: Robot runs on the CI runner and reaches the
+  host VM over SSH — not on the VM itself (corrected 2026-12-10,
+  Kasturi's review; the on-host flow in "On-Host Smoke" below is the
+  exception, not the CI mode). The kubeadmin kubeconfig verifies only
+  against its issuing address; kubeconfigs live in per-host directories
+- **Logs**: the repo's pre-merge secrets scan removes artifacts that
+  contain secret material — assertion detail must be recoverable from
+  junit messages and the host journal (the certificate-material case is
+  in the domain facts below)
 - **CI**: `TEST_EXECUTION_TIMEOUT` defaults to 30m per scenario (overridable);
   scenarios run in parallel, one VM each
-- **Topology**: the scenario framework provides a single VM — features
-  needing multi-node topologies are not expressible as standard scenarios
-  and must be flagged for a multi-node harness instead of generated
+- **Topology**: the scenario framework provides a single VM **by
+  default**, not as an absolute — multi-VM scenarios are possible but
+  rare: `launch_vm` is callable repeatedly, and
+  `test/scenarios/periodics/el98-src@cncf-conformance.sh` shows the
+  in-tree pattern (corrected 2026-12-10, Kasturi's review — "not
+  expressible" would point at infrastructure that already exists)
 
 ### Domain facts: certificates/renewal (learned 2026-10 → 11, OCPSTRAT-2899 / PR #7695)
 
-- **Clock manipulation**: sysconfwatch restarts MicroShift on >10s clock
-  drift, which blocks clock-jump scenarios (basis of the TC-27 retirement)
+- **Clock manipulation**: Robot `Sleep` and Robot timeouts are wall-clock —
+  a backward clock step mid-sleep hangs them. sysconfwatch restarts
+  MicroShift on >10s clock drift, which blocks clock-jump scenarios
+  (basis of the TC-27 retirement). (No remedy is prescribed here yet:
+  the monotonic `Evaluate time.sleep` pattern is unadopted repo-wide as
+  of 2026-12-10 — land it in a suite before recommending it; Kasturi's
+  review)
+- **Logs (certificate material)**: the pre-merge secrets scan removes
+  `output.xml` and `rf-debug.log` when certificate material appears in
+  them — keyword-level detail must be recoverable from junit messages
+  and the VM journal
 - **Certificate issuance**: notAfter is anchored to the following midnight;
   short validities can put rotation-watcher deadlines in the past (basis of
   the midnight-alignment assertion windows in `cert-renew.robot`)
@@ -137,10 +149,11 @@ Before opening the PR, the generated scenarios can be run once against a
 real host: make-built binaries with version ldflags + `CGO_ENABLED=0`,
 stage-and-move deploy, Robot run from the workstation targeting the host
 via SSHLibrary (`USHIFT_HOST`/`USHIFT_USER`/`SSH_PRIV_KEY`; `Setup
-Kubeconfig` handles the hostname-based kubeconfig). The reconstructed
-runbook with verified commands and timings lives in the
-update-generate-tests-skill project (`on-host-smoke-runbook.md`) until it
-is promoted into this repo. This catches what only a real run can — the
+Kubeconfig` handles the hostname-based kubeconfig). **The runbook with verified commands and timings is not yet in this
+repo** — reconstructing it is recorded as follow-up work for this
+pipeline's maintainers (tracked in the skill-improvement effort behind
+this PR); until it lands here, the paragraph above is the available
+procedure and is known incomplete. This catches what only a real run can — the
 emit-time validation above remains the mandatory bar.
 
 ## Runtime Cost Model
@@ -157,17 +170,26 @@ the window or a suite's total strains the parallel budget.
 
 ## Validation Commands
 
-Robot Framework and Robocop come from a venv built off `test/requirements.txt`
-(Robocop additionally needs packages the requirements file does not install,
-e.g. `click`, `typing_extensions`). From the repo's `test/` directory:
+**Lead with `make verify-rf`** (Kasturi's review, 2026-12-10): the repo
+provides it as a single target — it builds the venv via `fetch_tools.sh`
+when absent, then runs `robocop check` and `robocop format --check
+--diff --no-overwrite` over the whole tree (2.8s for all 142 files,
+measured). It is wired into `verify-fast` → `verify` → `verify-ci`, so
+it is the CI path rather than an approximation, it catches collateral
+damage in shared `test/resources/*.resource` files, and it cannot be
+invoked wrongly.
+
+```bash
+make verify-rf
+```
+
+For a targeted dry-run of the touched suites only (the whole-tree run
+above does not execute keywords):
 
 ```bash
 <venv>/bin/robot --dryrun --outputdir /tmp/rf-out suites/<category>/<file>.robot
-<venv>/bin/robocop check suites/<category>/<file>.robot
-<venv>/bin/robocop format --check --diff --no-overwrite suites/<category>/<file>.robot
 ```
 
-All three must pass: the CI `verify` job runs both `robocop check` and
-`robocop format --check` (robotidy); a lint-clean file can still fail
+All of `verify-rf` must pass: a lint-clean file can still fail
 formatting (observed 2026-11-12: a `Catenate SEPARATOR=\n` line over the
 formatter's line length failed `ci/prow/verify` while `check` was clean).
