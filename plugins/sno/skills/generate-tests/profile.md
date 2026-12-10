@@ -23,9 +23,13 @@ confirmation before first real use.
   "ac-<n>")` on specs — a consolidated scenario covering several ACs
   lists them all: `Label("ocpedge-3272", "ac-1", "ac-2")`; titles
   BDD-style; the checker's Ginkgo extractor applies unchanged
-- **Deployment**: two-node-toolbox `config_sno.sh` for QE hosts;
-  clusterbot with a SNO topology for CI (**unverified**: current
-  clusterbot SNO provisioning path)
+- **Deployment** (re-confirmed 2026-12-10): `config_sno.sh` is real,
+  present in two-node-toolbox at `config/config_sno.sh` and copied into
+  `deploy/openshift-clusters/roles/{install-dev,dev-scripts/install-dev}/files/`
+  — it is a config template, not a script you invoke directly; deployment
+  itself runs through the toolbox's `deploy/Makefile` (`make init`, `make
+  create`/`make deploy`, `make inventory`); clusterbot with a SNO topology
+  for CI (**unverified**: current clusterbot SNO provisioning path)
 - **GitHub repositories** (for the Step 1 PR-search fallback and
   coverage deep-reads): `openshift/origin` for public extended tests,
   `openshift/openshift-tests-private` for private ones — search the

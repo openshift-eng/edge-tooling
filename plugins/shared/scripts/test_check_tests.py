@@ -159,6 +159,25 @@ class GinkgoExtraction(CheckerCase):
         _, out = run_checker(p)
         self.assertIn("should handle table entry", out)
 
+    def test_legacy_test_id_recognized(self):
+        # Zero Label() occurrences in origin or openshift-tests-private as
+        # of 2026-12-10 (Kasturi-style repo check); this is the real,
+        # dominant convention in openshift-tests-private (55% of tests)
+        p = self.write("t.go", 'package x\n'
+                        'var _ = g.It("Author:dpunia-ConnectedOnly-Medium-10969-Create clusterip service", func() {})\n')
+        _, out = run_checker(p)
+        self.assertIn("test-id #10969", out)
+        self.assertNotIn("no traceability marker", out)
+
+    def test_ported_test_with_no_marker_still_a_gap(self):
+        # test-porter strips the legacy ID when porting to origin and
+        # substitutes nothing — a post-port test with no marker is a real
+        # C2 gap, not a false negative to suppress
+        p = self.write("t.go", 'package x\n'
+                        'var _ = g.It("[OTP] ported test with no marker", func() {})\n')
+        _, out = run_checker(p)
+        self.assertIn("no traceability marker", out)
+
 
 class ShellExtraction(CheckerCase):
     def test_single_quoted_names(self):

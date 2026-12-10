@@ -12,13 +12,33 @@ validated on HPE ProLiant e920t, OCP 4.22.0-rc.3), TNA project experience
 (arbiter backup work, TNFNodeOffline timing). Items marked **unverified**
 need confirmation against the current repos before use.
 
-## Traceability Convention (ADR 0025 draft)
+## Traceability Convention (corrected 2026-12-10 — real-adoption check)
 
-- **Ginkgo**: `Label("<TICKET>", "ac-<n>")` on the `It()` spec —
-  `g.It("should recover API after peer fencing [sig-node]", Label("ocpedge-3272", "ac-1"), func() {...})` — a consolidated scenario covering several ACs lists them all: `Label("ocpedge-3272", "ac-1", "ac-2")`.
-  Labels are machine-readable and `--label-filter=<ticket>` gives targeted
-  runs. Titles carry intent BDD-style ("should ...") or "Verify that ...".
-  Titles must NOT carry Fulfills text — tags are already crowded
+**Two conventions coexist; `check_tests.py` recognizes both.**
+
+- **The real convention, in use today**: openshift-tests-private embeds a
+  numeric test-case ID in the title — `Author:name-tags-Severity-NNNNN-Description`
+  (e.g. `Author:dpunia-ConnectedOnly-Medium-10969-Create clusterip service`).
+  Confirmed by grep against the repo at HEAD: **1,783 of 3,248** `It()`
+  titles (55%) use it. It is a test-case ID, not a Jira ticket + AC pair —
+  `check_tests.py` recognizes it and reports it as `test-id #NNNNN`, which
+  satisfies C2 (not a traceability gap) without pretending it is an AC
+  claim. `test-porter`'s own instructions **strip this ID** when porting to
+  origin and substitute only an `[OTP]` tag — a ported test with no other
+  marker is correctly reported as a C2 gap; that gap is real, not a
+  checker bug, and is a candidate for a follow-up porting-convention fix,
+  not a profile fix
+- **`Label("<TICKET>", "ac-<n>")`** on the `It()` spec is a **forward-looking
+  recommendation with zero current adoption** — confirmed by grep: `Label()`
+  appears nowhere in `test/extended/` in origin or openshift-tests-private
+  (both Ginkgo v2.28, so it is available, just unused). `check_tests.py`
+  parses it (`g.It("should recover API after peer fencing [sig-node]",
+  Label("ocpedge-3272", "ac-1"), func() {...})`; a consolidated scenario
+  lists every AC it covers: `Label("ocpedge-3272", "ac-1", "ac-2")`) so
+  that adopting it needs no further checker work — but do not present it
+  as the current practice. Land it in one suite first, the same rule
+  applied to the certificates domain's clock-sleep fact
+- Titles carry intent BDD-style ("should ...") or "Verify that ..."
 - **Shell verification scripts**: checks are the quoted names passed to
   `pass`/`fail`; each script gets a sibling manifest
   `<script>.trace.json` (`{"checks": {"<name>": {"ticket": ..., "ac": ...}}}`)
@@ -51,7 +71,10 @@ The test vehicle depends on the feature domain within TNF/TNA:
 
 ## Test Tree Layout / Suite Placement
 
-Sig tag maps to the destination package under `test/extended/`:
+Sig tag maps to the destination package under `test/extended/` (mapping
+confirmed 2026-12-10 against origin at HEAD — `networking/`, `storage/`,
+`authentication/`, `authorization/`, `apiserver/`, `node/` all exist as
+named):
 `[sig-network]` → `networking/`, `[sig-storage]` → `storage/`,
 `[sig-auth]` → `authentication|authorization/`,
 `[sig-api-machinery]` → `apiserver/`, `[sig-node]` → `node/`, etc. If no
@@ -105,20 +128,24 @@ new):
   is itself a finding to record — "no rollback" is a support boundary, not
   just a test limitation
 
-**Registry of known transitions** (verified 2026-12-01; re-run the
-discovery rule before relying on it):
+**Registry of known transitions** (re-verified 2026-12-10 — the registry
+was already one role stale after 9 days, proving its own warning: the
+discovery rule found `infra-to-ha` on this check that was not in the
+2026-12-01 snapshot. **Re-run the discovery rule; do not trust this
+table's completeness.**):
 
 | Transition | Mechanism | Notes |
 |---|---|---|
 | SNO → 3-node HA | `sno-to-3node.sh` + `mutable-topology/sno-to-3node` role | creates 2 VMs, in-place update; interactive prompt (`interactive_mode=false` to automate); verify timeout `sno_transition_verify_timeout_minutes` |
-| (future) | new `mutable-topology/` roles as they land | e.g. baremetal platform transitions — OCPEDGE-2904/2905/2906, OCPSTRAT-3604 |
+| **Infra → HA** (found 2026-12-10) | `mutable-topology/infra-to-ha` role, phased (precheck → optional SingleReplica-simulation setup → preflight → enable `MutableTopology` FeatureGate → ...) | likely the implementation vehicle for OCPEDGE-2904/2905/2906 / OCPSTRAT-3604 (baremetal platform transitions) — confirm the Jira link before citing it as such |
+| (future) | new `mutable-topology/` roles as they land | the discovery rule, not this table, is the source of truth |
 
-## Validation Commands (emit-time, **unverified against current repos**)
+## Validation Commands (emit-time — verified 2026-12-10 against origin at HEAD)
 
 ```bash
 go build ./test/extended/...   # compile = the keyword/argument resolution check
-make update-bindata            # after adding fixtures
-make verify                    # lint + formatting + generated-file checks
+make update-bindata            # confirmed real target (vendored build-machinery-go)
+make verify                    # confirmed: runs verify-origin + verify-apm
 ```
 
 No dry-run equivalent — Ginkgo compilation is the resolution check;
@@ -159,8 +186,11 @@ fix; this profile records the lesson.
 
 - Tests require a **provisioned cluster** — no local/single-box loop; the
   fast smoke options are a long-lived shared cluster, clusterbot, or the
-  two-node-toolbox EC2 flow (`make inventory`, `./configure`, pull secret
-  at `deploy/openshift-clusters/roles/dev-scripts/install-dev-files/`)
+  two-node-toolbox EC2 flow (`make inventory` confirmed real against
+  `deploy/Makefile` 2026-12-10; real flow is `make init` → `make create`/
+  `make deploy` — `./configure` does not exist anywhere in the repo and
+  was an unverified guess; pull secret at
+  `deploy/openshift-clusters/roles/dev-scripts/install-dev-files/`)
 - API access via `oc` with the cluster's kubeconfig; test results land in
   Prow junit artifacts, not local logs
 - **Topology is a parameter** — a scenario must state which topology it
