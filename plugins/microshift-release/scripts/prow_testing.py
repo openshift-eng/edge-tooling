@@ -1667,10 +1667,14 @@ def _pr_has_failure_record(pr_number):
     comments = _pr_comments(pr_number)
     if comments is None:
         return None
+    candidates = [c for c in comments
+                  if (c.get("body") or "").startswith(prow.FAILURE_MARKER)]
+    if not candidates:
+        # The common case on a healthy PR: answered without the extra
+        # API round trip that resolving the current identity costs.
+        return False
     trusted = _trusted_login()
-    return any((c.get("body") or "").startswith(prow.FAILURE_MARKER)
-               and _is_trusted_author(c, trusted)
-               for c in comments)
+    return any(_is_trusted_author(c, trusted) for c in candidates)
 
 
 def main():

@@ -20,11 +20,11 @@ from zstream_executor import (  # noqa: E402
     PUBLISHING, TESTING,
     _preflight_cache_miss, active_versions, classify_validation,
     deadline_for, default_since, diagnose, extract_art_key,
-    extract_qe_version, job_statuses_all_terminal, new_entry,
-    post_marker, derive_durable_records, release_weekday,
+    extract_qe_version, has_deadline_handover, job_statuses_all_terminal,
+    new_entry, post_marker, release_weekday,
     scenario_failure_details, supported_stream, unretried_failed_jobs,
     wait_for_ci, worker_count,
-    _DEADLINE_MARKER, _FAILED_MARKER, _QUERY_FAILED, _UPLOADED_MARKER,
+    _DEADLINE_MARKER, _QUERY_FAILED,
 )
 
 _IST = ZoneInfo("Asia/Kolkata")
@@ -488,46 +488,28 @@ class TestWaitForCi(unittest.TestCase):
         self.assertEqual(out, {"jobs": [{"status": "SUCCESS"}]})
 
 
-class TestDeriveDurableRecords(unittest.TestCase):
+class TestHasDeadlineHandover(unittest.TestCase):
     def test_no_markers(self):
-        self.assertEqual(
-            derive_durable_records(["some human comment", "another"]),
-            {"failed": False, "needs_human": False,
-             "upload_done": False, "s3_url": None})
-
-    def test_failed_marker(self):
-        rec = derive_durable_records(
-            [_FAILED_MARKER + " — e2e-aws-tests-release: sigstore"])
-        self.assertTrue(rec["failed"])
+        self.assertFalse(
+            has_deadline_handover(["some human comment", "another"]))
 
     def test_deadline_marker(self):
-        rec = derive_durable_records([_DEADLINE_MARKER + " — no build"])
-        self.assertTrue(rec["needs_human"])
+        self.assertTrue(
+            has_deadline_handover([_DEADLINE_MARKER + " — no build"]))
 
-    def test_uploaded_marker_parses_s3_url(self):
-        rec = derive_durable_records(
-            [_UPLOADED_MARKER + " — https://release-testing-results"
-             ".s3.us-west-2.amazonaws.com/microshift/4.21.9/x.tar.gz."])
-        self.assertTrue(rec["upload_done"])
-        self.assertEqual(
-            rec["s3_url"],
-            "https://release-testing-results.s3.us-west-2.amazonaws.com"
-            "/microshift/4.21.9/x.tar.gz")
+    def test_found_among_other_comments(self):
+        self.assertTrue(has_deadline_handover(
+            ["unrelated", _DEADLINE_MARKER + " — no build", "later note"]))
 
     def test_garbage(self):
-        self.assertEqual(derive_durable_records(None),
-                         {"failed": False, "needs_human": False,
-                          "upload_done": False, "s3_url": None})
-        self.assertEqual(derive_durable_records([42, None]),
-                         {"failed": False, "needs_human": False,
-                          "upload_done": False, "s3_url": None})
+        self.assertFalse(has_deadline_handover(None))
+        self.assertFalse(has_deadline_handover([42, None]))
 
-    def test_markers_do_not_collide(self):
-        # A marker must not be triggered by a comment merely mentioning
-        # the phrase mid-sentence.
-        rec = derive_durable_records(
-            ["discussing the TEST FAILED outcome from last week"])
-        self.assertFalse(rec["failed"])
+    def test_marker_must_open_the_comment(self):
+        # A comment merely mentioning the handover mid-sentence is not
+        # a record of one.
+        self.assertFalse(has_deadline_handover(
+            ["we saw a DEADLINE HANDED OVER note last week"]))
 
 
 class TestPostMarker(unittest.TestCase):
@@ -540,19 +522,19 @@ class TestPostMarker(unittest.TestCase):
         mock_get.return_value = [{"body": "unrelated comment"}]
         mock_add.return_value = True
         self.assertTrue(
-            post_marker(self._entry(), _FAILED_MARKER, "the message"))
+            post_marker(self._entry(), _DEADLINE_MARKER, "the message"))
         # The body carries the marker prefix: that is what makes it a
-        # record derive_durable_records can read back.
+        # record has_deadline_handover can read back.
         mock_add.assert_called_once_with(
-            "USHIFT-7661", f"{_FAILED_MARKER}\nthe message")
+            "USHIFT-7661", f"{_DEADLINE_MARKER}\nthe message")
 
     @patch("zstream_executor.jira_client.add_comment")
     @patch("zstream_executor.jira_client.get_issue_comments")
     def test_idempotent_when_already_present(self, mock_get, mock_add):
         mock_get.return_value = [
-            {"body": _FAILED_MARKER + " — earlier run"}]
+            {"body": _DEADLINE_MARKER + " — earlier run"}]
         self.assertTrue(
-            post_marker(self._entry(), _FAILED_MARKER, "the message"))
+            post_marker(self._entry(), _DEADLINE_MARKER, "the message"))
         mock_add.assert_not_called()
 
     @patch("zstream_executor.jira_client.add_comment")
@@ -560,7 +542,7 @@ class TestPostMarker(unittest.TestCase):
     def test_unreadable_comments_block(self, mock_get, mock_add):
         mock_get.return_value = None
         self.assertFalse(
-            post_marker(self._entry(), _FAILED_MARKER, "the message"))
+            post_marker(self._entry(), _DEADLINE_MARKER, "the message"))
         mock_add.assert_not_called()
 
     @patch("zstream_executor.jira_client.add_comment")
@@ -569,18 +551,18 @@ class TestPostMarker(unittest.TestCase):
         mock_get.return_value = []
         mock_add.return_value = False
         self.assertFalse(
-            post_marker(self._entry(), _FAILED_MARKER, "the message"))
+            post_marker(self._entry(), _DEADLINE_MARKER, "the message"))
 
     def test_missing_ticket_key_blocks(self):
         self.assertFalse(
-            post_marker({"ushift_key": None}, _FAILED_MARKER, "m"))
+            post_marker({"ushift_key": None}, _DEADLINE_MARKER, "m"))
 
     @patch("zstream_executor.jira_client.add_comment")
     @patch("zstream_executor.jira_client.get_issue_comments")
     def test_written_comment_is_recognized_as_a_record(self, mock_get,
                                                        mock_add):
         # The round trip that makes the record durable: what
-        # post_marker writes must be what derive_durable_records reads
+        # post_marker writes must be what has_deadline_handover reads
         # back. A body that does not start with the marker is not a
         # record, and every later run would repeat the action.
         mock_get.return_value = []
@@ -592,7 +574,7 @@ class TestPostMarker(unittest.TestCase):
         self.assertTrue(posted_body.startswith(_DEADLINE_MARKER))
         self.assertIn(handover, posted_body)
         self.assertTrue(
-            derive_durable_records([posted_body])["needs_human"])
+            has_deadline_handover([posted_body]))
 
     @patch("zstream_executor.jira_client.add_comment")
     @patch("zstream_executor.jira_client.get_issue_comments")
@@ -600,8 +582,8 @@ class TestPostMarker(unittest.TestCase):
                                                           mock_add):
         mock_get.return_value = []
         mock_add.return_value = True
-        text = f"{_UPLOADED_MARKER} — https://example.invalid/x.tar.gz"
-        post_marker(self._entry(), _UPLOADED_MARKER, text)
+        text = f"{_DEADLINE_MARKER} — already prefixed"
+        post_marker(self._entry(), _DEADLINE_MARKER, text)
         self.assertEqual(mock_add.call_args[0][1], text)
 
 

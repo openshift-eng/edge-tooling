@@ -184,16 +184,16 @@ _TERMINAL_STATUSES = {DONE, FAILED, NEEDS_HUMAN}
 _MAX_HISTORY = 50
 _SCRIPT_TIMEOUT = 7200
 
-# --- Durable records (Jira comment markers) --------------------------------
-# Stateless runs (Prow pods) derive the invariants that must survive —
-# a failed version is never retriggered, a handed-over version never
-# re-notifies, a completion retry does not repeat the upload — from
-# marker comments on the version's tracking ticket: the same tickets
-# discovery already watches, so no extra infrastructure carries state.
+# --- Durable record: the deadline handover ---------------------------------
+# Each invariant that must survive a stateless run is carried by the
+# system that already owns the fact: terminal test failure by a marker
+# comment on the release PR, a completed upload by the S3 results
+# object, completion by the closed PR's comment. The deadline handover
+# is the exception — it happens before any PR exists, so its record is
+# a marker comment on the version's Jira tracking ticket, the same
+# ticket discovery already watches.
 _MARKER_PREFIX = "[zstream-executor] "
-_FAILED_MARKER = _MARKER_PREFIX + "TEST FAILED"
 _DEADLINE_MARKER = _MARKER_PREFIX + "DEADLINE HANDED OVER"
-_UPLOADED_MARKER = _MARKER_PREFIX + "RESULTS UPLOADED"
 
 
 def now_iso():
@@ -433,27 +433,14 @@ def worker_count(requested, active_count):
     return min(active_count, _MAX_CONCURRENCY) or 1
 
 
-def derive_durable_records(bodies):
-    """Derive durable per-version records from ticket comment bodies.
+def has_deadline_handover(bodies):
+    """True when a tracking ticket already records a deadline handover.
 
-    Returns a dict with failed / needs_human / upload_done flags and
-    the s3_url recorded alongside the upload marker.
+    The marker must open the comment: a comment merely discussing the
+    handover is not a record of one.
     """
-    records = {"failed": False, "needs_human": False,
-               "upload_done": False, "s3_url": None}
-    for body in bodies or []:
-        if not isinstance(body, str):
-            continue
-        if body.startswith(_FAILED_MARKER):
-            records["failed"] = True
-        elif body.startswith(_DEADLINE_MARKER):
-            records["needs_human"] = True
-        elif body.startswith(_UPLOADED_MARKER):
-            records["upload_done"] = True
-            rest = body[len(_UPLOADED_MARKER):].strip(" —-")
-            if rest.startswith("http"):
-                records["s3_url"] = rest.split()[0].rstrip(".,)")
-    return records
+    return any(isinstance(body, str) and body.startswith(_DEADLINE_MARKER)
+               for body in bodies or [])
 
 
 def post_marker(entry, marker, text):
@@ -473,7 +460,7 @@ def post_marker(entry, marker, text):
     if any(c.get("body", "").startswith(marker) for c in comments):
         return True
     # The posted body must start with the marker: that prefix is what
-    # derive_durable_records matches on, so a body without it is not a
+    # has_deadline_handover matches on, so a body without it is not a
     # record at all and every later run would repeat the action.
     body = text if text.startswith(marker) else f"{marker}\n{text}"
     return jira_client.add_comment(key, body)
@@ -810,9 +797,7 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
         logger.warning("%s: tracking-ticket comments unreadable; "
                        "retrying on the next run", version)
         return
-    records = derive_durable_records(
-        [c.get("body", "") for c in comments])
-    if records["needs_human"]:
+    if has_deadline_handover([c.get("body", "") for c in comments]):
         if entry["status"] != NEEDS_HUMAN:
             entry["status"] = NEEDS_HUMAN
             record_event(entry, "durable record: deadline handed over "
