@@ -69,6 +69,18 @@ Output is saved to `.reports/release_health_{version}_{YYYY-MM-DD}.md`.
 
 See [`skills/release-health/README.md`](skills/release-health/README.md) for full usage details.
 
+#### `innovation-label-check`
+
+Checks whether OCPEDGE tickets missing the `OCPEDGE:Innovation` label qualify for it — evaluated against the **reviewed policy** [`procedures/innovation-labeling.md`](https://github.com/openshift-eng/edge-context/blob/main/procedures/innovation-labeling.md) in edge-context ([PR #123](https://github.com/openshift-eng/edge-context/pull/123)), fetched at runtime by [`bin/load_policy.py`](bin/load_policy.py) via `gh`. The criteria live only in that document — never in the code. Each ticket gets a verdict (`eligible` / `not-eligible` / `insufficient-evidence`); eligible verdicts must name the matched category and quote supporting ticket text, which [`bin/innovation_scan.py`](bin/innovation_scan.py) verifies. Batches are bounded (pilot: 25/run) but cover the whole backlog over time in a stable oldest-first order with a persistent cursor — never the newest slice every run. Label writes are capped at 5 per run (bad rule ⇒ bounded damage); eligible matches beyond the cap are carried forward and rechecked before a later run writes them. Independent of sprint membership; done-ish statuses are excluded per law 07.
+
+**Usage:**
+
+```shell
+/innovation-label-check [batch-size:25] [cap:5] [--dry-run]
+```
+
+See [`skills/innovation-label-check/SKILL.md`](skills/innovation-label-check/SKILL.md) for the full procedure.
+
 #### `release-planning`
 
 Assesses whether the team can deliver planned scope within remaining time. Classifies targeted features as active or dormant on evidence, filters out-of-release work, then runs a data-quality gate and deterministic checks — capacity, timeline, assignment, bug load, sizing, composite — and draws a cut line through the PM-ranked feature list. The report leads with decisions and shows the formula behind every figure.
