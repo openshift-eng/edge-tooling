@@ -46,12 +46,24 @@ Walk the ticket's context **top-down**, not just its direct links:
 
 - Fetch the Jira ticket (OCPSTRAT feature or OCPEDGE story) from `https://redhat.atlassian.net/browse/<JIRA-TICKET-ID>`
 - Extract feature description, acceptance criteria, and technical details
-- Identify the epic (parent) of the analyzed ticket and list **all its child
-  stories**, not only tickets directly linked from the analyzed one. For each
-  child story, capture: summary, status, assignee, and any implementing PR
-- Check the parent and one level of sibling features for interacting behavior
+- **Walk the hierarchy generically — don't assume the analyzed ticket is a
+  story or that its parent is an epic.** Identify the analyzed ticket's
+  parent, whatever type it is (epic, feature, initiative), and list
+  everything at the analyzed ticket's own level under that parent
+  (siblings) — plus everything one level below the analyzed ticket itself
+  (its children), not only tickets directly linked from it. For each item
+  found, capture: summary, status, assignee, and any implementing PR
+- Check the parent and one level of siblings for interacting behavior
   (e.g., a CA-consolidation feature that changes what a renewal test should
   assert)
+- **Scope-boundedness gate**: if the analyzed ticket is an Initiative/
+  OCPSTRAT-level ticket (or anything whose child tree spans many unrelated
+  epics), do not attempt full generation across that whole tree — it is
+  not a coherent unit of work for one branch/PR/traceability table. Read
+  its own description for requirements (the substantive requirements
+  often live at this level even when child tickets are thin), but stop
+  and ask the user to point at a specific epic or story within it before
+  proceeding to Step 2
 - Identify all linked implementation tickets (look in "Issue Links" section)
 - Find GitHub PR links from linked tickets or the analyzed ticket
 - **If no PR links were found in Jira**, search GitHub as a fallback (the
@@ -78,12 +90,23 @@ Walk the ticket's context **top-down**, not just its direct links:
   records, or review checklists found and treat them as input requirements
 
 **VALIDATION - Check for sufficient information**:
-After analyzing the ticket, verify:
+After the **full walk above** (not just the analyzed ticket's own fields —
+the parent's description, a sibling's description, or the ticket's own
+free-text "as a developer/user I would like" bullets all count), verify:
 
-1. **Description Quality**: Does the ticket have detailed description, acceptance criteria, or technical implementation details?
+1. **Description Quality**: Is there a detailed description, concrete
+   acceptance criteria, or technical implementation details **anywhere in
+   the walked chain**? A formal AC field containing only procedural
+   boilerplate ("PR drafted, reviewed, merged"; "docs updated") does NOT
+   satisfy this — that is not a testable requirement, and the real
+   requirements are often in the ticket's own narrative description or
+   the parent's, not the AC field (observed: a ticket's formal ACs were
+   process-only while its "I would like" bullets held the actual
+   requirements)
 2. **PR Links**: Are there any useful GitHub PR links in the analyzed ticket or its linked/child tickets?
 
-**If BOTH conditions fail** (no detailed description AND no PR links):
+**If BOTH conditions fail** (no real requirement substance found anywhere
+in the walk, AND no PR links):
 
 - Ask user for additional information:
   "The ticket lacks detailed information for test generation. It's missing:
