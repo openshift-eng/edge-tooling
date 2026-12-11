@@ -19,6 +19,10 @@ import load_policy  # noqa: E402
 
 POLICY_STUB = """# Labeling Innovation Work
 
+## Scope
+
+One label per project: OCPEDGE:Innovation and USHIFT:Innovation.
+
 ## What qualifies
 
 Innovation means doing something fundamentally different.
@@ -80,7 +84,8 @@ class LoadPolicyTests(unittest.TestCase):
         runner = FakeRunner(stdout=contents_payload("# Sound and fury\n\nNo sections here."))
         with self.assertRaises(load_policy.PolicyFetchError) as ctx:
             load_policy.load_policy(command_runner=runner)
-        self.assertIn("What qualifies", str(ctx.exception))
+        self.assertIn("missing the", str(ctx.exception))
+        self.assertIn("not the reviewed innovation-labeling document", str(ctx.exception))
 
     def test_empty_document_rejected(self):
         runner = FakeRunner(stdout=contents_payload("  \n"))

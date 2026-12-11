@@ -182,6 +182,47 @@ class PlanTests(unittest.TestCase):
         with self.assertRaises(scan.ScanError):
             scan.apply_verdicts(POOL, self.state, [verdict], 5)
 
+    def test_bug_never_qualifies(self):
+        bugs = [issue("OCPEDGE-8", "2023-03-01T00:00:00.000+0000", status="In Progress")]
+        bugs[0]["fields"]["issuetype"] = {"name": "Bug"}
+        verdict = eligible_verdict("OCPEDGE-8")
+        with self.assertRaises(scan.ScanError) as ctx:
+            scan.apply_verdicts(bugs, self.state, [verdict], 5)
+        self.assertIn("Bugs never qualify", str(ctx.exception))
+        # Bugs are not even selected for evaluation.
+        self.assertEqual(scan.select_batch(bugs, self.state, 25)["batch"], [])
+
+    def test_ushift_label_variant(self):
+        shift = [issue("USHIFT-1", "2023-01-01T00:00:00.000+0000",
+                       labels=["OCPEDGE:Innovation"])]  # wrong project's label
+        result = scan.apply_verdicts(shift, self.state, [eligible_verdict("USHIFT-1")],
+                                     5, label="USHIFT:Innovation")
+        self.assertEqual(len(result["to_label"]), 1)
+        batch = scan.select_batch(shift, self.state, 25, label="USHIFT:Innovation")
+        self.assertEqual([t["key"] for t in batch["batch"]], ["USHIFT-1"])
+
+    def test_parent_already_labeled_child_rejected(self):
+        pool = [issue("OCPEDGE-E1", "2023-01-01T00:00:00.000+0000",
+                      labels=["OCPEDGE:Innovation"], status="In Progress"),
+                issue("OCPEDGE-S1", "2023-02-01T00:00:00.000+0000", status="In Progress")]
+        pool[1]["fields"]["parent"] = {"key": "OCPEDGE-E1"}
+        verdict = eligible_verdict("OCPEDGE-S1")
+        with self.assertRaises(scan.ScanError) as ctx:
+            scan.apply_verdicts(pool, self.state, [verdict], 5)
+        self.assertIn("parent OCPEDGE-E1 already carries it", str(ctx.exception))
+
+    def test_parent_wins_within_batch(self):
+        pool = [issue("OCPEDGE-E1", "2023-01-01T00:00:00.000+0000", status="In Progress"),
+                issue("OCPEDGE-S1", "2023-02-01T00:00:00.000+0000", summary="child")]
+        pool[1]["fields"]["parent"] = {"key": "OCPEDGE-E1"}
+        verdicts = [eligible_verdict("OCPEDGE-E1"), eligible_verdict("OCPEDGE-S1")]
+        result = scan.apply_verdicts(pool, self.state, verdicts, 5)
+        self.assertEqual([v["key"] for v in result["to_label"]], ["OCPEDGE-E1"])
+        self.assertEqual(result["stats"]["demoted_parent_wins"], 1)
+        demoted = [v for v in result["verdicts"] if v["key"] == "OCPEDGE-S1"][0]
+        self.assertEqual(demoted["verdict"], "not-eligible")
+        self.assertIn("most senior", demoted["rationale"])
+
 
 class CommitTests(unittest.TestCase):
     def setUp(self):

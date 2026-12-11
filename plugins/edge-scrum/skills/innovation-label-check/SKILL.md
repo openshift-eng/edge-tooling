@@ -30,7 +30,9 @@ the policy changes, re-scan affected tickets.
 ## Configuration
 
 ```yaml
-label: "OCPEDGE:Innovation"
+label: "OCPEDGE:Innovation"   # per project (policy "Scope"): USHIFT uses
+                              # USHIFT:Innovation; scan ONE project per run
+issue_types: ["Epic", "Spike", "Story", "Task"]  # policy scope; Bugs never qualify
 project: OCPEDGE
 batch_size: 25        # pilot size per run; raise only if a full read-only scan
                       # fits the run's runtime and API budget
@@ -41,6 +43,11 @@ reports_dir: .reports
 # Done-ish statuses excluded from scope (Edge Scrum Law 07):
 # Closed, Dev Complete, Testing, Release Pending
 ```
+
+To scan MicroShift instead, run the same flow with project `USHIFT`, the label
+`USHIFT:Innovation`, the pool/JQL adjusted accordingly, and `--label
+USHIFT:Innovation` passed to every `innovation_scan.py` command. One project
+per run: an idea counts toward the KR exactly once.
 
 ### Rollout and operations
 
@@ -71,7 +78,7 @@ Use MCP `jira_search` (page through however many results the search returns —
 this is a read, batch sizing happens in the next step):
 
 ```text
-project = OCPEDGE AND (labels IS EMPTY OR labels NOT IN ("OCPEDGE:Innovation")) AND status not in (Closed, "Dev Complete", Testing, "Release Pending") ORDER BY created ASC
+project = OCPEDGE AND (labels IS EMPTY OR labels NOT IN ("OCPEDGE:Innovation")) AND issuetype in (Epic, Spike, Story, Task) AND status not in (Closed, "Dev Complete", Testing, "Release Pending") ORDER BY created ASC
 ```
 
 Both tickets with no Labels at all and tickets with other labels are in scope —
@@ -102,7 +109,24 @@ selected.
 ### 4. Evaluate each ticket against the policy
 
 For every ticket in the batch, apply the policy text to the ticket's own content
-(summary, description, type, linked roadmap items). Verdicts:
+(summary, description, type, parent chain). The policy's scope rules:
+
+- **Issue types**: only Epic, Spike, Story, and Task. Bugs never qualify.
+- **Evidence**: a Product Innovation requires an **explicit note that the work is
+  not on the PM roadmap**. A missing Jira parent or Feature/Initiative link is
+  **not** proof of that — Stories and epic Spikes legitimately link to their
+  Epic, and unrefined Epics lack links; link structure alone must never produce
+  an `eligible` verdict.
+- **Deduplication**: an idea is labeled **exactly once, in exactly one project**.
+  Label the single most senior issue that carries the innovation — the Epic if
+  the whole effort is innovative, otherwise the Spike/Story/Task that
+  introduces it. Before finalizing an `eligible` verdict, use MCP
+  `jira_get_issue` on the ticket's **parent chain** and verify no senior issue
+  already carries either project's Innovation label; if the idea clearly
+  belongs to the other project (USHIFT vs OCPEDGE), it is labeled there only —
+  never in both.
+
+Verdicts:
 
 | Verdict | When |
 |---------|------|
@@ -138,8 +162,10 @@ python3 plugins/edge-scrum/bin/innovation_scan.py apply \
 ```
 
 `apply` validates every verdict (enums, required criterion + quote for eligible,
-quote present in ticket text) and splits eligible results into `to_label` (at most
-`cap`, replenished eldest-first) and `carried_forward` (eligible beyond the cap).
+quote present in ticket text, issue type in scope, parent not already labeled
+within the pool) and splits eligible results into `to_label` (at most `cap`,
+replenished eldest-first; if a parent and child are both eligible, the parent
+wins and the child is demoted) and `carried_forward` (eligible beyond the cap).
 **`apply` never touches the state file** — progress is recorded only at step 8,
 after the write outcome is known, so a dry run or a failed write can never make
 a later scan skip a ticket that never received the label.

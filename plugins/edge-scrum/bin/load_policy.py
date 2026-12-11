@@ -35,7 +35,7 @@ DEFAULT_POLICY_PATH = "procedures/innovation-labeling.md"
 
 # Minimal structural validation — the policy is prose for the agent to apply,
 # but a wildly wrong document must fail loudly, not silently redefine the rules.
-_REQUIRED_SECTIONS = ("What qualifies", "Evidence", "Examples")
+_REQUIRED_SECTIONS = ("Scope", "What qualifies", "Evidence", "Examples")
 
 
 class PolicyFetchError(Exception):

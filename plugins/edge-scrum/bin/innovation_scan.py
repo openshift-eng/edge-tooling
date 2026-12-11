@@ -49,9 +49,16 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 INNOVATION_LABEL = "OCPEDGE:Innovation"
+# The label exists per project (edge-context innovation-labeling policy, "Scope"):
+# USHIFT (MicroShift) uses USHIFT:Innovation. An idea is labeled exactly once,
+# in exactly one project; pass --label to scan the USHIFT variant.
 VERDICTS = ("eligible", "not-eligible", "insufficient-evidence")
 DEFAULT_BATCH_SIZE = 25          # pilot size per run (a working budget, not a Jira limit)
 DEFAULT_LABEL_CAP = 5            # production cap on label additions per run
+
+# Policy "Scope": only the team's issue types can carry the innovation label;
+# Bugs never qualify. ("Ticket" is not a team type.)
+IN_SCOPE_TYPES = {"Epic", "Spike", "Story", "Task"}
 
 # Done-ish statuses across OCPEDGE issue types (Edge Scrum Law 07).
 DONE_STATUSES = {"Closed", "Dev Complete", "Testing", "Release Pending"}
@@ -94,6 +101,7 @@ def as_issue(raw) -> Dict:
         "description": fields.get("description") or "",
         "status": (fields.get("status") or {}).get("name") or "",
         "issuetype": (fields.get("issuetype") or {}).get("name") or "",
+        "parent": (fields.get("parent") or {}).get("key") or "",
         "labels": fields.get("labels") or [],
         "created": fields.get("created") or "",
         "updated": fields.get("updated") or fields.get("created") or "",
@@ -135,8 +143,11 @@ def policy_changed(state: Dict, policy_version: Optional[str]) -> bool:
     return recorded is not None and recorded != policy_version
 
 
-def is_candidate(issue: Dict, state: Dict, policy_version: Optional[str] = None) -> bool:
-    if INNOVATION_LABEL in issue["labels"]:
+def is_candidate(issue: Dict, state: Dict, policy_version: Optional[str] = None,
+                label: str = INNOVATION_LABEL) -> bool:
+    if label in issue["labels"]:
+        return False
+    if issue["issuetype"] not in IN_SCOPE_TYPES:  # Bugs (and Ticket) are out of scope
         return False
     if issue["status"] in DONE_STATUSES:
         return False
@@ -157,10 +168,11 @@ def sort_candidates(issues: List[Dict]) -> List[Dict]:
 
 
 def select_batch(pool: List[Dict], state: Dict, batch_size: int,
-                 policy_version: Optional[str] = None) -> Dict:
+                 policy_version: Optional[str] = None,
+                 label: str = INNOVATION_LABEL) -> Dict:
     issues = [as_issue(raw) for raw in pool]
     candidates = sort_candidates(
-        [i for i in issues if is_candidate(i, state, policy_version)])
+        [i for i in issues if is_candidate(i, state, policy_version, label)])
     batch = candidates[:batch_size]
     remaining = len(candidates) - len(batch)
     return {
@@ -174,7 +186,8 @@ def select_batch(pool: List[Dict], state: Dict, batch_size: int,
     }
 
 
-def validate_verdict(verdict: Dict, issues: Dict[str, Dict]) -> Dict:
+def validate_verdict(verdict: Dict, issues: Dict[str, Dict],
+                    label: str = INNOVATION_LABEL) -> Dict:
     key = verdict.get("key")
     if key not in issues:
         raise ScanError(f"verdict for unknown ticket {key!r}")
@@ -198,17 +211,39 @@ def validate_verdict(verdict: Dict, issues: Dict[str, Dict]) -> Dict:
                 f"evidence quote for {key} does not appear in the ticket summary/description — "
                 f"re-read the ticket before claiming eligibility"
             )
-        if issues[key]["status"] in DONE_STATUSES or INNOVATION_LABEL in issues[key]["labels"]:
+        if issues[key]["issuetype"] not in IN_SCOPE_TYPES:
+            raise ScanError(f"{key} is a {issues[key]['issuetype']} — the policy scope "
+                            f"covers only {sorted(IN_SCOPE_TYPES)} (Bugs never qualify)")
+        if issues[key]["status"] in DONE_STATUSES or label in issues[key]["labels"]:
             raise ScanError(f"{key} is done-ish or already labeled — out of scan scope")
+        # Policy "Scope": child issues skip the label when their parent has it.
+        # (When the parent is not in this pool, the agent fetches the parent chain;
+        # the write plan's `parent` field lets the pre-write re-check confirm it.)
+        parent = issues[key]["parent"]
+        if parent and parent in issues and label in issues[parent]["labels"]:
+            raise ScanError(f"{key} must skip the label: parent {parent} already carries it "
+                            f"(label the single most senior issue exactly once)")
     return out
 
 
-def apply_verdicts(pool: List[Dict], state: Dict, raw_verdicts: List[Dict], label_cap: int) -> Dict:
+def apply_verdicts(pool: List[Dict], state: Dict, raw_verdicts: List[Dict], label_cap: int,
+                   label: str = INNOVATION_LABEL) -> Dict:
     """Validate verdicts and produce the write plan. Pure: never touches state."""
     issues = {issue["key"]: issue for issue in (as_issue(raw) for raw in pool)}
-    verdicts = [validate_verdict(v, issues) for v in raw_verdicts]
+    verdicts = [validate_verdict(v, issues, label) for v in raw_verdicts]
 
     eligible = [v for v in verdicts if v["verdict"] == "eligible"]
+    # Policy "Scope": label the single most senior issue. If a parent and its
+    # child are both eligible this run, the parent wins and the child is
+    # demoted (relabeled when the parent chain does not carry it).
+    eligible_keys = {v["key"] for v in eligible}
+    demoted = [v for v in eligible if issues[v["key"]]["parent"] in eligible_keys]
+    eligible = [v for v in eligible if v not in demoted]
+    for v in demoted:
+        v["verdict"] = "not-eligible"
+        v["rationale"] = (v["rationale"] +
+                          " — deferred: the most senior issue of this innovation "
+                          f"({issues[v['key']]['parent']}) is labeled instead").strip(" ")
     # Eldest-first within the run, matching the overall scan order.
     eligible.sort(key=lambda v: (issues[v["key"]]["created"], v["key"]))
 
@@ -224,6 +259,7 @@ def apply_verdicts(pool: List[Dict], state: Dict, raw_verdicts: List[Dict], labe
             "labels_this_run": len(to_label),
             "cap": label_cap,
             "carried_forward": len(carried),
+            "demoted_parent_wins": len(demoted),
         },
         "to_label": to_label,          # the ONLY tickets allowed a label write this run
         "carried_forward": carried,    # eligible past the cap — recheck before writing
@@ -231,7 +267,8 @@ def apply_verdicts(pool: List[Dict], state: Dict, raw_verdicts: List[Dict], labe
 
 
 def commit_outcomes(pool: List[Dict], state: Dict, raw_verdicts: List[Dict],
-                    outcomes: Dict, label_cap: int) -> Dict:
+                    outcomes: Dict, label_cap: int,
+                    label: str = INNOVATION_LABEL) -> Dict:
     """Record progress only after the Jira write outcome is known.
 
     Runs AFTER the writer attempted the writes from the ``to_label`` plan.
@@ -249,7 +286,7 @@ def commit_outcomes(pool: List[Dict], state: Dict, raw_verdicts: List[Dict],
     the writer) and the policy version are recorded so a changed ticket or a
     changed policy is re-evaluated instead of skipped.
     """
-    plan = apply_verdicts(pool, state, raw_verdicts, label_cap)
+    plan = apply_verdicts(pool, state, raw_verdicts, label_cap, label)
     issues = {issue["key"]: issue for issue in (as_issue(raw) for raw in pool)}
     verdicts = {v["key"]: v for v in plan["verdicts"]}
 
@@ -322,6 +359,8 @@ def main(argv=None) -> int:
     p_select.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     p_select.add_argument("--policy-version", default=None,
                           help="version stamp from load_policy.py; a difference triggers a rescan")
+    p_select.add_argument("--label", default=INNOVATION_LABEL,
+                      help="project label variant, e.g. USHIFT:Innovation")
     p_select.add_argument("--output", help="write batch JSON here (default: stdout)")
 
     p_apply = sub.add_parser("apply", help="validate verdicts, produce the capped write plan")
@@ -329,6 +368,8 @@ def main(argv=None) -> int:
     p_apply.add_argument("--state", required=True)
     p_apply.add_argument("--verdicts", required=True, help="JSON list of agent verdicts")
     p_apply.add_argument("--label-cap", type=int, default=DEFAULT_LABEL_CAP)
+    p_apply.add_argument("--label", default=INNOVATION_LABEL,
+                      help="project label variant, e.g. USHIFT:Innovation")
     p_apply.add_argument("--output", help="write plan JSON here (default: stdout)")
 
     p_commit = sub.add_parser(
@@ -341,6 +382,8 @@ def main(argv=None) -> int:
     p_commit.add_argument("--label-cap", type=int, default=DEFAULT_LABEL_CAP)
     p_commit.add_argument("--policy-version", default=None,
                           help="policy version this run evaluated under")
+    p_commit.add_argument("--label", default=INNOVATION_LABEL,
+                      help="project label variant, e.g. USHIFT:Innovation")
     p_commit.add_argument("--output", help="write result JSON here (default: stdout)")
 
     args = parser.parse_args(argv)
@@ -349,7 +392,7 @@ def main(argv=None) -> int:
             if args.batch_size < 1:
                 raise ScanError("--batch-size must be >= 1")
             result = select_batch(_pool(args), load_state(args.state), args.batch_size,
-                                  args.policy_version)
+                                  args.policy_version, args.label)
         elif args.command == "apply":
             if args.label_cap < 1:
                 raise ScanError("--label-cap must be >= 1")
@@ -358,7 +401,7 @@ def main(argv=None) -> int:
                 raise ScanError("--verdicts must be a JSON list")
             # apply is always a pure dry run: it never writes the state file.
             result = apply_verdicts(_pool(args), load_state(args.state), raw_verdicts,
-                                    args.label_cap)
+                                    args.label_cap, args.label)
         else:
             if args.label_cap < 1:
                 raise ScanError("--label-cap must be >= 1")
@@ -370,7 +413,7 @@ def main(argv=None) -> int:
                 raise ScanError('--outcomes must be a JSON object like '
                                 '{"labeled": [...], "failed": [...]}')
             result = commit_outcomes(_pool(args), load_state(args.state), raw_verdicts,
-                                    outcomes, args.label_cap)
+                                    outcomes, args.label_cap, args.label)
             if args.policy_version:
                 result["new_state"]["policy_version"] = args.policy_version
             # Only commit persists — and only after write outcomes are known.
