@@ -972,6 +972,33 @@ def test_cli_partial_release_controller_failure_keeps_results_and_warns(tmp_path
     assert "timeline-dot edge-unavailable" in html
     assert '<span class="payload-tip-note">Job results unavailable</span>' in html
     assert [p["job_data_available"] for p in data["streams"][0]["payloads"]] == [False, True]
+    # One collected payload cannot establish a trend against an unobserved older half.
+    trend = html.split('<div class="health-trend">', 1)[1].split("</div>", 1)[0]
+    assert "insufficient data" in trend
+    assert "worsening" not in trend and "0.0 older" not in trend
+
+
+@pytest.mark.parametrize("availability,failing,expected", [
+    ((True, False, False), (True, False, False), "insufficient data"),
+    ((True,), (True,), "insufficient data"),
+    ((True, True), (True, False), "trend-indicator worsening"),
+    ((True, False, True), (True, False, False), "trend-indicator worsening"),
+    ((True, True), (False, True), "trend-indicator improving"),
+])
+def test_trend_requires_observed_recent_and_older_payloads(availability, failing, expected):
+    job = JobRun("job-sno", "https://prow.example/latest", JobResult.FAILURE, JobType.BLOCKING, "SNO")
+    payloads = [
+        Payload(f"4.19.0-0.nightly-2026-11-1{i}-070000", "nightly", "4.19", PayloadStatus.REJECTED,
+                jobs=[job] if fails else [], job_data_available=available)
+        for i, (available, fails) in enumerate(zip(availability, failing, strict=True))
+    ]
+    html = generate_chai_html(MonitorReport(generated_at="now", streams=[StreamReport("nightly", "4.19", payloads)]))
+    trend = html.split('<div class="health-trend">', 1)[1].split("</div>", 1)[0]
+    assert expected in trend
+    if expected == "insufficient data":
+        assert "&#9660;" not in trend and "&#9650;" not in trend and "0.0 older" not in trend
+    else:
+        assert "insufficient data" not in trend
 
 
 def test_cli_total_release_controller_failure_is_unavailable(tmp_path, monkeypatch):

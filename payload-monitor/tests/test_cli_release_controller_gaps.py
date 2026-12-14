@@ -72,6 +72,10 @@ def test_partial_detail_failure_keeps_results_and_reports_gap(tmp_path, monkeypa
     assert f"Release Controller: Job results unavailable for 1 of 2 payloads in 4.19: {TAG1}" in html
     assert "Payload coverage is incomplete" in html
     assert 'class="health-status critical clickable"' in html
+    # One collected payload cannot establish a trend against an unobserved older half.
+    trend = html.split('<div class="health-trend">', 1)[1].split("</div>", 1)[0]
+    assert "insufficient data" in trend
+    assert "worsening" not in trend and "0.0 older" not in trend
     data = json.loads(out.with_suffix(".json").read_text())
     assert [p["job_data_available"] for p in data["streams"][0]["payloads"]] == [False, True]
     assert data["streams"][0]["total_edge_failures"] == 1

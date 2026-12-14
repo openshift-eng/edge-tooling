@@ -194,7 +194,8 @@ def _build_template_context(report: MonitorReport) -> dict:
         # an arrow is shown at all, so a single low-severity blip renders as
         # stable rather than a false worsening/improving signal.
         # Payloads without job results are unknown, not passing, so they are
-        # excluded from the trend.
+        # excluded from the trend. A direction also needs observed results in
+        # both halves; an empty half is not a zero-failure baseline.
         available = [p for p in stream.payloads if p.job_data_available]
         mid = max(len(available) // 2, 1)
         recent, older = available[:mid], available[mid:]
@@ -223,6 +224,7 @@ def _build_template_context(report: MonitorReport) -> dict:
             "recent_fails": recent_fails,
             "older_fails": older_fails,
             "trend_signal": trend_signal,
+            "trend_comparable": bool(recent and older),
             "status": status,
             "unavailable_count": len(stream.payloads) - len(available),
         })

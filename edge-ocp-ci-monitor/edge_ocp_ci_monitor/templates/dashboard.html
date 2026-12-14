@@ -173,6 +173,8 @@
       <span class="meta" title="No job results collected">&mdash;</span>
       {% elif blocking_count == 0 and informing_count == 0 %}
       <span class="trend-indicator stable" title="{{ 'No failures in collected job results' if view.unavailable_count else 'No failures' }}">&#9644;</span>
+      {% elif not view.trend_comparable %}
+      <span class="meta" title="Trend needs collected job results in both recent and older payloads">insufficient data</span>
       {% elif view.trend_signal < 2 %}
       <span class="trend-indicator stable" title="Not enough recent failures to establish a trend">&#9644; stable</span>
       {% elif view.recent_fails > view.older_fails %}

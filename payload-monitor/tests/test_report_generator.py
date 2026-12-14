@@ -1376,3 +1376,57 @@ class TestReleaseControllerCoverage:
             del payload["job_data_available"]
         path.write_text(json.dumps(data))
         assert all(p.job_data_available for p in load_json(path).streams[0].payloads)
+
+
+def _trend_cell(html):
+    """Return the first release row's Trend cell markup."""
+    return html.split('<div class="health-trend">', 1)[1].split("</div>", 1)[0]
+
+
+class TestTrendComparison:
+    """A trend needs observed job results in both the recent and older halves."""
+
+    @staticmethod
+    def _payload(tag, failing=False, available=True):
+        jobs = [JobRun("b1", "https://prow/1", JobResult.FAILURE, JobType.BLOCKING, "SNO")] if failing else []
+        return Payload(tag, "s", "4.19", PayloadStatus.REJECTED, jobs=jobs, job_data_available=available)
+
+    def _render(self, *payloads):
+        report = MonitorReport(generated_at="now", streams=[StreamReport("s", "4.19", payloads=list(payloads))])
+        return _build_template_context(report)["stream_views"][0], _trend_cell(generate_html(report))
+
+    @pytest.mark.parametrize("payloads", [
+        # One collected payload among unavailable ones: the older half has no observed results.
+        lambda p: [p("t1", failing=True), p("t2", available=False), p("t3", available=False)],
+        lambda p: [p("t1", available=False), p("t2", failing=True)],
+        # A single-payload stream has no older half either.
+        lambda p: [p("t1", failing=True)],
+    ])
+    def test_missing_comparison_group_is_insufficient_data(self, payloads):
+        view, cell = self._render(*payloads(self._payload))
+        assert view["trend_comparable"] is False
+        assert "insufficient data" in cell
+        for misleading in ("worsening", "improving", "stable", "&#9660;", "&#9650;", "0.0 older"):
+            assert misleading not in cell
+
+    @pytest.mark.parametrize("payloads,label,title", [
+        # A real zero on an observed older payload still supports a worsening trend.
+        (lambda p: [p("t1", failing=True), p("t2")], "worsening", "3.0 recent vs 0.0 older"),
+        (lambda p: [p("t1"), p("t2", failing=True)], "improving", "0.0 recent vs 3.0 older"),
+        (lambda p: [p("t1", failing=True), p("t2", failing=True)], "stable", "3.0 in each half"),
+        # Unavailable payloads are skipped; both halves still have observed results.
+        (lambda p: [p("t1", failing=True), p("t2", available=False), p("t3")], "worsening",
+         "3.0 recent vs 0.0 older"),
+    ])
+    def test_observed_groups_keep_directional_trend(self, payloads, label, title):
+        view, cell = self._render(*payloads(self._payload))
+        assert view["trend_comparable"] is True
+        assert f"trend-indicator {label}" in cell
+        assert title in cell
+        assert "insufficient data" not in cell
+
+    def test_no_failures_keeps_existing_indicator(self):
+        view, cell = self._render(self._payload("t1"), self._payload("t2", available=False))
+        assert view["trend_comparable"] is False
+        assert 'title="No failures in collected job results"' in cell
+        assert "insufficient data" not in cell
