@@ -17,10 +17,11 @@ from .collectors import component_readiness, prow, sippy, timing
 from .collectors.release_controller import (
     collect as collect_payloads,
     configured_stream_names,
+    coverage_gaps,
     version_from_stream,
 )
 from .config import Config
-from .models import JobResult, JobType, MonitorReport, Regression, sort_versions
+from .models import JobResult, JobType, MonitorReport, Regression, StreamReport, sort_versions
 from .report.generator import (
     generate_html,
     generate_json,
@@ -48,6 +49,33 @@ def _emit_job_section(label: str, jobs: list[dict]) -> None:
         prev = ";".join(j.get("previous_attempt_urls", []))
         print(f"{label}|{j['name']}|{j['prow_url']}|{j['topology']}|{j['version']}|{j['payload_tag']}|{prev}")
     print(f"{label}_JOBS_END")
+
+
+def _emit_unavailable_section(report: MonitorReport) -> None:
+    """Print releases and payloads without job results; nothing when complete.
+
+    An empty payload tag means no payload data was collected for the release.
+    """
+    lines = []
+    for stream in report.streams:
+        if not stream.payloads:
+            lines.append(f"UNAVAILABLE|{stream.version}|")
+        lines.extend(f"UNAVAILABLE|{stream.version}|{p.tag}" for p in stream.unavailable_payloads)
+    if not lines:
+        return
+    print("UNAVAILABLE_PAYLOADS_START")
+    for line in lines:
+        print(line)
+    print("UNAVAILABLE_PAYLOADS_END")
+
+
+def _record_coverage_gaps(stream_reports: list[StreamReport], data_errors: list[str]) -> list[str]:
+    """Report missing Release Controller data instead of letting it read as healthy."""
+    gaps = coverage_gaps(stream_reports)
+    for gap in gaps:
+        logging.getLogger("payload_monitor").warning(f"Release Controller: {gap}")
+        data_errors.append(f"Release Controller: {gap}")
+    return gaps
 
 
 def _collect_jobs_by_type(report: MonitorReport, job_type: JobType) -> list[dict]:
@@ -204,11 +232,9 @@ def main(
         except Exception as e:
             logger.error(f"Release Controller collection failed: {e}")
             data_errors.append(f"Release Controller: {e}")
-            stream_reports = []
+            stream_reports = [StreamReport(stream=s, version=version_from_stream(s)) for s in stream_names]
 
-        empty_streams = [s.version for s in stream_reports if not s.payloads]
-        if empty_streams:
-            logger.warning(f"No payload data for versions: {', '.join(empty_streams)}")
+        coverage_incomplete = bool(_record_coverage_gaps(stream_reports, data_errors))
 
         if not skip_sippy:
             try:
@@ -288,11 +314,14 @@ def main(
     total_edge_failures = sum(s.total_edge_failures for s in report.streams)
     total_regressions = sum(len(s.regressions) for s in report.streams)
     logger.info(f"Done. {total_edge_failures} edge failures, {total_regressions} regressions")
+    if coverage_incomplete:
+        logger.warning("Payload coverage incomplete: failure counts include only collected job results")
     logger.info(f"Report: {html_path.resolve()}")
 
     # Print job summaries to stdout for skill consumption
     _emit_job_section("BLOCKING", _collect_jobs_by_type(report, JobType.BLOCKING))
     _emit_job_section("INFORMING", _collect_jobs_by_type(report, JobType.INFORMING))
+    _emit_unavailable_section(report)
 
     if open_browser:
         webbrowser.open(f"file://{html_path.resolve()}")

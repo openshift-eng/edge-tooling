@@ -14,6 +14,8 @@ from pathlib import Path
 from payload_monitor.__main__ import (
     _collect_jobs_by_type,
     _emit_job_section,
+    _emit_unavailable_section,
+    _record_coverage_gaps,
     _setup_logging,
     _write_sippy_summary,
 )
@@ -32,7 +34,13 @@ from payload_monitor.collectors.release_controller import (
 )
 from payload_monitor.config import Config
 from payload_monitor.job_health import priority_sippy_findings, sippy_findings
-from payload_monitor.models import JobResult, JobType, MonitorReport, Regression
+from payload_monitor.models import (
+    JobResult,
+    JobType,
+    MonitorReport,
+    Regression,
+    StreamReport,
+)
 
 from . import component_readiness, prow
 from .report import generate_html, generate_json, patch_analysis_html
@@ -136,13 +144,9 @@ def collect_report(
         except Exception as e:
             logger.exception("Release Controller collection failed")
             data_errors.append(f"Release Controller: {e}")
-            stream_reports = []
+            stream_reports = [StreamReport(stream=s, version=version_from_stream(s)) for s in stream_names]
 
-        empty_streams = [s.version for s in stream_reports if not s.payloads]
-        if empty_streams:
-            message = f"No terminal payload data for {', '.join(empty_streams)}"
-            logger.warning("%s", message)
-            data_errors.append(f"Release Controller: {message}")
+        coverage_incomplete = bool(_record_coverage_gaps(stream_reports, data_errors))
 
         if not skip_sippy:
             try:
@@ -248,11 +252,14 @@ def collect_report(
     total_edge_failures = sum(s.total_edge_failures for s in report.streams)
     total_regressions = sum(len(s.regressions) for s in report.streams)
     logger.info(f"Done. {total_edge_failures} edge failures, {total_regressions} regressions")
+    if coverage_incomplete:
+        logger.warning("Payload coverage incomplete: failure counts include only collected job results")
     logger.info(f"Report: {html_path.resolve()}")
 
     # Print job summaries to stdout for skill consumption
     _emit_job_section("BLOCKING", _collect_jobs_by_type(report, JobType.BLOCKING))
     _emit_job_section("INFORMING", _collect_jobs_by_type(report, JobType.INFORMING))
+    _emit_unavailable_section(report)
 
     return MonitorOutput(report, html_path)
 

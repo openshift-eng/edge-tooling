@@ -114,6 +114,9 @@ class Payload:
     status: PayloadStatus
     url: str = ""
     jobs: list[JobRun] = field(default_factory=list)
+    # False when job results could not be collected; an empty ``jobs`` list
+    # then means "unknown", not "no matching edge jobs".
+    job_data_available: bool = True
 
     @property
     def failing_edge_jobs(self) -> list[JobRun]:
@@ -218,6 +221,10 @@ class StreamReport:
     @property
     def latest_payload(self) -> Optional[Payload]:
         return self.payloads[0] if self.payloads else None
+
+    @property
+    def unavailable_payloads(self) -> list[Payload]:
+        return [p for p in self.payloads if not p.job_data_available]
 
     @property
     def total_edge_failures(self) -> int:

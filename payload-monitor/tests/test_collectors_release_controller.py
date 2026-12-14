@@ -10,6 +10,7 @@ from payload_monitor.collectors import release_controller as rc
 from payload_monitor.models import (
     JobResult,
     JobType,
+    Payload,
     PayloadStatus,
     StreamReport,
 )
@@ -266,6 +267,36 @@ class TestFetchPayload:
         tag_data = {"name": "tag1", "phase": "Accepted"}
         payload = rc.fetch_payload("4.19.0-0.nightly", tag_data, config)
         assert payload.jobs == []
+        assert payload.job_data_available is False
+        assert payload.status == PayloadStatus.ACCEPTED
+
+    @patch.object(rc, "_session")
+    def test_server_error_after_retries_marks_job_data_unavailable(self, mock_session, config):
+        # The retrying adapter raises RetryError once repeated 500 responses exhaust its budget.
+        mock_session.get.side_effect = requests.exceptions.RetryError("too many 500 error responses")
+        payload = rc.fetch_payload("4.19.0-0.nightly", {"name": "tag1", "phase": "Rejected"}, config)
+        assert payload.jobs == []
+        assert payload.job_data_available is False
+        assert payload.status == PayloadStatus.REJECTED
+
+    @pytest.mark.parametrize("detail", [{}, {"results": None}, {"results": []}, ["unexpected"]])
+    @patch.object(rc, "fetch_release_detail")
+    def test_detail_without_results_marks_job_data_unavailable(self, mock_detail, config, detail):
+        mock_detail.return_value = detail
+        payload = rc.fetch_payload("4.19.0-0.nightly", {"name": "tag1", "phase": "Accepted"}, config)
+        assert payload.job_data_available is False
+
+    @pytest.mark.parametrize("results", [
+        {},
+        {"blockingJobs": {}, "informingJobs": {}},
+        {"blockingJobs": {"periodic-aws-test": {"url": "https://prow/1", "state": "Failed"}}},
+    ])
+    @patch.object(rc, "fetch_release_detail")
+    def test_valid_results_without_edge_jobs_stay_available(self, mock_detail, config, results):
+        mock_detail.return_value = {"results": results}
+        payload = rc.fetch_payload("4.19.0-0.nightly", {"name": "tag1", "phase": "Accepted"}, config)
+        assert payload.jobs == []
+        assert payload.job_data_available is True
 
 
 class TestCollectStream:
@@ -319,9 +350,31 @@ class TestCollectStream:
 
         mock_payload.side_effect = side_effect
         report = rc._collect_stream("4.19.0-0.nightly", config)
-        # tag1 failed but tag2 should still be collected
-        assert len(report.payloads) == 1
-        assert report.payloads[0].tag == "tag2"
+        # tag1 failed: kept, marked unavailable, and tag2 is still collected
+        assert [p.tag for p in report.payloads] == ["tag1", "tag2"]
+        assert report.payloads[0].job_data_available is False
+        assert report.payloads[0].status == PayloadStatus.REJECTED
+        assert report.payloads[1].job_data_available is True
+
+    @patch.object(rc, "fetch_release_detail")
+    @patch.object(rc, "fetch_tags")
+    def test_partial_detail_failure_preserves_collected_results(self, mock_tags, mock_detail, config):
+        mock_tags.return_value = [
+            {"name": "tag1", "phase": "Rejected"},
+            {"name": "tag2", "phase": "Rejected"},
+        ]
+        details = {
+            "tag1": None,
+            "tag2": {"results": {"blockingJobs": {
+                "periodic-sno-test": {"url": "https://prow/2", "state": "Failed"},
+            }}},
+        }
+        mock_detail.side_effect = lambda stream, tag: details[tag]
+        report = rc._collect_stream("4.19.0-0.nightly", config)
+        assert [p.tag for p in report.payloads] == ["tag1", "tag2"]
+        assert [p.tag for p in report.unavailable_payloads] == ["tag1"]
+        assert [j.name for j in report.payloads[1].failing_edge_jobs] == ["periodic-sno-test"]
+        assert report.total_blocking_edge_failures == 1
 
 
 class TestCollect:
@@ -371,3 +424,36 @@ class TestCollect:
         # Should not crash with many versions — pool capped at 10
         reports = rc.collect(config)
         assert len(reports) == 20
+
+
+class TestCoverageGaps:
+    @staticmethod
+    def _stream(version, *availability):
+        return StreamReport(
+            stream=f"{version}.0-0.nightly", version=version,
+            payloads=[
+                Payload(tag=f"{version}-tag{i}", stream="", version=version,
+                        status=PayloadStatus.ACCEPTED, job_data_available=available)
+                for i, available in enumerate(availability, 1)
+            ],
+        )
+
+    def test_valid_empty_results_are_not_gaps(self):
+        assert rc.coverage_gaps([self._stream("4.19", True, True)]) == []
+
+    def test_partial_failure(self):
+        assert rc.coverage_gaps([self._stream("4.19", True, False, True)]) == [
+            "Job results unavailable for 1 of 3 payloads in 4.19: 4.19-tag2",
+        ]
+
+    def test_total_failure_and_empty_streams(self):
+        gaps = rc.coverage_gaps([
+            self._stream("4.19", False),
+            self._stream("4.20"),
+            self._stream("4.21", False, False),
+        ])
+        assert gaps == [
+            "No terminal payload data for 4.20",
+            "Job results unavailable for 1 of 1 payload in 4.19: 4.19-tag1",
+            "Job results unavailable for 2 of 2 payloads in 4.21: 4.21-tag1, 4.21-tag2",
+        ]

@@ -158,6 +158,32 @@ jobs, not just the five displayed in Findings Summary. Zero means no severe drop
 `null` means Sippy was unavailable or skipped. Flat or improving low-pass-rate jobs
 appear in the dashboard but do not count as severe drops in Slack.
 
+### Release Controller coverage gaps
+
+A payload whose job results cannot be fetched, for example after repeated server
+errors, is kept with its Accepted or Rejected status but is not counted as passing.
+Fresh runs list the gap under **Data collection errors**. Every dashboard, including
+one regenerated with `--from-json`, shows a coverage warning in place of the
+all-passing message and marks the release **Unavailable** when no payloads or no
+job results were collected. A release where some payloads lack job results shows
+**Incomplete** unless the collected results contain edge failures, which keep the
+**Critical** or **Warning** status. A payload whose results contain no matching
+edge jobs is complete data and stays **Healthy**. With `--json`, each payload
+records `job_data_available`; files without that field load as available.
+Unstable-job streaks skip payloads without job results.
+
+When coverage is incomplete, fresh runs also print a section after the job
+sections on stdout, one line per payload without job results. An empty payload
+tag means no payload data was collected for that release. The section is omitted
+when coverage is complete, so existing consumers of the `BLOCKING` and `INFORMING`
+lines are unaffected.
+
+```text
+UNAVAILABLE_PAYLOADS_START
+UNAVAILABLE|<version>|<payload_tag>
+UNAVAILABLE_PAYLOADS_END
+```
+
 ### Failure Intelligence
 
 The analyzer automatically detects patterns across payloads to surface high-priority issues:

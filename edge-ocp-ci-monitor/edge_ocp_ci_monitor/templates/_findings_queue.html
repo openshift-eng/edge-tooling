@@ -29,7 +29,7 @@
     {% endfor %}
   {% endcall %}
   {% else %}
-  <div class="empty-state">No failing blocking jobs found across monitored payloads.</div>
+  <div class="empty-state">{% if not payload_data_incomplete %}No failing blocking jobs found across monitored payloads.{% elif payload_data_available %}No failing blocking jobs found in available payload data.{% else %}Payload data unavailable.{% endif %}</div>
   {% endif %}
 </section>
 

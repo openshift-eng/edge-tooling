@@ -3,6 +3,9 @@
   <span class="payload-tip-status" data-status="{{ payload.status.value }}">{{ payload.status.value }}</span>
 </span>
 <span class="payload-tip-release">{{ payload.tag }}</span>
+{% if not payload.job_data_available %}
+<span class="payload-tip-note">Job results unavailable</span>
+{% else %}
 <span class="payload-tip-counts">
   <span><span class="payload-tip-count"{% if b_fails %} data-severity="blocking"{% endif %}>{{ b_fails | length }}</span> blocking edge failure{{ 's' if b_fails | length != 1 else '' }}</span>
   <span><span class="payload-tip-count"{% if i_fails %} data-severity="informing"{% endif %}>{{ i_fails | length }}</span> informing edge failure{{ 's' if i_fails | length != 1 else '' }}</span>
@@ -19,4 +22,5 @@
 </span>
 {% elif not i_fails %}
 <span class="payload-tip-note">{% if payload.status.value == 'Rejected' %}Rejected for non-edge reasons{% elif payload.status.value == 'Accepted' %}All edge jobs passing{% else %}No edge failures observed{% endif %}</span>
+{% endif %}
 {% endif %}

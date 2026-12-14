@@ -47,7 +47,7 @@ Start with **Edge OCP Jobs Health Overview** and **Findings Summary**, then use 
 
 Component Readiness queries the saved views listed in the repository. With no `--versions` filter it queries all 16 configured comparisons. Releases 4.18 through 4.21 have SNO comparisons, and 4.22, 4.23, 5.0 and 5.1 have SNO, TNA and TNF comparisons. For example, `--versions 5.1` queries the three 5.1 views. See the [Component Readiness lookup](edge_ocp_ci_monitor/component_readiness.py).
 
-A release with no collected terminal payloads shows **Unavailable**. The Component Readiness tab distinguishes a successful check with no regressions from unavailable views, and the data collection errors identify the affected views.
+A release shows **Unavailable** when no terminal payloads or no payload job results were collected. It shows **Incomplete** when some payloads lack job results and the collected results have no edge failures; collected failures keep the **Critical** or **Warning** status. Payloads without job results are not counted as passing, and the data collection errors name them. A payload whose results contain no matching edge jobs is complete data. See [Release Controller coverage gaps](../payload-monitor/README.md#release-controller-coverage-gaps). The Component Readiness tab distinguishes a successful check with no regressions from unavailable views, and the data collection errors identify the affected views.
 
 ### Review a Jira draft
 
@@ -129,7 +129,7 @@ Each category response is JSON, accepted as plain text or in a single JSON code 
 
 ### Release integration
 
-Fresh runs emit the `Report:` path in the terminal and pipe-delimited `BLOCKING_JOBS_START` and `INFORMING_JOBS_START` sections on stdout when those categories have failures. For a migration from the release repository's Claude workflow, invoke this module directly, capture its stdout as `failing-jobs.txt`, publish the actual HTML path as `edge-ci-monitor-summary.html`, and preserve the Sippy summary as `sippy-summary.json` for Slack. Supply the MCP credentials in the job environment, budget for collection and Chai requests, and replace the Claude session archive and continuation steps as part of that migration.
+Fresh runs emit the `Report:` path in the terminal and pipe-delimited `BLOCKING_JOBS_START` and `INFORMING_JOBS_START` sections on stdout when those categories have failures. When Release Controller job results are missing, an `UNAVAILABLE_PAYLOADS_START` section follows. A Slack summary that reads only the job sections reports no failures for a run with incomplete coverage, so read this section too. For a migration from the release repository's Claude workflow, invoke this module directly, capture its stdout as `failing-jobs.txt`, publish the actual HTML path as `edge-ci-monitor-summary.html`, and preserve the Sippy summary as `sippy-summary.json` for Slack. Supply the MCP credentials in the job environment, budget for collection and Chai requests, and replace the Claude session archive and continuation steps as part of that migration.
 
 ### Tests
 

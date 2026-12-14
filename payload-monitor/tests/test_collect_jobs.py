@@ -1,7 +1,11 @@
 """Tests for _collect_jobs_by_type and _emit_job_section in payload_monitor.__main__."""
 
 
-from payload_monitor.__main__ import _collect_jobs_by_type, _emit_job_section
+from payload_monitor.__main__ import (
+    _collect_jobs_by_type,
+    _emit_job_section,
+    _emit_unavailable_section,
+)
 from payload_monitor.models import (
     JobResult,
     JobRun,
@@ -154,3 +158,26 @@ class TestEmitJobSection:
         assert "j1" in lines[1]
         assert "j2" in lines[2]
         assert lines[3] == "BLOCKING_JOBS_END"
+
+
+class TestEmitUnavailableSection:
+    def test_complete_data_produces_no_output(self, capsys):
+        # Valid results with no failing or matching jobs are complete data.
+        report = _make_report(_make_stream("4.19", [_make_payload("4.19-tag1", [])]))
+        _emit_unavailable_section(report)
+        assert capsys.readouterr().out == ""
+
+    def test_lists_unavailable_payloads_and_empty_releases(self, capsys):
+        missing = _make_payload("4.19-tag1", [])
+        missing.job_data_available = False
+        report = _make_report(
+            _make_stream("4.19", [missing, _make_payload("4.19-tag2", [])]),
+            _make_stream("4.20", []),
+        )
+        _emit_unavailable_section(report)
+        assert capsys.readouterr().out.splitlines() == [
+            "UNAVAILABLE_PAYLOADS_START",
+            "UNAVAILABLE|4.19|4.19-tag1",
+            "UNAVAILABLE|4.20|",
+            "UNAVAILABLE_PAYLOADS_END",
+        ]

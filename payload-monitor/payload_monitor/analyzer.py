@@ -61,7 +61,8 @@ def _find_escalation_risks(
 
     Iterates payloads from newest to oldest per stream. Counts consecutive
     failures starting from the most recent payload. A job that is absent
-    from a payload breaks the streak.
+    from a payload breaks the streak. Payloads without job results are
+    skipped because the job's result there is unknown.
     """
     risks: list[EscalationRisk] = []
     for stream in streams:
@@ -83,6 +84,8 @@ def _find_escalation_risks(
             latest_failure_seen = False
             streak_runs: list[dict] = []
             for payload in newest_first_payloads:
+                if not payload.job_data_available:
+                    continue
                 job_in_payload = None
                 for job in payload.jobs:
                     if job.name == job_name:

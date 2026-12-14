@@ -77,6 +77,24 @@ def _extract_date(tag: str) -> str:
     return f"{m.group(1)} {m.group(2)}:{m.group(3)}:{m.group(4)}"
 
 
+def _payload_coverage_note(report: MonitorReport) -> str:
+    """Explain Release Controller gaps so zero failures never implies full coverage."""
+    if not report.streams:
+        return "Payload data is unavailable, so edge job results were not checked."
+    missing_payloads = sum(len(stream.unavailable_payloads) for stream in report.streams)
+    missing_releases = [stream.version for stream in report.streams if not stream.payloads]
+    if not missing_payloads and not missing_releases:
+        return ""
+    parts = []
+    if missing_payloads:
+        parts.append(f"job results are unavailable for {missing_payloads} "
+                     f"payload{'s' if missing_payloads != 1 else ''}")
+    if missing_releases:
+        parts.append(f"payload data is unavailable for {', '.join(missing_releases)}")
+    return (f"Payload coverage is incomplete: {' and '.join(parts)}. Counts and statuses include "
+            "only collected job results; unavailable results are not counted as passing.")
+
+
 def _build_template_context(report: MonitorReport) -> dict:
     """Build the Jinja2 template context from a MonitorReport."""
     # Collect all failing edge jobs with their context
@@ -175,15 +193,30 @@ def _build_template_context(report: MonitorReport) -> dict:
         # they're what actually reject a payload. trend_signal gates whether
         # an arrow is shown at all, so a single low-severity blip renders as
         # stable rather than a false worsening/improving signal.
-        mid = max(len(stream.payloads) // 2, 1)
-        recent, older = stream.payloads[:mid], stream.payloads[mid:]
+        # Payloads without job results are unknown, not passing, so they are
+        # excluded from the trend. A direction also needs observed results in
+        # both halves; an empty half is not a zero-failure baseline.
+        available = [p for p in stream.payloads if p.job_data_available]
+        mid = max(len(available) // 2, 1)
+        recent, older = available[:mid], available[mid:]
 
         def _weighted(ps):
             return sum(3 * len(p.blocking_edge_failures) + len(p.informing_edge_failures) for p in ps)
 
         recent_fails = _weighted(recent) / len(recent) if recent else 0.0
         older_fails = _weighted(older) / len(older) if older else 0.0
-        trend_signal = _weighted(stream.payloads)
+        trend_signal = _weighted(available)
+
+        if not available:
+            status = "unavailable"
+        elif stream.total_blocking_edge_failures:
+            status = "critical"
+        elif stream.total_informing_edge_failures:
+            status = "warning"
+        elif len(available) < len(stream.payloads):
+            status = "incomplete"
+        else:
+            status = "healthy"
 
         stream_views.append({
             "stream": stream,
@@ -191,6 +224,9 @@ def _build_template_context(report: MonitorReport) -> dict:
             "recent_fails": recent_fails,
             "older_fails": older_fails,
             "trend_signal": trend_signal,
+            "trend_comparable": bool(recent and older),
+            "status": status,
+            "unavailable_count": len(stream.payloads) - len(available),
         })
 
     # Unique topology names and versions for filters
@@ -209,8 +245,15 @@ def _build_template_context(report: MonitorReport) -> dict:
     timing_unavailable = not report.skip_timing and not timing_html
     timing_errors = [e for e in report.data_errors if e.startswith("Timing:")] if timing_unavailable else []
 
+    payload_coverage_note = _payload_coverage_note(report)
+
     return {
         "report": report,
+        "payload_data_available": any(
+            p.job_data_available for stream in report.streams for p in stream.payloads
+        ),
+        "payload_data_incomplete": bool(payload_coverage_note),
+        "payload_coverage_note": payload_coverage_note,
         "all_failing": all_failing,
         "priority_sippy": priority_sippy[:5],
         "priority_sippy_count": len(priority_sippy),
@@ -362,6 +405,7 @@ def generate_json(report: MonitorReport, output_path: Path) -> None:
                 "tag": payload.tag,
                 "status": payload.status.value,
                 "url": payload.url,
+                "job_data_available": payload.job_data_available,
                 "edge_jobs": [],
             }
             for j in payload.jobs:
@@ -702,6 +746,7 @@ def load_json(json_path: Path) -> MonitorReport:
                 status=PayloadStatus(p.get("status", "Pending")),
                 url=p.get("url", ""),
                 jobs=jobs,
+                job_data_available=bool(p.get("job_data_available", True)),
             ))
 
         regressions = []
