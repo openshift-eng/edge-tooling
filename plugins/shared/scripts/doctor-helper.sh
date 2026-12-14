@@ -33,6 +33,15 @@ _component_repos() {
     esac
 }
 
+# Component-to-excluded periodic job name prefixes (space-separated literals).
+# Matching jobs are dropped before status accounting and artifact download.
+_component_excluded_job_prefixes() {
+    case "${1}" in
+        microshift)    echo "periodic-ci-openshift-operator-framework-olm" ;;
+        *)             echo "" ;;
+    esac
+}
+
 # ---------------------------------------------------------------------------
 # prepare
 # ---------------------------------------------------------------------------
@@ -98,12 +107,22 @@ cmd_prepare() {
         fi
         rm -f "${raw_err}"
 
-        # All periodic jobs (pass + fail) for the CI health overview
-        local all_periodic
-        all_periodic=$(echo "${raw_json}" | jq '[.[] | select(.type == "periodic")]')
+        # All periodic jobs (pass + fail) for the CI health overview,
+        # minus the component's excluded job name prefixes
+        local all_periodic periodic_count
+        periodic_count=$(echo "${raw_json}" | jq '[.[] | select(.type == "periodic")] | length')
+        all_periodic=$(echo "${raw_json}" | jq \
+            --arg prefixes "$(_component_excluded_job_prefixes "${COMPONENT}")" '
+            ($prefixes | split(" ") | map(select(length > 0))) as $excluded |
+            [.[] | select(.type == "periodic")
+                 | select((.job // "") as $j
+                     | any($excluded[]; . as $p | $j | startswith($p)) | not)]')
         echo "${all_periodic}" > "${status_file}"
         local status_count
         status_count=$(echo "${all_periodic}" | jq 'length')
+        if [[ "${status_count}" -lt "${periodic_count}" ]]; then
+            echo "  Excluded $((periodic_count - status_count)) periodic jobs by ${COMPONENT} job name prefix" >&2
+        fi
         echo "  Found ${status_count} total periodic jobs" >&2
 
         # Failed periodic jobs for artifact download and analysis
