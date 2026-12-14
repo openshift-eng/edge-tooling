@@ -15,6 +15,9 @@ The full CI doctor pipeline is driven by `run-doctor.py` — a deterministic Pyt
 script that orchestrates all stages (prepare, graphs, analyze, bugs, finalize).
 LLM agents are used only for per-job root cause analysis.
 
+Periodic jobs whose names start with `periodic-ci-openshift-operator-framework-olm`
+are left out of every release's job counts, artifact downloads and analysis.
+
 The `analyze` stage runs through an AI harness selected with `--harness`:
 `claude` (Claude Code CLI) or `opencode` (OpenCode CLI). `--model`
 names the model in the harness's own format. Both flags are required only when
