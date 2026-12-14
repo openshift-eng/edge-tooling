@@ -405,6 +405,25 @@ class TestAbsentJobBreaksStreak:
         # Newest-first: t5(fail), t4(absent) -> streak breaks at 1 -> below threshold
         assert len(risks) == 0
 
+    def test_payload_without_job_results_is_skipped(self):
+        """Unknown results neither break nor extend the streak; valid empty results still break it."""
+        unavailable = _make_payload("t4", [])
+        unavailable.job_data_available = False
+        payloads = [
+            unavailable,
+            _make_payload("t3", [_make_informing_job("j1", result=JobResult.FAILURE)]),
+            _make_payload("t2", [_make_informing_job("j1", result=JobResult.FAILURE)]),
+            _make_payload("t1", [_make_informing_job("j1", result=JobResult.FAILURE)]),
+        ]
+        stream = StreamReport("s", "4.19", payloads=payloads)
+
+        risks = _find_escalation_risks([stream], Config())
+        assert [(r.job_name, r.consecutive_failures) for r in risks] == [("j1", 3)]
+        assert [run["payload_tag"] for run in risks[0].failing_runs] == ["t3", "t2", "t1"]
+
+        unavailable.job_data_available = True
+        assert _find_escalation_risks([stream], Config()) == []
+
 
 class TestAnalyzeEndToEnd:
     def test_escalation_risks_populated(self):

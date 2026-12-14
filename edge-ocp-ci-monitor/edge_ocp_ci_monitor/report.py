@@ -65,8 +65,6 @@ def generate_html(
     """Render Chai's template overrides with the existing dashboard data and assets."""
     report = redact_data(report, os.environ.get("CHAI_MCP_TOKEN", "").strip())
     context = payload_report._build_template_context(report)
-    context["payload_data_available"] = any(stream.payloads for stream in report.streams)
-    context["payload_data_incomplete"] = not report.streams or any(not stream.payloads for stream in report.streams)
     context["component_readiness_incomplete"] = any(
         error.startswith("Component Readiness:") for error in report.data_errors
     )

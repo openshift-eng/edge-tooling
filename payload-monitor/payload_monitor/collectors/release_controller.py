@@ -139,30 +139,56 @@ def fetch_release_detail(stream: str, tag: str) -> Optional[dict]:
         return None
 
 
-def fetch_payload(stream: str, tag_data: dict, config: Config) -> Payload:
-    """Fetch full payload data including job results."""
+def _build_payload(
+    stream: str, tag_data: dict, jobs: list[JobRun], *, job_data_available: bool = True,
+) -> Payload:
     tag = tag_data["name"]
-    version = version_from_stream(stream)
-
-    detail = fetch_release_detail(stream, tag)
-    jobs = []
-    if detail and "results" in detail:
-        results = detail["results"]
-        blocking = results.get("blockingJobs", {})
-        informing = results.get("informingJobs", {})
-        jobs.extend(_parse_jobs(blocking, JobType.BLOCKING, config))
-        jobs.extend(_parse_jobs(informing, JobType.INFORMING, config))
-
-    release_url = f"{BASE_URL}/releasestream/{stream}/release/{tag}"
-
     return Payload(
         tag=tag,
         stream=stream,
-        version=version,
+        version=version_from_stream(stream),
         status=_parse_phase(tag_data.get("phase", "")),
-        url=release_url,
+        url=f"{BASE_URL}/releasestream/{stream}/release/{tag}",
         jobs=jobs,
+        job_data_available=job_data_available,
     )
+
+
+def fetch_payload(stream: str, tag_data: dict, config: Config) -> Payload:
+    """Fetch full payload data including job results.
+
+    A failed detail request or a response without a results object marks the
+    payload's job data unavailable. Valid results with no edge jobs stay
+    available with an empty job list.
+    """
+    tag = tag_data["name"]
+    detail = fetch_release_detail(stream, tag)
+    results = detail.get("results") if isinstance(detail, dict) else None
+    if not isinstance(results, dict):
+        if detail is not None:
+            logger.warning(f"Release detail for {tag} has no job results")
+        return _build_payload(stream, tag_data, [], job_data_available=False)
+
+    jobs = _parse_jobs(results.get("blockingJobs", {}), JobType.BLOCKING, config)
+    jobs.extend(_parse_jobs(results.get("informingJobs", {}), JobType.INFORMING, config))
+    return _build_payload(stream, tag_data, jobs)
+
+
+def coverage_gaps(streams: list[StreamReport]) -> list[str]:
+    """Describe releases and payloads whose job results were not collected."""
+    gaps = []
+    empty = [s.version for s in streams if not s.payloads]
+    if empty:
+        gaps.append(f"No terminal payload data for {', '.join(empty)}")
+    for stream in streams:
+        missing = [p.tag for p in stream.unavailable_payloads]
+        if missing:
+            total = len(stream.payloads)
+            gaps.append(
+                f"Job results unavailable for {len(missing)} of {total} "
+                f"payload{'s' if total != 1 else ''} in {stream.version}: {', '.join(missing)}"
+            )
+    return gaps
 
 
 def _collect_stream(stream: str, config: Config) -> StreamReport:
@@ -189,14 +215,16 @@ def _collect_stream(stream: str, config: Config) -> StreamReport:
                 payloads.append(payload)
             except Exception as e:
                 logger.error(f"Failed to fetch payload {tag_data.get('name', '?')}: {e}")
-                continue
+                payloads.append(_build_payload(stream, tag_data, [], job_data_available=False))
 
     # Restore chronological order (tags are newest-first from the API)
     tag_order = {t["name"]: i for i, t in enumerate(tags)}
     payloads.sort(key=lambda p: tag_order.get(p.tag, 0))
 
     for payload in payloads:
-        if payload.jobs:
+        if not payload.job_data_available:
+            logger.warning(f"  {payload.tag}: {payload.status.value} — job results unavailable")
+        elif payload.jobs:
             failing = payload.failing_edge_jobs
             logger.info(
                 f"  {payload.tag}: {payload.status.value} — "

@@ -298,6 +298,8 @@ a:hover { text-decoration: underline; }
 .health-status.healthy { color: var(--green); background: rgba(63,185,80,0.12); }
 .health-status.warning { color: var(--yellow); background: rgba(210,153,34,0.12); }
 .health-status.critical { color: var(--red); background: rgba(248,81,73,0.12); }
+.health-status.incomplete { color: var(--yellow); background: rgba(210,153,34,0.12); }
+.health-status.unavailable { color: var(--text-muted); background: var(--surface-hover); }
 .health-counts {
   display: flex;
   align-items: center;
@@ -766,6 +768,7 @@ a:hover { text-decoration: underline; }
 .timeline-dot.edge-warning { background: var(--yellow); color: var(--on-accent); }
 .timeline-dot.edge-critical { background: var(--red); color: #fff; }
 .timeline-dot.rejected-noedge { background: var(--dot-neutral); color: var(--text-muted); }
+.timeline-dot.edge-unavailable { background: transparent; border: 1px dashed var(--dot-neutral); color: var(--text-muted); }
 .timeline-dot .tooltip {
   display: none;
   position: absolute;
