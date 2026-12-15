@@ -194,6 +194,7 @@ const container = skeleton('div', 'container', 'container');
 const reportHTML = fs.readFileSync(process.argv[5], 'utf8');
 const jobsTableTests = process.argv[6] === '--jobs-table-tests' ? require('./test_report_jobs_table.js')(data, reportHTML, process.argv[7]) : null;
 const recentTests = process.argv[6] === '--recent-tests' ? require('./test_report_recent.js')(data, reportHTML) : null;
+const hiddenJobsTests = process.argv[6] === '--hidden-jobs-tests' ? require('./test_report_hidden_jobs.js')(data, reportHTML, process.argv[7]) : null;
 assert(!reportHTML.includes('id="filter-regex"'));
 assert.equal(document.getElementById('filter-regex'), null);
 ['periodics', 'pull-requests', 'bugs', 'images'].forEach((tab, index) => {
@@ -266,6 +267,10 @@ if (jobsTableTests) {
 }
 if (recentTests) {
     await recentTests({document, reportTest});
+    return;
+}
+if (hiddenJobsTests) {
+    await hiddenJobsTests({document, reportTest});
     return;
 }
 assert(document.querySelector('#tab-periodics .issues-table'));
