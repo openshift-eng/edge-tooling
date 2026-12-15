@@ -2680,6 +2680,22 @@ def main():
 
     files = discover_files(workdir, releases)
 
+    # Jobs the component hides (hidden_jobs.py): listed in the report on
+    # request, never part of status_data or its counts. They come from
+    # prepare, not analysis, so a release whose only failures are hidden has
+    # no summary but still has jobs to list.
+    hidden_data = {}
+    for version in releases:
+        hidden = load_json(files["releases"][version].get("hidden"))
+        if isinstance(hidden, list) and hidden:
+            hidden_data[version] = hidden
+    # Hidden job records are JSON objects; other entries are not counted.
+    hidden_counts = {version: sum(1 for job in jobs if isinstance(job, dict))
+                     for version, jobs in hidden_data.items()}
+
+    def _hidden_jobs_text(count):
+        return f"{count} hidden {'job' if count == 1 else 'jobs'}"
+
     # Report discovery
     print("Files discovered:")
     found_any = False
@@ -2692,6 +2708,9 @@ def main():
         else:
             parts.append("summary MISSING")
         parts.append("bug mapping found" if entry["bugs"] else "no bug mapping")
+        if hidden_counts.get(version):
+            parts.append(_hidden_jobs_text(hidden_counts[version]))
+            found_any = True
         print(f"  Release {version}: {', '.join(parts)}")
 
     pr_entry = files["prs"]
@@ -2745,14 +2764,6 @@ def main():
     for version in releases:
         entry = files["releases"][version]
         status_data[version] = load_json(entry.get("status"))
-
-    # Jobs the component hides (hidden_jobs.py): listed in the report on
-    # request, never part of status_data or its counts.
-    hidden_data = {}
-    for version in releases:
-        hidden = load_json(files["releases"][version].get("hidden"))
-        if isinstance(hidden, list) and hidden:
-            hidden_data[version] = hidden
 
     index_data = {}
     for version in releases:
@@ -2870,9 +2881,8 @@ def main():
                 passed = sum(1 for j in status if j.get("status") == "success")
                 rate = round(passed / total * 100) if total > 0 else 0
                 extra = f" ({passed}/{total} passed, {rate}% pass rate)"
-            hidden_count = len(hidden_data.get(version, []))
-            if hidden_count:
-                extra += f"; {hidden_count} hidden {'job' if hidden_count == 1 else 'jobs'} not analyzed"
+            if hidden_counts.get(version):
+                extra += f"; {_hidden_jobs_text(hidden_counts[version])} not analyzed"
             print(f"    Release {version}: {len(rdata.get('issues', []))} "
                   f"{'failure' if len(rdata.get('issues', [])) == 1 else 'failures'} "
                   f"({rdata['total_failed']} producer job/entry associations){extra}")

@@ -109,7 +109,7 @@ def only_olm_fails(release):
 
 
 STUB_PROW_JOBS = textwrap.dedent("""\
-    #!/usr/bin/bash
+    #!/usr/bin/env bash
     set -euo pipefail
     # Stub prow-jobs-for-release.sh: record the arguments, emit the fixture.
     echo "$*" >> "${STUB_DIR}/prow-jobs-args.txt"
@@ -118,14 +118,14 @@ STUB_PROW_JOBS = textwrap.dedent("""\
 """)
 
 STUB_PR_JOBS = textwrap.dedent("""\
-    #!/usr/bin/bash
+    #!/usr/bin/env bash
     set -euo pipefail
     # Stub prow-jobs-for-pull-requests.sh --mode detail.
     cat "${STUB_DIR}/prs.json"
 """)
 
 STUB_DOWNLOAD_JOBS = textwrap.dedent("""\
-    #!/usr/bin/bash
+    #!/usr/bin/env bash
     set -euo pipefail
     # Stub download-jobs.sh: record the jobs sent for download and return
     # them flattened with an artifacts_dir, as the real script does.
@@ -307,7 +307,7 @@ class PreparePeriodicSelectionTests(unittest.TestCase):
         # the previous run's hidden jobs behind.
         plugin_dir = workdir.parent / "plugin"
         (plugin_dir / "scripts" / "prow-jobs-for-release.sh").write_text(
-            "#!/usr/bin/bash\necho 'prow unavailable' >&2\nexit 1\n")
+            "#!/usr/bin/env bash\nset -euo pipefail\necho 'prow unavailable' >&2\nexit 1\n")
         pipeline = self.invoke_prepare("microshift", plugin_dir, stub_dir, workdir)
         self.assertEqual([info.get("error") for info in pipeline.prepare_summary["releases"]],
                          ["prow unavailable"] * len(self.releases))
