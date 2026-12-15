@@ -9,14 +9,18 @@ Runs run-doctor.py's prepare stage against the real doctor-helper.sh and
 hidden_jobs.py with stub Prow query and artifact download scripts, so no
 network is used. doctor-helper.sh is symlinked into a stub plugin, as in
 plugins/<plugin>/scripts/. MicroShift hides periodic jobs whose names start
-with periodic-ci-openshift-operator-framework-olm in every release. They are
+with a hidden_jobs.py rule prefix in every release. They are
 written with their Prow metadata and skip reason to release-<R>-hidden.json,
 outside status accounting, artifact download, analysis and the bug stage's
 health check. Other jobs, PR jobs and the LVMS selection are unchanged.
+RealDiscoveryTests also runs the real prow-jobs-for-release.sh on a Prow
+data.js fixture (served by a curl stub) to cover its job selection.
 """
 
 import importlib.util
 import json
+import os
+import re
 import shutil
 import sys
 import tempfile
@@ -37,6 +41,12 @@ SEARCH_BUGS_SPEC.loader.exec_module(search_bugs)
 
 OLM_PREFIX = "periodic-ci-openshift-operator-framework-olm"
 OLM_REASON = "Defined in the openshift/operator-framework-olm CI configuration, not MicroShift's."
+AGGREGATOR_PREFIX = "aggregator-periodic-ci-openshift-microshift-"
+AGGREGATOR_REASON = "Aggregates the results of other periodic runs."
+# An aggregator periodic as Prow lists it, and the MicroShift periodic it aggregates.
+AGGREGATOR_JOB = ("aggregator-periodic-ci-openshift-microshift-release-5.2-periodics-"
+                  "e2e-aws-ovn-ocp-conformance")
+AGGREGATED_JOB = AGGREGATOR_JOB.removeprefix("aggregator-")
 
 
 def prow_job(name, status, build_id, job_type="periodic"):
@@ -173,7 +183,8 @@ class PreparePeriodicSelectionTests(unittest.TestCase):
                      if downloads_path.exists() else [])
         return pipeline, workdir, stub_dir, downloads
 
-    def invoke_prepare(self, component, plugin_dir, stub_dir, workdir, pull_requests=False):
+    def invoke_prepare(self, component, plugin_dir, stub_dir, workdir, pull_requests=False,
+                       extra_env=None):
         argv = [str(SCRIPT), "--component", component,
                 "--releases", ",".join(self.releases),
                 "--workdir", str(workdir), "--stages", "prepare"]
@@ -183,7 +194,7 @@ class PreparePeriodicSelectionTests(unittest.TestCase):
             args = run_doctor.parse_args()
         with mock.patch.object(run_doctor, "detect_plugin_dir",
                                return_value=str(plugin_dir)), \
-                mock.patch.dict("os.environ", {"STUB_DIR": str(stub_dir)}):
+                mock.patch.dict("os.environ", {"STUB_DIR": str(stub_dir), **(extra_env or {})}):
             pipeline = run_doctor.DoctorPipeline(args)
             self.assertTrue(pipeline.prepare(),
                             (workdir / "logs" / "prepare.log").read_text())
@@ -322,6 +333,151 @@ class PreparePeriodicSelectionTests(unittest.TestCase):
         self.assertEqual(len(pipeline._collect_jobs_to_analyze()),
                          4 * len(self.releases))
         self.assertNotIn("Hidden periodic jobs", (workdir / "logs" / "prepare.log").read_text())
+
+
+def prow_run(name, state, started, build_id, job_type="periodic"):
+    """A run as Prow's data.js lists it, the input of prow-jobs-for-release.sh."""
+    return {"job": name, "type": job_type, "state": state, "started": str(started),
+            "finished": f"2026-12-14T09:{started:02d}:00Z", "duration": "1h0m0s",
+            "url": f"https://prow.example/view/{name}/{build_id}", "build_id": build_id}
+
+
+PROW_DATA_URL = "https://prow.ci.openshift.org/data.js"
+SERIAL_AGGREGATOR_JOB = AGGREGATOR_JOB + "-serial"
+OTHER_AGGREGATOR_JOB = "aggregator-periodic-ci-openshift-release-master-nightly-5.2-e2e-aws-ovn-microshift"
+# Names both components: hidden for MicroShift, kept for LVMS.
+LVMS_AGGREGATOR_JOB = AGGREGATOR_PREFIX + "release-5.2-periodics-e2e-lvm-operator"
+PROW_DATA = [
+    # An older passing and a newer failing run: only the latest run is kept.
+    prow_run(AGGREGATOR_JOB, "success", 1, "5.2-1"),
+    prow_run(AGGREGATOR_JOB, "failure", 2, "5.2-2"),
+    prow_run(SERIAL_AGGREGATOR_JOB, "success", 3, "5.2-3"),
+    prow_run(AGGREGATED_JOB, "failure", 4, "5.2-4"),
+    prow_run("periodic-ci-openshift-microshift-release-5.2-periodics-rebase-on-nightlies",
+             "success", 5, "5.2-5"),
+    prow_run(f"{OLM_PREFIX}-release-5.2-periodics-e2e-microshift", "failure", 6, "5.2-6"),
+    prow_run(LVMS_AGGREGATOR_JOB, "failure", 7, "5.2-7"),
+    # Not periodic: dropped before classification, although the prefix matches.
+    prow_run(AGGREGATOR_PREFIX + "release-5.2-presubmit-check", "failure", 8, "5.2-8",
+             job_type="presubmit"),
+    # Release 5.1: only the aggregator failed.
+    prow_run(AGGREGATOR_JOB.replace("5.2", "5.1"), "failure", 9, "5.1-9"),
+    prow_run(AGGREGATED_JOB.replace("5.2", "5.1"), "success", 10, "5.1-10"),
+    # Another repository's aggregator that mentions MicroShift: discovered, stays visible.
+    prow_run(OTHER_AGGREGATOR_JOB, "success", 13, "5.2-13"),
+    # Never selected: a release that is not requested, and a non-MicroShift aggregator.
+    prow_run(AGGREGATOR_JOB.replace("5.2", "5.0"), "failure", 11, "5.0-11"),
+    prow_run("aggregator-periodic-ci-openshift-release-master-nightly-5.2-e2e-aws-ovn",
+             "failure", 12, "5.2-12"),
+]
+
+STUB_CURL = textwrap.dedent(f"""\
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Stub curl for prow-jobs-for-release.sh, run from PATH: serve the data.js fixture.
+    echo "$*" >> "${{STUB_DIR}}/curl-args.txt"
+    [[ "${{!#}}" == "{PROW_DATA_URL}" ]] || exit 22
+    cat "${{STUB_DIR}}/data.js"
+""")
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("jq"),
+                     "bash and jq are required")
+class RealDiscoveryTests(unittest.TestCase):
+    """Aggregator periodics through the real Prow query, prepare and analysis job list."""
+
+    releases = ("5.2", "5.1")
+    invoke_prepare = PreparePeriodicSelectionTests.invoke_prepare
+    jobs_file = PreparePeriodicSelectionTests.jobs_file
+
+    def run_prepare(self, component):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        tmp = Path(tmpdir.name)
+        stub_dir = tmp / "stub"
+        stub_dir.mkdir()
+        (stub_dir / "data.js").write_text(json.dumps(PROW_DATA))
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "curl").write_text(STUB_CURL)
+        (bin_dir / "curl").chmod(0o755)
+
+        scripts = tmp / "plugin" / "scripts"
+        scripts.mkdir(parents=True)
+        for name in ("doctor-helper.sh", "prow-jobs-for-release.sh"):
+            (scripts / name).symlink_to(SCRIPTS / name)
+        (scripts / "download-jobs.sh").write_text(STUB_DOWNLOAD_JOBS)
+
+        workdir = tmp / "workdir"
+        pipeline = self.invoke_prepare(
+            component, scripts.parent, stub_dir, workdir,
+            extra_env={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"})
+        self.assertEqual((stub_dir / "curl-args.txt").read_text().count(PROW_DATA_URL),
+                         len(self.releases))
+        downloads_path = stub_dir / "download-input.jsonl"
+        downloads = ([[job["job"] for job in json.loads(line)]
+                      for line in downloads_path.read_text().splitlines()]
+                     if downloads_path.exists() else [])
+        return pipeline, workdir, downloads
+
+    def names(self, workdir, release, kind):
+        return {job["job"] for job in self.jobs_file(workdir, release, kind)}
+
+    def test_microshift_hides_aggregator_periodics_found_by_discovery(self):
+        pipeline, workdir, downloads = self.run_prepare("microshift")
+        runs = {run["build_id"]: run for run in PROW_DATA}
+
+        def hidden(build_id, reason=AGGREGATOR_REASON):
+            """The hidden entry for a fixture run: its Prow metadata and the reason."""
+            run = runs[build_id]
+            return {"job": run["job"], "status": run["state"], "finished": run["finished"],
+                    "url": run["url"], "reason": reason}
+
+        self.assertEqual(self.names(workdir, "5.2", "status"), {
+            AGGREGATED_JOB, OTHER_AGGREGATOR_JOB,
+            "periodic-ci-openshift-microshift-release-5.2-periodics-rebase-on-nightlies"})
+        # The aggregator's latest run (5.2-2, failed) is kept, not the older pass.
+        self.assertEqual(
+            {job["job"]: job for job in self.jobs_file(workdir, "5.2", "hidden")}, {
+                AGGREGATOR_JOB: hidden("5.2-2"),
+                SERIAL_AGGREGATOR_JOB: hidden("5.2-3"),
+                LVMS_AGGREGATOR_JOB: hidden("5.2-7"),
+                f"{OLM_PREFIX}-release-5.2-periodics-e2e-microshift": hidden("5.2-6", OLM_REASON),
+            })
+        self.assertEqual(self.names(workdir, "5.1", "status"),
+                         {AGGREGATED_JOB.replace("5.2", "5.1")})
+        self.assertEqual(self.jobs_file(workdir, "5.1", "hidden"), [hidden("5.1-9")])
+        selected = set().union(*(self.names(workdir, release, kind)
+                                 for release in self.releases
+                                 for kind in ("status", "hidden")))
+        self.assertFalse({AGGREGATOR_PREFIX + "release-5.2-presubmit-check",
+                          AGGREGATOR_JOB.replace("5.2", "5.0"),
+                          "aggregator-periodic-ci-openshift-release-master-nightly-5.2-e2e-aws-ovn"}
+                         & selected)
+
+        # Only the visible failure is downloaded and analyzed; 5.1 stays healthy.
+        self.assertEqual(downloads, [[AGGREGATED_JOB]])
+        self.assertEqual([(job["release"], job["job_name"])
+                          for job in pipeline._collect_jobs_to_analyze()],
+                         [("5.2", AGGREGATED_JOB)])
+        self.assertEqual([(info["release"], info["total_jobs"], info["jobs"])
+                          for info in pipeline.prepare_summary["releases"]],
+                         [("5.2", 3, 1), ("5.1", 1, 0)])
+        self.assertFalse(search_bugs._confirmed_no_failures(str(workdir), "5.2"))
+        self.assertTrue(search_bugs._confirmed_no_failures(str(workdir), "5.1"))
+        log_text = (workdir / "logs" / "prepare.log").read_text()
+        self.assertEqual(re.findall(r"Hidden periodic jobs \(microshift rules, listed in the "
+                                    r"report, not analyzed\): (\d+)", log_text), ["4", "1"])
+
+    def test_lvms_keeps_aggregator_periodics(self):
+        pipeline, workdir, downloads = self.run_prepare("lvm-operator")
+
+        self.assertEqual(self.names(workdir, "5.2", "status"), {LVMS_AGGREGATOR_JOB})
+        self.assertEqual(self.jobs_file(workdir, "5.2", "hidden"), [])
+        self.assertEqual(downloads, [[LVMS_AGGREGATOR_JOB]])
+        self.assertEqual([job["job_name"] for job in pipeline._collect_jobs_to_analyze()],
+                         [LVMS_AGGREGATOR_JOB])
+        self.assertFalse(search_bugs._confirmed_no_failures(str(workdir), "5.2"))
 
 
 if __name__ == "__main__":

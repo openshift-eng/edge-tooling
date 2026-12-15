@@ -44,6 +44,10 @@ HIDDEN_JOB_RULES = {
             prefix="periodic-ci-openshift-operator-framework-olm",
             reason="Defined in the openshift/operator-framework-olm CI configuration, not MicroShift's.",
         ),
+        HiddenJobRule(
+            prefix="aggregator-periodic-ci-openshift-microshift-",
+            reason="Aggregates the results of other periodic runs.",
+        ),
     ),
 }
 

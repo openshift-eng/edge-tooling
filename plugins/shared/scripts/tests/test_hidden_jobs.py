@@ -28,6 +28,11 @@ SPEC.loader.exec_module(hidden_jobs)
 
 OLM_PREFIX = "periodic-ci-openshift-operator-framework-olm"
 OLM_REASON = "Defined in the openshift/operator-framework-olm CI configuration, not MicroShift's."
+AGGREGATOR_PREFIX = "aggregator-periodic-ci-openshift-microshift-"
+AGGREGATOR_REASON = "Aggregates the results of other periodic runs."
+# An aggregator periodic as Prow lists it.
+AGGREGATOR_JOB = ("aggregator-periodic-ci-openshift-microshift-release-5.2-periodics-"
+                  "e2e-aws-ovn-ocp-conformance")
 
 
 def prow_job(name, job_type="periodic", status="failure", build_id="1"):
@@ -48,7 +53,8 @@ class HiddenJobRuleTests(unittest.TestCase):
         self.assertEqual(set(hidden_jobs.HIDDEN_JOB_RULES), {"microshift"})
         rules = hidden_jobs.HIDDEN_JOB_RULES["microshift"]
         self.assertEqual([(r.prefix, r.job_type, r.reason) for r in rules],
-                         [(OLM_PREFIX, "periodic", OLM_REASON)])
+                         [(OLM_PREFIX, "periodic", OLM_REASON),
+                          (AGGREGATOR_PREFIX, "periodic", AGGREGATOR_REASON)])
         for component_rules in hidden_jobs.HIDDEN_JOB_RULES.values():
             for rule in component_rules:
                 with self.subTest(prefix=rule.prefix):
@@ -86,6 +92,38 @@ class HiddenJobRuleTests(unittest.TestCase):
         for name in kept:
             with self.subTest(kept=name):
                 self.assertIsNone(hidden_jobs.hidden_reason("microshift", prow_job(name)))
+
+    def test_microshift_hides_aggregator_periodics_by_leading_prefix(self):
+        hidden = [
+            AGGREGATOR_JOB,
+            "aggregator-periodic-ci-openshift-microshift-release-4.22-periodics-e2e-aws-tests",
+            AGGREGATOR_PREFIX,
+        ]
+        kept = [
+            # The aggregated MicroShift periodic itself.
+            AGGREGATOR_JOB.removeprefix("aggregator-"),
+            # The prefix ends with "-": a longer name that starts with "microshift" does not match.
+            AGGREGATOR_PREFIX.rstrip("-"),
+            AGGREGATOR_JOB.replace("-microshift-", "-microshiftx-"),
+            # Aggregators of other repositories, even when they mention MicroShift.
+            "aggregator-periodic-ci-openshift-release-master-nightly-5.2-e2e-aws-ovn-microshift",
+            # The prefix later in the name, or with different case or whitespace.
+            f"rehearse-1234-{AGGREGATOR_JOB}",
+            f" {AGGREGATOR_JOB}",
+            AGGREGATOR_JOB.replace("aggregator-", "Aggregator-", 1),
+        ]
+        for name in hidden:
+            with self.subTest(hidden=name):
+                self.assertEqual(
+                    hidden_jobs.hidden_reason("microshift", prow_job(name)), AGGREGATOR_REASON)
+        for name in kept:
+            with self.subTest(kept=name):
+                self.assertIsNone(hidden_jobs.hidden_reason("microshift", prow_job(name)))
+        for job_type in ("presubmit", "postsubmit", "batch"):
+            with self.subTest(job_type=job_type):
+                self.assertIsNone(hidden_jobs.hidden_reason(
+                    "microshift", prow_job(AGGREGATOR_JOB, job_type=job_type)))
+        self.assertIsNone(hidden_jobs.hidden_reason("lvm-operator", prow_job(AGGREGATOR_JOB)))
 
     def test_rules_apply_to_periodic_jobs_of_their_component_only(self):
         name = f"{OLM_PREFIX}-release-4.19-periodics-e2e-microshift"
