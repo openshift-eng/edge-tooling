@@ -8,14 +8,14 @@ Automated monitoring tool for OpenShift nightly payload health across edge topol
 # Install dependencies
 pip install -r requirements.txt
 
-# Run with defaults (monitors versions 4.18 through 5.1)
+# Run with defaults (monitors versions 4.18 through 5.2)
 python -m payload_monitor
 
 # Run and open report in browser
 python -m payload_monitor --open
 
 # Override versions
-python -m payload_monitor --versions 4.18,4.19,4.20,4.21,4.22,4.23
+python -m payload_monitor --versions 5.1,5.2
 
 # Analyze last 2 payloads per stream (faster)
 python -m payload_monitor --payloads 2
@@ -26,7 +26,7 @@ python -m payload_monitor --merge-analysis reports/analysis-2026-03-25.json --ou
 
 ## What It Does
 
-1. **Fetches nightly payloads** from the [amd64 release controller](https://amd64.ocp.releases.ci.openshift.org) for OCP nightly streams (4.18 through 5.1 by default, overridable with `--versions`)
+1. **Fetches nightly payloads** from the [amd64 release controller](https://amd64.ocp.releases.ci.openshift.org) for OCP nightly streams (4.18 through 5.2 by default, overridable with `--versions`)
 2. **Filters for edge topology jobs** (SNO, TNA, TNF) in blocking and informing job results
 3. **Analyzes failures** by fetching Prow job logs and extracting failing test names and error signatures
 4. **Queries Sippy** for job-level regressions (pass rate drops) across edge topologies
@@ -88,7 +88,7 @@ Configuration is hardcoded in `payload_monitor/config.py`. The defaults are:
 
 | Setting | Default | Override |
 |---------|---------|----------|
-| Versions | 4.18, 4.19, 4.20, 4.21, 4.22, 4.23, 5.0, 5.1 | `--versions` CLI flag |
+| Versions | 4.18, 4.19, 4.20, 4.21, 4.22, 4.23, 5.0, 5.1, 5.2 | `--versions` CLI flag |
 | Payloads per stream | 5 | `--payloads` CLI flag (1-10) |
 | JIRA project | OCPBUGS | — |
 | Report directory | `./reports` | `--output` CLI flag |
