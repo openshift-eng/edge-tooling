@@ -17,11 +17,11 @@ from payload_monitor.models import ComponentRegression
 logger = logging.getLogger(__name__)
 _session = create_session()
 
-# Component Readiness coverage from Sippy
+# Expected Component Readiness comparisons in Sippy. A view is unavailable until published.
 # https://sippy.dptools.openshift.org/api/component_readiness/views
 _RELEASE_GROUPS = (
     (("4.18", "4.19", "4.20", "4.21"), ("SNO",)),
-    (("4.22", "4.23", "5.0", "5.1"), ("SNO", "TNA", "TNF")),
+    (("4.22", "4.23", "5.0", "5.1", "5.2"), ("SNO", "TNA", "TNF")),
 )
 
 CR_VIEWS = [

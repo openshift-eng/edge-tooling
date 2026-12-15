@@ -30,14 +30,14 @@ def test_collects_all_exact_views_and_parses_all_three_topologies(mock_session):
     expected = {f"{version}-ha-vs-single" for version in ("4.18", "4.19", "4.20", "4.21")}
     expected.update(
         f"{version}-ha-vs-{topology}"
-        for version in ("4.22", "4.23", "5.0", "5.1")
+        for version in ("4.22", "4.23", "5.0", "5.1", "5.2")
         for topology in ("single", "two-node-arbiter", "two-node-fencing")
     )
     calls = mock_session.get.call_args_list
-    assert len(calls) == 16
+    assert len(calls) == len(expected)
     assert {call.kwargs["params"]["view"] for call in calls} == expected
     assert all(call.args == (cr.CR_API_URL,) for call in calls)
-    assert len(findings) == 16
+    assert len(findings) == len(expected)
     assert not errors
     assert {finding.comparison for finding in findings} == {"SNO", "TNA", "TNF"}
     assert {(finding.sample_pass_rate, finding.base_pass_rate) for finding in findings} == {(25.0, 100.0)}
