@@ -15,8 +15,17 @@ The full CI doctor pipeline is driven by `run-doctor.py` — a deterministic Pyt
 script that orchestrates all stages (prepare, graphs, analyze, bugs, finalize).
 LLM agents are used only for per-job root cause analysis.
 
-Periodic jobs whose names start with `periodic-ci-openshift-operator-framework-olm`
-are left out of every release's job counts, artifact downloads and analysis.
+Periodic jobs matched by a rule in `plugins/shared/scripts/hidden_jobs.py` are
+hidden in every release. Each rule names a literal job name prefix and the reason
+for skipping analysis; for example, jobs whose names start with
+`periodic-ci-openshift-operator-framework-olm` are defined in the
+`openshift/operator-framework-olm` CI configuration, not MicroShift's. Hidden
+jobs are not downloaded or analyzed, and they are not counted in job totals,
+pass rates or health checks. The prepare stage keeps each one's job name, latest
+Prow status, finish time and run link in `jobs/release-<release>-hidden.json`.
+When a report has hidden jobs, it shows a **Show hidden jobs** checkbox,
+unchecked by default, with its own hidden job count. Checking it lists the
+hidden jobs and the reason for each, and changes no other figure in the report.
 
 The `analyze` stage runs through an AI harness selected with `--harness`:
 `claude` (Claude Code CLI) or `opencode` (OpenCode CLI). `--model`

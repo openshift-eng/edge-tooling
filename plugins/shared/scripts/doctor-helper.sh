@@ -9,6 +9,8 @@ set -euo pipefail
 #
 #   doctor-helper.sh prepare --component <component> --workdir DIR <releases> [--pull-requests]
 #     - Collects failed jobs for each release
+#     - Moves periodic jobs matched by hidden_jobs.py rules to
+#       release-<release>-hidden.json; they are not downloaded or analyzed
 #     - Downloads all artifacts in parallel
 #     - Writes per-release and PR jobs JSON files to ${WORKDIR}/jobs/
 #
@@ -21,6 +23,9 @@ set -euo pipefail
 #     - Runs create-report.py to generate HTML (reads jobs/ and bugs/)
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# Shared helpers that are not symlinked into each plugin's scripts/ directory
+# (e.g. hidden_jobs.py) are found next to this script's resolved path.
+SHARED_SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 WORKDIR=""
 COMPONENT=""
 
@@ -29,15 +34,6 @@ _component_repos() {
     case "${1}" in
         microshift)    echo "openshift4/microshift-bootc-rhel9 openshift4/microshift-bootc-rhel10 openshift5/microshift-bootc-rhel9 openshift5/microshift-bootc-rhel10" ;;
         lvm-operator)  echo "lvms4/lvms-rhel9-operator lvms4/lvms-operator-bundle lvms4/lvms-must-gather-rhel9 lvms4/topolvm-rhel9" ;;
-        *)             echo "" ;;
-    esac
-}
-
-# Component-to-excluded periodic job name prefixes (space-separated literals).
-# Matching jobs are dropped before status accounting and artifact download.
-_component_excluded_job_prefixes() {
-    case "${1}" in
-        microshift)    echo "periodic-ci-openshift-operator-framework-olm" ;;
         *)             echo "" ;;
     esac
 }
@@ -89,6 +85,7 @@ cmd_prepare() {
 
         local jobs_file="${WORKDIR}/jobs/release-${release}-jobs.json"
         local status_file="${WORKDIR}/jobs/release-${release}-status.json"
+        local hidden_file="${WORKDIR}/jobs/release-${release}-hidden.json"
 
         echo "  Collecting periodic jobs..." >&2
         local raw_json raw_err
@@ -101,27 +98,26 @@ cmd_prepare() {
             rm -f "${raw_err}"
             echo "[]" > "${jobs_file}"
             echo "[]" > "${status_file}"
+            echo "[]" > "${hidden_file}"
             release_errors["${release}"]="${err_msg:-data collection failed}"
             echo "${release_errors["${release}"]}" > "${WORKDIR}/jobs/release-${release}-error.txt"
             continue
         fi
         rm -f "${raw_err}"
 
-        # All periodic jobs (pass + fail) for the CI health overview,
-        # minus the component's excluded job name prefixes
-        local all_periodic periodic_count
-        periodic_count=$(echo "${raw_json}" | jq '[.[] | select(.type == "periodic")] | length')
-        all_periodic=$(echo "${raw_json}" | jq \
-            --arg prefixes "$(_component_excluded_job_prefixes "${COMPONENT}")" '
-            ($prefixes | split(" ") | map(select(length > 0))) as $excluded |
-            [.[] | select(.type == "periodic")
-                 | select((.job // "") as $j
-                     | any($excluded[]; . as $p | $j | startswith($p)) | not)]')
-        echo "${all_periodic}" > "${status_file}"
-        local status_count
+        # All periodic jobs (pass + fail) for the CI health overview. Jobs the
+        # component hides (hidden_jobs.py) keep their metadata in the hidden
+        # file for the report, outside job counts, download and analysis.
+        echo "${raw_json}" | jq '[.[] | select(.type == "periodic")]' | \
+            python3 "${SHARED_SCRIPT_DIR}/hidden_jobs.py" --component "${COMPONENT}" \
+                --visible-out "${status_file}" --hidden-out "${hidden_file}"
+        local all_periodic
+        all_periodic=$(cat "${status_file}")
+        local status_count hidden_count
         status_count=$(echo "${all_periodic}" | jq 'length')
-        if [[ "${status_count}" -lt "${periodic_count}" ]]; then
-            echo "  Excluded $((periodic_count - status_count)) periodic jobs by ${COMPONENT} job name prefix" >&2
+        hidden_count=$(jq 'length' "${hidden_file}")
+        if [[ "${hidden_count}" -gt 0 ]]; then
+            echo "  Hidden periodic jobs (${COMPONENT} rules, listed in the report, not analyzed): ${hidden_count}" >&2
         fi
         echo "  Found ${status_count} total periodic jobs" >&2
 

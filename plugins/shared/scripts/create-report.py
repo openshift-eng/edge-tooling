@@ -144,6 +144,7 @@ CSS = """\
         .toc-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
         .filter-toggle { cursor: pointer; user-select: none; font-size: 0.9em; color: var(--muted); font-weight: 400; }
         .filter-toggle input[type="checkbox"] { margin-right: 5px; vertical-align: middle; }
+        .hidden-job-count { margin-left: 6px; font-size: 0.9em; color: var(--muted); }
         .recent-filter { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; }
         .recent-filter label { cursor: pointer; }
         .recent-filter input[type="number"] { width: 4.5em; padding: 2px 4px; border: 1px solid var(--border); border-radius: 4px; font-size: 1em; background: var(--surface); color: var(--text); cursor: text; }
@@ -1036,11 +1037,94 @@ function renderPeriodics(parent) {
     versions.forEach(function(ver) {
         renderReleaseSection(parent, ver, rd[ver], sd[ver], jim);
     });
+    renderHiddenJobsToggle(tocHeader);
     // Event handlers
     recentControl.toggle.addEventListener('change', applyReportFilter);
     recentControl.hours.addEventListener('input', applyReportFilter);
     recentControl.hours.addEventListener('change', applyReportFilter);
     sbsCb.addEventListener('change', function() { toggleSideBySide(this.checked); });
+}
+
+function jobStatusBadge(status) {
+    var st = String(status || 'unknown');
+    var stBadge = h('span', 'severity-badge', '');
+    if (st === 'success') { stBadge.className = 'severity-badge severity-low'; stBadge.style.background = '#d4edda'; stBadge.style.color = '#155724'; stBadge.textContent = 'PASS'; }
+    else if (st === 'failure') { stBadge.className = 'severity-badge severity-high'; stBadge.textContent = 'FAIL'; }
+    else if (st === 'pending') { stBadge.className = 'severity-badge'; stBadge.style.background = '#cce5ff'; stBadge.style.color = '#004085'; stBadge.textContent = 'RUNNING'; }
+    else { stBadge.className = 'severity-badge'; stBadge.style.background = '#e2e3e5'; stBadge.style.color = '#383d41'; stBadge.textContent = st.toUpperCase(); }
+    return stBadge;
+}
+function jobNameCell(job) {
+    var td = document.createElement('td');
+    if (job.url) { td.appendChild(makeLink(job.url, job.job || '', '', '_blank')); }
+    else { td.textContent = job.job || ''; }
+    return td;
+}
+function finishedCell(job) {
+    return setAttr(h('td', '', fmtEpoch(job.finished)), {'data-sort-value': finishedISO(job.finished)});
+}
+
+// === Hidden jobs ===
+// Jobs the component's CI doctor does not analyze (hidden_jobs.py) are listed per release in
+// their own table, shown only while "Show hidden jobs" is checked. They are not in
+// status_data, so job counts, pass rates, filters and health badges never include them.
+function hiddenJobs(version) {
+    var jobs = (D.hidden_data || {})[version];
+    return Array.isArray(jobs) ? jobs.filter(function(job) { return job && typeof job === 'object'; }) : [];
+}
+function hiddenJobsText(count) {
+    return count + ' not analyzed';
+}
+function renderHiddenJobs(parent, version) {
+    var jobs = hiddenJobs(version);
+    if (!jobs.length) return;
+    var panel = h('div', 'hidden-jobs-panel');
+    panel.id = 'hidden-jobs-' + version;
+    panel.style.display = 'none';
+    var heading = h('h3', '', 'Hidden Jobs \\u2014 ' + hiddenJobsText(jobs.length));
+    heading.id = 'hidden-jobs-heading-' + version;
+    panel.appendChild(heading);
+    var table = setAttr(h('table', 'data-table'), {'data-default-sort': '2,asc', 'aria-labelledby': heading.id});
+    var thead = document.createElement('thead');
+    var thRow = document.createElement('tr');
+    ['Status', 'Job Name', 'Finished', 'Reason Analysis Was Skipped'].forEach(function(t) {
+        thRow.appendChild(setAttr(h('th', '', t), {scope: 'col'}));
+    });
+    thead.appendChild(thRow); table.appendChild(thead);
+    var tbody = document.createElement('tbody');
+    jobs.forEach(function(job) {
+        var tr = h('tr', 'hidden-job-row');
+        tr.appendChild(h('td', '', jobStatusBadge(job.status)));
+        tr.appendChild(jobNameCell(job));
+        tr.appendChild(finishedCell(job));
+        tr.appendChild(h('td', '', String(job.reason || '')));
+        tbody.appendChild(tr);
+    });
+    table.appendChild(tbody); panel.appendChild(table);
+    parent.appendChild(panel);
+}
+// The checkbox only shows or hides the hidden job tables; it never re-runs the filters.
+function showHiddenJobs(on) {
+    document.querySelectorAll('#tab-periodics .hidden-jobs-panel').forEach(function(panel) {
+        panel.style.display = on ? '' : 'none';
+    });
+}
+function renderHiddenJobsToggle(parent) {
+    var panels = Array.from(document.querySelectorAll('#tab-periodics .hidden-jobs-panel'));
+    var count = document.querySelectorAll('#tab-periodics .hidden-job-row').length;
+    if (!count) return;
+    var group = h('span');
+    var label = h('label', 'filter-toggle');
+    var toggle = document.createElement('input');
+    toggle.type = 'checkbox'; toggle.id = 'toggle-hidden-jobs'; toggle.checked = false;
+    setAttr(toggle, {'aria-controls': panels.map(function(panel) { return panel.id; }).join(' '),
+        'aria-describedby': 'hidden-job-count'});
+    label.appendChild(toggle); label.appendChild(document.createTextNode(' Show hidden jobs'));
+    var countEl = h('span', 'hidden-job-count', '(' + hiddenJobsText(count) + ')');
+    countEl.id = 'hidden-job-count';
+    group.appendChild(label); group.appendChild(countEl);
+    parent.appendChild(group);
+    toggle.addEventListener('change', function() { showHiddenJobs(this.checked); });
 }
 
 function renderReleaseSection(parent, version, rdata, status, jim) {
@@ -1052,6 +1136,7 @@ function renderReleaseSection(parent, version, rdata, status, jim) {
         hdr.appendChild(h('span', 'badge badge-nodata', 'no data'));
         sec.appendChild(hdr);
         sec.appendChild(h('p', '', 'Analysis failed to produce results.'));
+        renderHiddenJobs(sec, version);
         parent.appendChild(sec); return;
     }
     if (rdata.collection_error) {
@@ -1106,18 +1191,9 @@ function renderReleaseSection(parent, version, rdata, status, jim) {
             var tr = h('tr', 'job-row');
             tr.reportJob = sj;
             tr.reportIssues = relatedIssues(sj, rdata.issues || []);
-            var st = sj.status || 'unknown';
-            var stBadge = h('span', 'severity-badge', '');
-            if (st === 'success') { stBadge.className = 'severity-badge severity-low'; stBadge.style.background = '#d4edda'; stBadge.style.color = '#155724'; stBadge.textContent = 'PASS'; }
-            else if (st === 'failure') { stBadge.className = 'severity-badge severity-high'; stBadge.textContent = 'FAIL'; }
-            else if (st === 'pending') { stBadge.className = 'severity-badge'; stBadge.style.background = '#cce5ff'; stBadge.style.color = '#004085'; stBadge.textContent = 'RUNNING'; }
-            else { stBadge.className = 'severity-badge'; stBadge.style.background = '#e2e3e5'; stBadge.style.color = '#383d41'; stBadge.textContent = st.toUpperCase(); }
-            tr.appendChild(h('td', '', stBadge));
-            var nameTd = document.createElement('td');
-            if (sj.url) { nameTd.appendChild(makeLink(sj.url, sj.job || '', '', '_blank')); }
-            else { nameTd.textContent = sj.job || ''; }
-            tr.appendChild(nameTd);
-            tr.appendChild(setAttr(h('td', '', fmtEpoch(sj.finished)), {'data-sort-value': finishedISO(sj.finished)}));
+            tr.appendChild(h('td', '', jobStatusBadge(sj.status)));
+            tr.appendChild(jobNameCell(sj));
+            tr.appendChild(finishedCell(sj));
             tr.appendChild(setAttr(h('td', '', fmtDuration(sj.duration)), {'data-sort-value': knownDurationSeconds(sj.duration)}));
             // Issues cross-reference
             var issTd = document.createElement('td'); issTd.style.fontSize = '0.85em';
@@ -1149,6 +1225,7 @@ function renderReleaseSection(parent, version, rdata, status, jim) {
         panels.appendChild(faDet);
     }
     sec.appendChild(panels);
+    renderHiddenJobs(sec, version);
     parent.appendChild(sec);
 }
 
@@ -1798,7 +1875,7 @@ def discover_files(workdir, releases):
     bugs_dir = os.path.join(workdir, "bugs")
 
     for version in releases:
-        entry = {"summary": None, "bugs": None, "jobs": None, "status": None, "error": None}
+        entry = {"summary": None, "bugs": None, "jobs": None, "status": None, "hidden": None, "error": None}
         path = os.path.join(jobs_dir, f"release-{version}-summary.json")
         if os.path.exists(path):
             entry["summary"] = path
@@ -1811,6 +1888,9 @@ def discover_files(workdir, releases):
         path = os.path.join(jobs_dir, f"release-{version}-status.json")
         if os.path.exists(path):
             entry["status"] = path
+        path = os.path.join(jobs_dir, f"release-{version}-hidden.json")
+        if os.path.exists(path):
+            entry["hidden"] = path
         path = os.path.join(jobs_dir, f"release-{version}-error.txt")
         if os.path.exists(path):
             with open(path) as f:
@@ -2401,7 +2481,7 @@ def _read_commit_info():
     return info
 
 
-def generate_html(component_title, releases_data, all_bug_candidates, pr_data, pr_status, timestamp, pr_error=None, bugs_tab_data=None, images_tab_data=None, index_data=None, jira_cfg=None, status_data=None, diagnostics_text=None, bug_decisions=None, commit_version="unknown", commit_subject="", commit_date=""):
+def generate_html(component_title, releases_data, all_bug_candidates, pr_data, pr_status, timestamp, pr_error=None, bugs_tab_data=None, images_tab_data=None, index_data=None, jira_cfg=None, status_data=None, diagnostics_text=None, bug_decisions=None, commit_version="unknown", commit_subject="", commit_date="", hidden_data=None):
     # The report states its generation time in UTC, and the Last N hours filter counts back
     # from that instant (generated_at). A naive timestamp is already UTC.
     generated = (timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
@@ -2462,6 +2542,7 @@ def generate_html(component_title, releases_data, all_bug_candidates, pr_data, p
         "index_data": index_data,
         "jira_cfg": jira_cfg,
         "status_data": status_data,
+        "hidden_data": hidden_data or {},
         "diagnostics_text": diagnostics_text,
         "has_chartjs": bool(_CHARTJS_SRC),
     }
@@ -2599,6 +2680,22 @@ def main():
 
     files = discover_files(workdir, releases)
 
+    # Jobs the component hides (hidden_jobs.py): listed in the report on
+    # request, never part of status_data or its counts. They come from
+    # prepare, not analysis, so a release whose only failures are hidden has
+    # no summary but still has jobs to list.
+    hidden_data = {}
+    for version in releases:
+        hidden = load_json(files["releases"][version].get("hidden"))
+        if isinstance(hidden, list) and hidden:
+            hidden_data[version] = hidden
+    # Hidden job records are JSON objects; other entries are not counted.
+    hidden_counts = {version: sum(1 for job in jobs if isinstance(job, dict))
+                     for version, jobs in hidden_data.items()}
+
+    def _hidden_jobs_text(count):
+        return f"{count} hidden {'job' if count == 1 else 'jobs'}"
+
     # Report discovery
     print("Files discovered:")
     found_any = False
@@ -2611,6 +2708,9 @@ def main():
         else:
             parts.append("summary MISSING")
         parts.append("bug mapping found" if entry["bugs"] else "no bug mapping")
+        if hidden_counts.get(version):
+            parts.append(_hidden_jobs_text(hidden_counts[version]))
+            found_any = True
         print(f"  Release {version}: {', '.join(parts)}")
 
     pr_entry = files["prs"]
@@ -2760,7 +2860,7 @@ def main():
     # Generate HTML
     timestamp = datetime.now(timezone.utc)
     commit_info = _read_commit_info()
-    html_content = generate_html(component_title, releases_data, all_bug_candidates, pr_data, pr_status, timestamp, pr_error, bugs_tab_data, images_tab_data, index_data, COMPONENT_JIRA_CREATE.get(component), status_data=status_data, diagnostics_text=diagnostics_text, bug_decisions=bug_decisions, commit_version=commit_info["sha"], commit_subject=commit_info["subject"], commit_date=commit_info["date"])
+    html_content = generate_html(component_title, releases_data, all_bug_candidates, pr_data, pr_status, timestamp, pr_error, bugs_tab_data, images_tab_data, index_data, COMPONENT_JIRA_CREATE.get(component), status_data=status_data, diagnostics_text=diagnostics_text, bug_decisions=bug_decisions, commit_version=commit_info["sha"], commit_subject=commit_info["subject"], commit_date=commit_info["date"], hidden_data=hidden_data)
 
     output_path = os.path.join(workdir, f"report-{component}-ci-doctor.html")
     with open(output_path, "w", encoding="utf-8") as f:
@@ -2781,6 +2881,8 @@ def main():
                 passed = sum(1 for j in status if j.get("status") == "success")
                 rate = round(passed / total * 100) if total > 0 else 0
                 extra = f" ({passed}/{total} passed, {rate}% pass rate)"
+            if hidden_counts.get(version):
+                extra += f"; {_hidden_jobs_text(hidden_counts[version])} not analyzed"
             print(f"    Release {version}: {len(rdata.get('issues', []))} "
                   f"{'failure' if len(rdata.get('issues', [])) == 1 else 'failures'} "
                   f"({rdata['total_failed']} producer job/entry associations){extra}")
