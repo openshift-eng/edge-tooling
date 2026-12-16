@@ -130,7 +130,15 @@ CUSTOM_FIELDS = {
     "customfield_10014",  # Epic Link (legacy)
     "customfield_10018",  # Parent Link
     "customfield_10021",  # Flagged (no line when unset; skipped signal when rejected)
+    "customfield_10712",  # Color Status (a feature's Red / Yellow / Green, set by its owner)
+    # Bug triage (decision 0026): Severity, Release Blocker, the customer case fields, Affects Version.
+    "customfield_10840", "customfield_10847", "customfield_10978", "customfield_10979",
+    "customfield_10501", "customfield_10816", "versions",
 }
+# Kept as text on the issue (``triage_raw``) for the triage rules.
+TRIAGE_RAW_FIELDS = ("customfield_10840", "customfield_10847", "customfield_10470", "customfield_10028",
+                     "customfield_10978", "customfield_10979", "customfield_10501", "customfield_10816",
+                     "versions")
 # issuelinks: query_jira prints "(set, but ... cannot render ...)"; url: the issue's browse link;
 # project: the sprint fetch's marker that its extra_fields were applied (weekly_report_files).
 IGNORED_FIELDS = {"issuelinks", "url", "project"}
@@ -256,6 +264,17 @@ _SHORTENED_VALUE_RE = re.compile(
     r"|(?:\.\.\.|…)\s*$"
     r"|[(\[][^()\[\]]*\b(?:stored|shortened|truncated|shown)\b[^()\[\]]*[)\]]\s*$",
     re.IGNORECASE)
+
+
+def finished_in_window(resolved, window):
+    """Whether a resolution date proves an issue fetched for a sprint finished in it: on or after
+    the sprint's start and before its last day (``window``: ``[start, end]`` ISO dates). On the
+    last day it may have finished in the next sprint, which starts that day."""
+    found = re.match(r"\s*(\d{4}-\d{2}-\d{2})", str(resolved or ""))
+    try:
+        return bool(found) and str(window[0])[:10] <= found.group(1) < str(window[1])[:10]
+    except (IndexError, TypeError):
+        return False
 
 
 def shortened_fields(raw):
@@ -801,7 +820,7 @@ def to_issue(raw, people, date_problems=None):
             issue["sprint_data_incomplete"] = problem
     if "customfield_10028" in raw:
         issue["customfield_10028"] = _number(raw["customfield_10028"])
-    for field in ("customfield_10795",):
+    for field in ("customfield_10795", "customfield_10712"):  # an option: Color Status as {"value": ...}
         if field in raw and _clean(raw[field]):
             issue[field] = {"value": _clean(raw[field])}
     if "customfield_10855" in raw:
@@ -816,6 +835,9 @@ def to_issue(raw, people, date_problems=None):
         issue["customfield_10021"] = [{"value": flag}] if flag else []
     if "description" in raw:
         issue["description"] = raw["description"] or ""
+    triage = {f: raw[f] for f in TRIAGE_RAW_FIELDS if f in raw}
+    if triage:
+        issue["triage_raw"] = triage
     issue["issuelinks"] = []
     return issue
 
@@ -1301,9 +1323,9 @@ EXTRA_FIELDS = {
     # The release Feature gate also serves the refinement features, so it
     # requests their fields.
     "feature_gate": ("customfield_10855", "customfield_10795", "customfield_10470", "customfield_10473",
-                     "customfield_10475"),
+                     "customfield_10475", "customfield_10712"),
     "features": ("customfield_10795", "customfield_10855", "customfield_10470", "customfield_10473",
-                 "customfield_10475"),
+                 "customfield_10475", "customfield_10712"),
     "epics": ("customfield_10028", "customfield_10795", "customfield_10855", "customfield_10018",
               "customfield_10470"),
     "field_epics": ("customfield_10855", "customfield_10470"),
@@ -1312,6 +1334,7 @@ EXTRA_FIELDS = {
     "epic_issue_counts": (),
     "bugs": (),
     "spikes": (),
+    "triage": TRIAGE_RAW_FIELDS,
     # "project" is always set and short: the script checks every issue of each page has it, so a
     # page made without these fields (no story points either) is never used. Not read as data.
     "sprint_issues": ("customfield_10028", "customfield_10014", "customfield_10470", "project"),
@@ -1453,6 +1476,9 @@ def adapt_fetch(manifest, roster=None):
     issue and the field(s), never their values: which copy is current is unknown. A value
     that still looks shortened in a field the checks read
     (:data:`WHOLE_VALUE_FIELDS`, and the sprint), in any copy, makes the fetch incomplete.
+    ``"sprint_window": [start, end]`` (a closed sprint's velocity fetch) takes an issue whose sprint
+    value is not whole, and whose resolution date is in that sprint before its last day
+    (:func:`finished_in_window`), with no sprint data instead (credited by that date).
     ``fetch.order`` is the order the pages were checked against: PM rank is
     available only from a complete ``"rank"`` fetch. A date
     that is not readable is dropped (never raises) and listed in ``left_out``
@@ -1465,7 +1491,7 @@ def adapt_fetch(manifest, roster=None):
         parts = [{"project": manifest.get("project"), "pages": manifest.get("pages") or []}]
     people = PeopleMatcher(roster)
     problems, unknown, issues, seen, date_problems, shortened = [], [], [], {}, [], []
-    conflicts, copy_sprint = {}, {}
+    conflicts, copy_sprint, stored = {}, {}, {}
     rejected, unknown_fields = set(), set()
     page_count = 0
     for part in parts:
@@ -1493,6 +1519,7 @@ def adapt_fetch(manifest, roster=None):
                 if key not in seen:
                     seen[key] = raw
                     issues.append(to_issue(raw, people, date_problems))
+                    stored[key] = issues[-1]
                 else:  # a second copy (another query or part of this fetch), kept once
                     differ = _differing_fields(seen[key], raw)
                     # Which copy is current is unknown, so this concerns the whole fetch (not
@@ -1504,11 +1531,30 @@ def adapt_fetch(manifest, roster=None):
                     why = parse_sprint_value(sprint)[1] if sprint is not None else None
                     if why:  # not comparable, so not whole either
                         copy_sprint.setdefault(key, why)
+                    elif sprint is not None and stored[key].get("sprint_data_incomplete"):
+                        # This copy's value is whole: keep it, and report the shortened copy as a
+                        # copy problem, the same as when the whole copy comes first.
+                        copy_sprint.setdefault(key, stored[key].pop("sprint_data_incomplete"))
+                        stored[key]["customfield_10020"] = parse_sprint_value(sprint)[0]
+                        seen[key] = dict(seen[key], customfield_10020=sprint)  # later copies compare with it
                 cut = shortened_fields(raw)  # a value not read whole, in any copy (Jira paging step 7)
                 note = f"{key}: {', '.join(cut)} value shortened (not read whole)"
                 if cut and note not in shortened:
                     shortened.append(note)
 
+    window = manifest.get("sprint_window")
+    if window:
+        # A closed sprint's velocity: an issue whose sprint value is not whole (carried over many
+        # sprints) and whose resolution date proves it finished in this sprint is credited by that
+        # date (compute-velocity's fallback), never read again value by value (2026-12-17: 29 extra
+        # reads, then capacity left out). Any other (no resolution date, as a Verified bug; or on the
+        # sprint's last day, which may be the next sprint's) still needs its whole sprint history.
+        # A whole copy's sprint value, when one was read, is kept (either copy order).
+        for i in issues:
+            if finished_in_window(i.get("resolutiondate"), window):
+                if i.pop("sprint_data_incomplete", None):
+                    i["customfield_10020"] = []
+                copy_sprint.pop(i["key"], None)
     # An issue whose sprint value is not whole: its sprint data is incomplete, so
     # nothing that depends on sprints (velocity, activity) is computed from it.
     incomplete_why = {i["key"]: i["sprint_data_incomplete"]

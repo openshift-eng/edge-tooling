@@ -39,7 +39,13 @@ def transform_story(raw, today):
         "key": raw.get("key", ""),
         "summary": raw.get("summary", ""),
         "type": issue_type,
+        # The Jira type name before normalizing (Vulnerability and Weakness become "Task").
+        "issue_type_name": (get_nested(raw, "issue_type", "name") or get_nested(raw, "issuetype", "name")
+                            or issue_type),
         "status": status,
+        # "Duplicate", "Won't Do", ...: an issue closed as not done is no progress (_scrum_rules.is_work).
+        "resolution": get_nested(raw, "resolution", "name") or (raw.get("resolution") if isinstance(
+            raw.get("resolution"), str) else None),
         "assignee": extract_assignee_username(raw),
         "assignee_display": extract_display_name(assignee_raw, fallback="Unassigned"),
         "qa_contact": extract_user_username(raw.get("customfield_10470")),

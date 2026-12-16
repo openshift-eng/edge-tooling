@@ -198,13 +198,14 @@ def _adapt_parents():
 
 
 def budget_problems(report):
-    """Noise-budget violations of a rendered report (empty list = within budget): a 3-line top
-    post; at most 3 replies; in each, a title, quoted figures, group headings, team actions, at
+    """Noise-budget violations of a rendered report (empty list = within budget): a top post of
+    the title, the sprint health line, one line per release in progress and the people line (3
+    lines when one part is missing); at most 3 replies; in each, a title, quoted figures, group headings, team actions, at
     most ``OWNER_LINE_LIMIT`` owners with at most ``ISSUE_LINES`` issue lines each, one line
     naming the rest, and the "Left out" line only at the end of the last reply."""
     problems = []
-    if len(report["top_post"]) != 3:
-        problems.append("top post is not 3 lines")
+    if not 3 <= len(report["top_post"]) <= 5:  # at most two releases in progress at once
+        problems.append("top post is not title, sprint, releases and people lines")
     if len(report["replies"]) > 3:
         problems.append(f"{len(report['replies'])} replies")
     for n, reply in enumerate(report["replies"]):
@@ -249,7 +250,7 @@ class RefinementChecksTest(unittest.TestCase):
                                                     "no refinement spike", "test plan spike missing"])
         self.assertEqual(_labels(self.f, "FEAT-2"), ["no SME"])  # nothing else until an SME is set
         self.assertEqual(_labels(self.f, "FEAT-3"), [])  # Parked is not a refinement check; spike Closed
-        # unassigned_jira counts as no QA Contact (as in the epic section).
+        # On a feature, unassigned_jira counts as no QA Contact (an epic uses it for "no QE needed").
         self.assertEqual(_labels(self.f, "FEAT-4"), ["no QA Contact", "no epics", "no refinement spike"])
         self.assertEqual(_labels(self.f, "FEAT-6"), [])  # spike open in the refinement sprint: in progress
 
@@ -473,13 +474,17 @@ class PhaseSelectionTest(unittest.TestCase):
     def test_after_refinement_and_development(self):
         r = self._report("after refinement (first development sprint)")
         self.assertIn("9.2 development", r["top_post"][0])
-        self.assertIn("refinement overdue", r["replies"][1])
+        self.assertIn("still in refinement (SPK-6 open)", r["replies"][1])  # its spike is open: yellow in sprint 1
         self.assertNotIn("behind schedule", r["replies"][1])  # 0% expected in the first development sprint
         dev = self._report("development")
-        self.assertIn("behind schedule: 0% done vs 25% expected", dev["replies"][1])
+        # Development counts to pencils down (OCPEDGE-3114): 3 development sprints, 1 finished.
+        # The owner action is the Features section's schedule result (its badge), not the shared check.
+        self.assertIn("0% done with 2 development sprints left", dev["replies"][1])
+        self.assertNotIn("behind schedule: 0% done vs 33% expected", dev["replies"][1])
         pd = self._report("pencils down")
         self.assertIn("9.2 pencils-down sprint", pd["top_post"][0])
-        self.assertIn("behind schedule: 33% done vs 50% expected", pd["replies"][1])
+        self.assertIn("not finished at pencils down: finish it this sprint", pd["replies"][1])
+        self.assertNotIn("behind schedule: 33% done vs 67% expected", pd["replies"][1])
 
     def test_between_releases(self):
         r = self._report("between releases")
@@ -495,8 +500,8 @@ class FormatTest(unittest.TestCase):
                       "    ◦ <https://redhat.atlassian.net/browse/FEAT-1|FEAT-1>: epic EPIC-12 has no owner, empty epic EPIC-12, no refinement spike\n"
                       "    ◦ <https://redhat.atlassian.net/browse/FEAT-4|FEAT-4>: no QA Contact, no epics, no refinement spike", release)
         self.assertIn("• Quinn Quality\n    ◦ <https://redhat.atlassian.net/browse/FEAT-1|FEAT-1>: test plan spike missing", release)
-        self.assertNotIn("FEAT-6", release)  # fine: only counted as ready
-        self.assertIn("> 5 features checked · 2 ready", release)
+        self.assertNotIn("FEAT-6", release)  # its spike still open in week 2: on the page, not an owner action
+        self.assertIn("> 5 features checked · 1 ready", release)  # and not counted as ready
 
     def test_no_sme_is_one_leads_line_tagging_the_scrum_master(self):
         release = render_case(*CASES["refinement, week 2"])["replies"][1].splitlines()
@@ -527,7 +532,8 @@ class FormatTest(unittest.TestCase):
         alone = cr.build_report(None, [week1])
         self.assertNotIn("refinement spike", alone["top_post"][1])
         week2 = cr.refinement_gaps(FEATURES, _spikes(False), sec, epics=EPICS, epic_issue_counts=COUNTS, week=2)
-        self.assertIn("9.2: 2 feature(s) with a missing or overdue refinement spike", [x["text"] for x in week2["risks"]])
+        # Of the 2, only the feature in Refinement is in focus (the other is New with no priority).
+        self.assertIn("9.2: 1 feature(s) with a missing or overdue refinement spike", [x["text"] for x in week2["risks"]])
         self.assertEqual(week2["spike_needed"], 0)
 
     def test_people_line_counts_everyone_tagged_including_epic_fields(self):
@@ -548,10 +554,10 @@ class FormatTest(unittest.TestCase):
 
     def test_people_line(self):
         r = render_case(*CASES["development"])
-        self.assertEqual(r["top_post"][2], f"{len(r['people'])} people have items")  # no names in the top post
+        self.assertEqual(r["top_post"][-1], f"{len(r['people'])} people have items")  # no names in the top post
         self.assertEqual(r["cc"], ["CC: " + ", ".join(cr.mention(p, MENTIONS) for p in r["people"])])
         worst = render_worst(*CASES["development"])
-        self.assertRegex(worst["top_post"][2], r"^2\d people have items$")
+        self.assertRegex(worst["top_post"][-1], r"^2\d people have items$")
         self.assertEqual(worst["cc"][0].count(", ") + 1, len(worst["people"]))  # the CC line names everyone
 
     def test_issues_with_the_same_problems_share_a_line(self):
@@ -691,7 +697,7 @@ class FormatTest(unittest.TestCase):
         clean = {"features": [FEATURES["features"][5]]}
         r = render_case(*CASES["refinement, week 2"], features=clean, epic_gaps=None,
                         sprint_issues={"issues": [], "total_sp": 0, "total_done_sp": 0, "total_remaining_sp": 0})
-        self.assertEqual(r["replies"][1], "*:clipboard: 9.2 refinement · refinement sprint 12*\n> 1 feature checked · 1 ready")
+        self.assertEqual(r["replies"][1], "*:clipboard: 9.2 refinement · refinement sprint 12*\n> 1 feature checked · 0 ready")  # its spike is still open
 
 
 class NoiseBudgetTest(unittest.TestCase):

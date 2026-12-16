@@ -53,10 +53,14 @@ def is_test_plan_spike(spike, qa_contact):
     (case-insensitive) or its assignee matches the Feature's QA Contact / QE Lead
     (display names, normalized). Otherwise it is a refinement spike. The assignee
     rule is only applied when the Feature has a real QA Contact — when the check
-    is skipped (``unassigned_jira``/``None``) only the summary rule can match."""
-    summary = spike.get("summary") or ""
-    if "test plan" in summary.lower():
+    is skipped (``unassigned_jira``/``None``) only the summary rule can match — and
+    never to a spike whose summary says it refines ("Spike: Refine …", "refinement"):
+    the QA Contact may own the refinement too (OCPSTRAT-3965, 2026-12-17)."""
+    summary = (spike.get("summary") or "").lower()
+    if "test plan" in summary:
         return True
+    if re.search(r"\brefine(?:d|s|ment)?\b", summary):  # "refinery" is not one
+        return False
     if not is_unassigned_qa(qa_contact):
         assignee = spike.get("assignee") or ""
         if assignee and _normalize_name(assignee) == _normalize_name(qa_contact):
