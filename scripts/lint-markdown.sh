@@ -12,7 +12,12 @@
 
 set -euo pipefail
 
-MARKDOWNLINT_CLI2_VERSION="${MARKDOWNLINT_CLI2_VERSION:-0.23.3}"
+MARKDOWNLINT_CLI2_VERSION="${MARKDOWNLINT_CLI2_VERSION:-0.24.2}"
+# Formatters pinned too: an unpinned formatter release can require a newer markdownlint-cli2
+# and break npx (ERESOLVE). Keep in sync with images/install_tools.sh.
+MARKDOWNLINT_FORMATTER_PRETTY_VERSION="${MARKDOWNLINT_FORMATTER_PRETTY_VERSION:-0.0.10}"
+MARKDOWNLINT_FORMATTER_JUNIT_VERSION="${MARKDOWNLINT_FORMATTER_JUNIT_VERSION:-0.0.15}"
+MARKDOWNLINT_FORMATTER_JSON_VERSION="${MARKDOWNLINT_FORMATTER_JSON_VERSION:-0.0.10}"
 
 is_ci() {
   case "${OPENSHIFT_CI:-}" in
@@ -151,9 +156,9 @@ fi
 markdownlint_cli2_args+=("${FILES_TO_LINT[@]}")
 LINT_OUTPUT=$(cd "$RUN_CWD" && npx --yes \
     -p "markdownlint-cli2@${MARKDOWNLINT_CLI2_VERSION}" \
-    -p markdownlint-cli2-formatter-pretty \
-    -p markdownlint-cli2-formatter-junit \
-    -p markdownlint-cli2-formatter-json \
+    -p "markdownlint-cli2-formatter-pretty@${MARKDOWNLINT_FORMATTER_PRETTY_VERSION}" \
+    -p "markdownlint-cli2-formatter-junit@${MARKDOWNLINT_FORMATTER_JUNIT_VERSION}" \
+    -p "markdownlint-cli2-formatter-json@${MARKDOWNLINT_FORMATTER_JSON_VERSION}" \
     markdownlint-cli2 "${markdownlint_cli2_args[@]}" 2>&1) || LINT_EXIT=$?
 
 if [ "$LINT_EXIT" -eq 0 ]; then

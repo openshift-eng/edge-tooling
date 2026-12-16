@@ -2,10 +2,9 @@
 
 The chain sweep in test_weekly_report_files.py checks that every issue the Slack report
 names is in the file, for every chain scenario. These tests cover the file itself: its
-rows, cards for each stage, actions and escaping. All data is synthetic.
+rows, cards for each stage, the parts, actions and escaping. All data is synthetic.
 """
 
-import json
 import os
 import re
 import sys
@@ -20,8 +19,8 @@ def report(findings, team_actions=(), left_out=()):
     return {"findings": list(findings), "team_actions": list(team_actions), "left_out": list(left_out)}
 
 
-def rows_of(page):
-    return json.loads(re.search(r"const ROWS = (\[.*?\]); const JIRA", page, re.S).group(1))
+def part(page, pid):
+    return re.search(rf'<section class="part [^"]*" id="{pid}".*?</section>\n', page, re.S).group(0)
 
 
 CAPACITY = {"sprint": "Test Sprint 11", "week": 1, "mode": "capacity", "committed_sp": 30, "issues": 4, "ready": 2,
@@ -46,7 +45,7 @@ class RowsTest(unittest.TestCase):
         self.assertEqual(rows, [
             {"person": "Alex Example", "key": "TEST-2", "summary": "Write the plan", "type": "Story",
              "section": "Sprint health", "problem": "unpointed; no epic", "action": "Add story points; Set the parent epic"},
-            {"person": "No owner set", "key": "TEST-102", "summary": "", "type": "", "section": "Epic fields",
+            {"person": "No owner", "key": "TEST-102", "summary": "", "type": "", "section": "Epic fields",
              "problem": "no QA Contact; no assignee", "action": "Set the QA Contact; Assign the epic"}])
 
     def test_actions_by_label(self):
@@ -57,6 +56,8 @@ class RowsTest(unittest.TestCase):
         self.assertEqual(wh.action("feature in backlog"), "Check the parent feature")
         self.assertEqual(wh.action("no QA Contact, feature has none"), "Set the QA Contact")
         self.assertEqual(wh.action("behind schedule: 0% done vs 25% expected"), "Re-plan or re-scope the feature")
+        self.assertEqual(wh.action("3 development sprints left, 20% done (50% expected by now): behind schedule; close"),
+                         "Close finished issues, then re-plan or re-scope the feature")
         self.assertEqual(wh.action("empty epic EPIC-12"), "Add the epic's stories")
         self.assertEqual(wh.action("something new"), "Fix it in Jira")
 
@@ -89,7 +90,10 @@ class PageTest(unittest.TestCase):
     def page(self, findings, **kw):
         return wh.render(report(findings, **kw), CAPACITY, [REFINEMENT], EPICS, {}, "2030-01-28")
 
-    def test_a_self_contained_page_with_every_person_and_section(self):
+    def test_the_page_says_sprint_health_lists_only_tickets_to_act_on_now(self):
+        self.assertIn("is in the sprint-end check-in, posted the weekday before Sprint Planning.", self.page([]))
+
+    def test_a_self_contained_page_with_each_part_holding_its_own_items(self):
         findings = [{"section": "Sprint health", "owner": "Alex Example", "key": "TEST-2", "labels": ["unpointed"]},
                     {"section": "9.2 refinement", "owner": "Quinn Quality", "key": "FEAT-1",
                      "labels": ["test plan spike missing"]}]
@@ -99,26 +103,36 @@ class PageTest(unittest.TestCase):
         self.assertTrue(page.startswith("<!doctype html>"))
         self.assertNotRegex(page, r"<script[^>]+src=|<link[^>]+href=")  # nothing loaded from outside
         self.assertIn("prefers-color-scheme: dark", page)
-        self.assertIn("<option>Alex Example</option><option>Quinn Quality</option>", page)
-        self.assertIn("<option>Sprint health</option><option>9.2 refinement</option>", page)
+        self.assertIn('<option value="Alex Example">Alex Example</option><option value="Quinn Quality">Quinn Quality'
+                      '</option><option value="Sam Scrum">Sam Scrum</option>', page)
         self.assertIn('<a href="https://redhat.atlassian.net/browse/FEAT-2">FEAT-2</a>', page)
         self.assertIn("Left out: flagged signal: rejected", page)
-        self.assertEqual([r["key"] for r in rows_of(page)], ["TEST-2", "FEAT-1"])
+        sprint, features = part(page, "sprint"), part(page, "features")
+        self.assertIn('data-person="Alex Example" data-key="TEST-2"', sprint)
+        self.assertNotIn("FEAT-1", sprint)
+        self.assertIn('data-person="Quinn Quality" data-key="FEAT-1"', features)
+        self.assertIn('<span class="pill">9.2 refinement</span>', features)
+        self.assertIn("9.2 refinement</div><div", features)  # its card is under Features, not Sprint health
 
     def test_jira_text_cannot_inject_markup(self):
         findings = [{"section": "Sprint health", "owner": "<b>Mallory</b>", "key": "TEST-9", "labels": ["unpointed"]}]
         page = wh.render(report(findings), CAPACITY, [], None,
                          {"TEST-9": {"summary": "<!--<script>x</script><script>alert(1)</script>", "type": "Story"}},
                          "2030-01-28")
-        self.assertNotIn("</script><script>alert(1)", page)  # "<" is escaped inside the data
-        self.assertNotIn("<!--", page.split("const ROWS = ", 1)[1].split("</script>", 1)[0])
-        self.assertIn("<option>&lt;b&gt;Mallory&lt;/b&gt;</option>", page)
-        self.assertEqual(rows_of(page)[0]["summary"], "<!--<script>x</script><script>alert(1)</script>")  # escaped by JS
+        body = page.split("</style>", 1)[1].split("<script>", 1)[0]
+        self.assertNotIn("<script", body)
+        self.assertNotIn("<!--", body)
+        self.assertIn('<option value="&lt;b&gt;Mallory&lt;/b&gt;">&lt;b&gt;Mallory&lt;/b&gt;</option>', page)
+        self.assertIn("&lt;!--&lt;script&gt;x&lt;/script&gt;", body)
 
-    def test_columns_sort_from_the_keyboard(self):
-        page = self.page([])
-        self.assertEqual(page.count('<th scope="col"><button type="button" data-k='), len(wh.COLUMNS))
-
+    def test_sprint_health_shows_its_colour_why_velocity_and_availability(self):
+        sprint = dict(MID, velocity=24, availability=0.85, burndown=dict(MID["burndown"], projected_finish="on time"),
+                      risks=[{"severity": cr.RED, "text": "2 sprint issue(s) blocked"}])
+        text = part(wh.render(report([]), sprint, [], None, {}, "2030-01-28"), "sprint")
+        self.assertIn("🔴 Sprint 11: 2 tickets blocked", text)
+        for big in ("24 SP", "85%", "on time"):
+            self.assertIn(f'">{big}</div>', text)
+        self.assertIn("after absences; mid-sprint, the burndown is not adjusted", text)
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,7 +24,8 @@ Rules (see the SKILL for the reasoning):
   such milestone, the previous release's "Main Branch Open for <X.Y>" (or the older name,
   "Master Branch Open for <X.Y>") is used
   instead, mapped to the first sprint starting on or after it.
-* Pencils-down sprint: the last sprint ending on or before "Pencils Down…".
+* Pencils-down sprint: the last sprint ending on or before "Pencils Down…" (or its new
+  name, "Stabilization window (formerly called Pencils Down)…").
 * Branch-cut sprint: the sprint containing "Main Branch Open for <next>" (Product Pages
   renamed it from "Master Branch Open for <next>"; both names match).
 * Milestone names match by prefix, case-insensitively, after dropping a leading
@@ -365,6 +366,12 @@ def find_branch_open(milestones, version=None):
     return min(hits, key=lambda h: h[0]) if hits else None
 
 
+# Pencils Down: Product Pages renamed it "Stabilization window (formerly called Pencils Down)
+# starts for <X.Y>" (seen 2026-12-14 for 5.2); older schedules keep "Pencils Down…". Not
+# "Stabilization for <X.Y>", the separate stabilization range.
+PENCILS_DOWN_NAMES = ("pencils down", "stabilization window")
+
+
 def find_milestone(milestones, prefix):
     """Earliest-dated milestone whose normalized name starts with ``prefix``."""
     prefix = _normalize_name(prefix)
@@ -399,9 +406,9 @@ def release_milestones(version, schedules):
                 result["dev_branch_opens"] = hit[0]
                 result["dev_branch_source"] = f"{prev} main branch open for {version}"
 
-    hit = find_milestone(own, "pencils down")
-    if hit:
-        result["pencils_down"] = hit[0]
+    hits = [h for h in (find_milestone(own, name) for name in PENCILS_DOWN_NAMES) if h]
+    if hits:
+        result["pencils_down"] = min(hits, key=lambda h: h[0])[0]
 
     hit = find_branch_open(own)
     if hit:
@@ -475,6 +482,8 @@ def phase_on(mapping, day, current=None):
         return PHASE_NOT_STARTED
     if anchor == ref["start"]:
         return PHASE_REFINEMENT
+    if master is not None and day >= master:  # branch cut ends it, even before a later-dated pencils down
+        return PHASE_FINISHED
     if pd is None:
         if master is None or day < master:
             return PHASE_DEVELOPMENT

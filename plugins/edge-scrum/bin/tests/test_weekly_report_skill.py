@@ -23,7 +23,7 @@ import weekly_report_files as wr  # noqa: E402
 SKILL_PATH = os.path.join(BIN, "..", "chai", "weekly-report", "SKILL.md")
 with open(SKILL_PATH, encoding="utf-8") as _fh:
     SKILL = _fh.read()
-LIST, LOAD, ROUND = re.findall(r"```python\n(.*?)```", SKILL, re.S)
+LIST, LOAD, ROUND, JUDGE = re.findall(r"```python\n(.*?)```", SKILL, re.S)
 RAW = "https://raw.githubusercontent.com/openshift-eng/edge-tooling/main/plugins/edge-scrum/bin/"
 
 
@@ -34,6 +34,10 @@ def scripts():
             with open(os.path.join(BIN, name), encoding="utf-8") as fh:
                 out[name] = fh.read()
     return out
+
+
+# The command-line tools the skill does not fetch (its NOT_RUN_HERE).
+SKIPPED = {"assemble-report.py", "check-page.py", "md-to-docx.py", "transform-sprints.py"}
 
 
 def git_blob_sha(text):
@@ -122,7 +126,15 @@ class SkillCodeTest(unittest.TestCase):
     def test_the_listing_gives_the_fetch_list(self):
         for rows in (listing(scripts()), json.dumps(listing(scripts()))):  # stored as rows or as text
             _, _, printed = run_skill([LIST], {"[object:web_list#0]": rows})
-            self.assertEqual([RAW + n for n in scripts()], printed[-1]["fetch"])  # every script, nothing else
+            self.assertEqual([RAW + n for n in scripts() if n not in SKIPPED], printed[-1]["fetch"])
+
+    def test_the_scripts_not_fetched_are_never_used_by_the_ones_fetched(self):
+        used = re.compile(r"^\s*(?:import|from)\s+(?:%s)\b|[\"'](?:%s)[\"']" % (
+            "|".join(re.escape(n.removesuffix(".py")) for n in SKIPPED), "|".join(map(re.escape, SKIPPED))), re.M)
+        for name, text in scripts().items():
+            if name not in SKIPPED:
+                self.assertIsNone(used.search(text), name)  # never imported, never run (script("x.py"))
+        self.assertTrue(used.search('self.script("transform-sprints.py")'))
 
     def test_the_checked_scripts_return_round_1(self):
         out, labels, printed = run_skill([LIST, LOAD], fetched(scripts()))
@@ -131,7 +143,8 @@ class SkillCodeTest(unittest.TestCase):
         pages = sum(r["tool"] == "query_jira" for r in out["requests"])
         self.assertEqual(f"make the {len(out['requests'])} call(s) in order, one at a time, then compact, then "
                          f"sandbox_exec; PAGES maps each of the {pages} query_jira request(s) to its result_id "
-                         "(leave out a request whose call returned no result_id)", printed[-1]["next"])
+                         "(leave out a request whose call returned no result_id, except a call that "
+                         "returned an error: map it to \"failed: <its error>\")", printed[-1]["next"])
         self.assertEqual(labels, [printed[-1]["stored"]])
 
     def test_each_step_is_stored_under_its_own_label(self):
@@ -150,10 +163,10 @@ class SkillCodeTest(unittest.TestCase):
         out, _, printed = run_skill([LIST, LOAD, ROUND, ROUND, ROUND], fetched(scripts()))
         first, second = printed[2], printed[3]
         self.assertEqual((True, 1, True), (first["redo"], first["round"], second["redo"]))
-        self.assertRegex(first["why"], r"^round 1: no query_jira result_id was given for request r1\.\d+$")
+        self.assertEqual("round 1: no compact object was passed for its 4 call(s)", first["why"])
         self.assertTrue(first["next"].startswith(f"make the {first['requests']} call(s) in order"))
         self.assertEqual("incomplete", out["status"])
-        self.assertIn("round 1: no query_jira result_id was given for request", out["text"])
+        self.assertIn("round 1: no compact object was passed", out["text"])
 
     def test_a_changed_or_cut_script_runs_nothing(self):
         for change in (lambda t: t + "\n# changed\n", lambda t: t[:1000]):
@@ -163,6 +176,14 @@ class SkillCodeTest(unittest.TestCase):
             self.assertEqual({"status": "incomplete", "text": "Weekly health report not posted: the edge-scrum "
                                                               "scripts do not match the repository listing: "
                                                               "chai_report.py"}, out)
+
+    def test_a_retyped_list_that_keeps_the_tools_not_fetched_still_starts(self):
+        # 2026-12-21 DM: step 3's file list rebuilt without NOT_RUN_HERE; step 5 filters it again.
+        retyped = LIST.replace('\n           and e["name"] not in NOT_RUN_HERE}', "}")
+        self.assertNotEqual(LIST, retyped)
+        files = {n: t for n, t in scripts().items() if n not in SKIPPED}
+        out, _, _ = run_skill([retyped, LOAD], fetched(files))
+        self.assertEqual(("fetch", 1), (out["status"], out["round"]))
 
     def test_a_missing_script_runs_nothing(self):
         files = scripts()
@@ -178,6 +199,33 @@ class SkillCodeTest(unittest.TestCase):
         out, _, _ = run_skill([LIST, LOAD], fetched(scripts(), as_listing=error))
         self.assertEqual("incomplete", out["status"])
         self.assertIn("weekly_report_files.py is not listed", out["text"])
+
+
+class TriageSkillTest(unittest.TestCase):
+    def test_the_judge_step_passes_the_judgements_to_the_script(self):
+        self.assertIn("wr.step(STATE, judgements=JUDGEMENTS)", JUDGE)
+
+    def test_a_write_round_stores_each_comment_text_and_says_to_call_at_once(self):
+        out = {"status": "write", "round": 4, "parallel": True, "loads": [], "pages": 0,
+               "requests": [{"id": "r4.1", "tool": "comment_on_jira_issue",
+                             "args": {"issue_key": "OCPBUGS-5", "comment_text": "{embed:comment}",
+                                      "embeds": {"comment": "stored:comment-OCPBUGS-5"}}}],
+               "texts": {"comment-OCPBUGS-5": "Triaged by chai-bot ..."}}
+        _, labels, printed = run_skill([LIST, f"save({out!r})"], fetched(scripts()))
+        summary = printed[-1]
+        self.assertTrue(summary["next"].startswith("make the 1 call(s) all at once (in parallel)"))
+        label = summary["texts"]["comment-OCPBUGS-5"]
+        self.assertIn(label, labels)
+        self.assertTrue(label.endswith("-comment-OCPBUGS-5"))
+        self.assertIn("an `embeds` value written\n  `stored:<name>`", SKILL)
+
+    def test_the_scripts_are_fetched_at_once(self):
+        self.assertIn("For every URL of the printed `fetch` list, all at once (in parallel)", SKILL)
+
+    def test_writes_are_only_the_triage_write_rounds(self):
+        self.assertIn("Never write to Jira except the `write` rounds of the triage task", SKILL)
+        self.assertEqual(set(wr.JIRA_WRITES), {"priv_jira_update_issue", "comment_on_jira_issue",
+                                                  "add_free_jira_labels"})
 
 
 if __name__ == "__main__":

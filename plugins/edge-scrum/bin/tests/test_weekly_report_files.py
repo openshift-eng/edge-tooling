@@ -47,8 +47,12 @@ class FakeCoordinator:
         self.answerers, self.reads = {}, {}
         self.drop_fields = {}  # fetch name: how many of its pages come back without custom fields
 
+    bug_predicates = frozenset()
+
     def query_jira(self, args):
         predicate = ad._page_query(args["jql"])[0]
+        if predicate in self.bug_predicates:  # the Bugs section's queries: a quiet week
+            return ch.query_jira(args["jql"], {})
         name, items = self.specs[predicate]
         answer = self.answerers.setdefault(name, self.run.answerer(name, items))
         text = answer(args["jql"])
@@ -90,6 +94,9 @@ class FakeCoordinator:
         return self.w["schedules"].get(release.get(args["entity_id"]), [])
 
     def github_file_content(self, args):
+        if args.get("path") == "about/workstreams.md":
+            from tests.test_bug_triage import WORKSTREAMS
+            return json.dumps({"content": WORKSTREAMS})
         return ROSTER_MD
 
     def resolve_identity(self, args):
@@ -111,7 +118,7 @@ def queries(w):
         features_jql=ch.features_jql(w, "{release}"),
         bugs_jql=f'project = {P["bugs"]} AND fixVersion in ("{{release}}", "{{release}}.0") AND "Epic Link" is EMPTY',
         field_epics_jql=EPICS_JQL, story_projects=P["stories"], spike_projects="OCPEDGE, USHIFT",
-        roster=("example/roster", "team-roster.md"))
+        roster=("example/roster", "team-roster.md"), bug_queries={})  # the Bugs section: BugSectionTest
 
 
 _SEQ = [0]
@@ -136,12 +143,14 @@ def made_out_of_order(compact, misorder):
     return {f"T{n}": e for n, e in enumerate(entries, 1)}
 
 
-def answer_round(requests, answer, legacy=False, misorder=None):
+def answer_round(requests, answer, legacy=False, misorder=None, slip=None):
     """A round answered as chai-bot answers it: each query_jira page by the result_id its call
     returned, mapped to its request id (CHAI-1450), the other calls packed by compact. The
     result numbers run backwards, as when calls are made in parallel and finish out of order:
     the mapping, not the order, files each page. ``legacy`` answers as a skill copy from before
-    the mapping: numbers rise in call order and every stored handle so far goes as a list."""
+    the mapping: numbers rise in call order and every stored handle so far goes as a list.
+    ``slip`` (``{"left": n}``): in n rounds with two or more pages, the last page's mapping is left
+    out, as a coordinator did in a long round (2026-12-17 DM runs)."""
     compact, pages, loaded, found = {}, {}, {}, []
     for r in requests:
         text = answer(r)
@@ -156,6 +165,9 @@ def answer_round(requests, answer, legacy=False, misorder=None):
         handle = f"[buffer:jira_query#f{_SEQ[0] - len(found) + 1 + n if legacy else _SEQ[0] - n}]"
         pages[r["id"]] = handle
         loaded[handle] = text
+    if slip and slip["left"] > 0 and len(found) > 1:
+        slip["left"] -= 1
+        del pages[found[-1][0]["id"]]
     if legacy:
         _ALL_HANDLES.extend(pages.values())
         return {"compact_obj": compact or None, "pages": list(_ALL_HANDLES), "loaded": loaded}
@@ -165,8 +177,10 @@ def answer_round(requests, answer, legacy=False, misorder=None):
 LAST_REPORT = []
 
 
-def run_script(today, active, change=None, max_rounds=40, legacy=False, drop_fields=None, misorder=None):
-    """The script's outcome and its rounds, answered by the fake coordinator."""
+def run_script(today, active, change=None, max_rounds=40, legacy=False, drop_fields=None, misorder=None,
+               bugs=False, slip=None):
+    """The script's outcome and its rounds, answered by the fake coordinator. ``bugs``: with the
+    Bugs section's queries (answered with no issues) and about/workstreams.md."""
     w = ch.world(active)
     if change:
         change(w)
@@ -184,13 +198,17 @@ def run_script(today, active, change=None, max_rounds=40, legacy=False, drop_fie
         fake.run.active = active
         fake.drop_fields = dict(drop_fields or {})
         inputs = {"today": today, "engineer_count": 3, "absences": [], "scrum_master": ch.SCRUM_MASTER}
-        out, rounds = wr.step(state, inputs=inputs, queries=queries(w2)), []
+        qs = queries(w2)
+        if bugs:
+            qs.bug_queries = wr.br.weekly_bug_queries()
+            fake.bug_predicates = {ad._page_query(ad.page_jql(j))[0] for j in qs.bug_queries.values()}
+        out, rounds = wr.step(state, inputs=inputs, queries=qs), []
         while out["status"] == "fetch":
             if len(rounds) >= max_rounds:
                 raise AssertionError(f"more than {max_rounds} rounds")
             rounds.append(out["requests"])
             assert not out["loads"], "the synthetic pages shorten no value"
-            out = wr.step(state, queries=queries(w2), **answer_round(out["requests"], fake.answer, legacy, misorder))
+            out = wr.step(state, queries=qs, **answer_round(out["requests"], fake.answer, legacy, misorder, slip))
         LAST_REPORT[:] = [report]  # the reference report, for the sweep's HTML check
         return expected, out, rounds
 
@@ -233,16 +251,19 @@ class SprintPageCheckTest(unittest.TestCase):
         self.assertEqual("", gap(dict(self.ARGS, jql="project = USHIFT AND sprint is EMPTY"), self.page()))
 
     def test_a_page_dropped_once_is_asked_again_and_the_report_is_the_same(self):
-        expected, got, _ = run_script(ch.day(14, 2), 14, drop_fields={"sprint_issues": 1})
+        expected, got, rounds = run_script(ch.day(14, 2), 14, drop_fields={"sprint_issues": 1})
+        _, _, plain = run_script(ch.day(14, 2), 14)
         got.pop("html", None)
         self.assertEqual("report", expected["status"])
         self.assertEqual(expected, got)
+        self.assertEqual(1, sum(map(len, rounds)) - sum(map(len, plain)))  # that one call again, no round redone
 
     def test_a_page_dropped_every_time_is_not_posted_with_the_reason(self):
-        expected, got, _ = run_script(ch.day(14, 2), 14, drop_fields={"sprint_issues": 9})
+        _, got, _ = run_script(ch.day(14, 2), 14, drop_fields={"sprint_issues": 9})
         self.assertEqual("incomplete", got["status"])
-        self.assertRegex(got["text"], r"^Weekly health report not posted: round \d+: the page given for request "
-                                      r"r\d+\.\d+ is not its answer \(TEST-\d+ has no project field")
+        self.assertRegex(got["text"], r"^Weekly health report not posted: Sprint health incomplete: .*query_jira call "
+                                      r"failed: round \d+: the page given for request r\d+\.\d+ is not its answer "
+                                      r"\(TEST-\d+ has no project field")
 
     def test_a_velocity_page_without_its_fields_is_caught_too(self):
         expected, got, _ = run_script(ch.day(14, 2), 14, drop_fields={"velocity_13": 1})
@@ -251,9 +272,10 @@ class SprintPageCheckTest(unittest.TestCase):
 
 
 class OutOfOrderCallTest(unittest.TestCase):
-    """Answers are matched to calls by order. A call made out of order (live, 2026-12-02)
-    hands each answer of that tool to another request: an answer that does not name its
-    request is asked for again once, and one that still does not is never used."""
+    """A call made out of order, or calls made at once (live, 2026-12-02), answer in another
+    order than requested. An answer that names its request (an issue key, a person asked about)
+    is filed under that request; an answer that still does not name its request is asked for
+    again once, and one that still does not is never used."""
 
     def test_identities_made_out_of_order_once_give_the_same_report(self):
         expected, got, rounds = run_script(ch.day(14, 2), 14, misorder={"resolve_identity": 1})
@@ -262,13 +284,21 @@ class OutOfOrderCallTest(unittest.TestCase):
         self.assertIn("<@U000TEST1>", expected["text"])
         self.assertEqual(expected, got)
         asked = [r["args"]["identifier"] for rnd in rounds for r in rnd if r["tool"] == "resolve_identity"]
-        self.assertEqual(2 * len(set(asked)), len(asked))  # each asked for again once
+        self.assertEqual(len(set(asked)), len(asked))  # filed by the person named: none asked again
 
-    def test_identities_always_out_of_order_never_mention_the_wrong_person(self):
+    def test_identities_always_out_of_order_are_filed_by_the_person_they_name(self):
         expected, got, _ = run_script(ch.day(14, 2), 14, misorder={"resolve_identity": 99})
-        self.assertEqual("report", got["status"])
-        self.assertNotIn("<@", got["text"])  # plain names, never another person's mention
-        self.assertIn("CC: Alex Example, Morgan Manager", got["text"])
+        got.pop("html", None)
+        self.assertEqual(expected, got)
+
+    def test_an_answer_naming_nobody_asked_is_never_used(self):
+        def answer(tool, args):
+            return json.dumps({"status": "ok", "input": {"identifier": "someone-else"}, "slack_mention": "<@U0BAD>"})
+        reqs = [{"id": "r1.1", "tool": "resolve_identity", "args": {"identifier": "aexample"}}]
+        entries = [("T1", {"tool": "resolve_identity", "result": answer(None, None)})]
+        pairs = wr._keyed_pairs(reqs, entries)
+        self.assertEqual([("T1", reqs[0])], pairs)  # filed in order; identity_answered then refuses it
+        self.assertIsNone(wr.identity_mention(entries[0][1]["result"], "aexample"))
 
     def test_checkin_calls_made_out_of_order_once_give_the_same_check_in(self):
         want, _ = run_checkin(checkin_world())
@@ -277,15 +307,17 @@ class OutOfOrderCallTest(unittest.TestCase):
                 got, _ = run_checkin(checkin_world(), misorder={tool: 1})
                 self.assertEqual(want, got)
 
-    def test_pr_states_always_out_of_order_never_make_an_issue_look_done(self):
+    def test_pr_states_always_out_of_order_are_filed_by_the_pull_request_they_name(self):
         # In order: OCPEDGE-10's pull request is merged, OCPEDGE-12's unreadable. Shifted, PR 3's
-        # call got PR 4's merged state: before the check, OCPEDGE-12 looked done.
+        # call got PR 4's merged state: filed by order, OCPEDGE-12 looked done. Each answer names
+        # its pull request, so it is filed under it: the same check-in as in order.
+        want, _ = run_checkin(checkin_world())
         out, _ = run_checkin(checkin_world(), misorder={"github_pr_checks": 99})
         self.assertEqual("checkin", out["status"])
         sections = checkin_sections(out)
-        self.assertNotIn("finished", sections)
-        for key in ("OCPEDGE-10", "OCPEDGE-12"):
-            self.assertIn(key, sections["not-checked"])
+        self.assertEqual(["OCPEDGE-10"], sections["finished"])
+        self.assertIn("OCPEDGE-12", sections["not-checked"])
+        self.assertEqual(checkin_sections(want), sections)
 
     def test_answers_must_name_their_request(self):
         ok = {"status": "ok", "repo": "openshift/a", "pr_number": 3, "pr_state": "merged"}
@@ -298,6 +330,30 @@ class OutOfOrderCallTest(unittest.TestCase):
         self.assertEqual("<@U1>", wr.identity_mention(found, "a@x.com"))
         self.assertIsNone(wr.identity_mention(found, "b@x.com"))
         self.assertIsNone(wr.identity_mention(json.dumps({"status": "ok", "slack_mention": "<@U1>"}), "a@x.com"))
+
+
+class MissedResultIdTest(unittest.TestCase):
+    """A coordinator that leaves one search's result_id out of a long round (2026-12-17 DM runs:
+    the weekly at r4.14, the check-in at r2.7) costs one search sent again, not the round redone."""
+
+    def test_a_weekly_run_missing_result_ids_posts_the_same_report(self):
+        expected, base, plain = run_script(ch.day(14, 2), 14, bugs=True)
+        slip = {"left": 3}
+        _, got, rounds = run_script(ch.day(14, 2), 14, bugs=True, slip=slip)
+        self.assertEqual(0, slip["left"])
+        self.assertEqual("report", expected["status"])
+        self.assertEqual(base.pop("text"), got.pop("text"))
+        calls = sum(len(r) for r in rounds) - sum(len(r) for r in plain)
+        self.assertEqual(3, calls)  # only the missed searches again, no round redone
+        ids = [r["id"] for rnd in rounds for r in rnd]
+        self.assertEqual(len(set(ids)), len(ids))
+
+    def test_a_check_in_missing_result_ids_posts_the_same_check_in(self):
+        want, _ = run_checkin(checkin_world())
+        slip = {"left": 2}
+        got, _ = run_checkin(checkin_world(), slip=slip)
+        self.assertEqual(0, slip["left"])
+        self.assertEqual(want, got)
 
 
 class LegacyPageListTest(unittest.TestCase):
@@ -427,7 +483,7 @@ class RoundMechanicsTest(unittest.TestCase):
     def test_first_round_needs_nothing_else(self):
         tools = [r["tool"] for r in self.first_round()]
         self.assertEqual(["list_jira_board_sprints", "github_file_content", "list_product_pages_entities",
-                          "query_jira"], tools)
+                          "query_jira", "github_file_content"], tools)  # roster, then about/workstreams.md
 
     def test_a_compact_object_with_another_count_asks_for_the_round_again_twice(self):
         reqs = self.first_round()
@@ -435,14 +491,13 @@ class RoundMechanicsTest(unittest.TestCase):
                                                                              "result": "x"}})
         out = wr.step(self.dir, **short)
         self.assertEqual(("fetch", 1, reqs), (out["status"], out["round"], out["requests"]))
-        self.assertIn("holds 1 result(s), 3 were requested", out["redo"])
-        out = wr.step(self.dir, **dict(short, pages=[]))
+        self.assertIn("holds 1 result(s), 4 were requested", out["redo"])  # with about/workstreams.md
+        out = wr.step(self.dir, **short)
         self.assertEqual(("fetch", 1, reqs), (out["status"], out["round"], out["requests"]))
-        self.assertEqual("round 1: no query_jira result_id was given for request r1.4", out["redo"])
-        out = wr.step(self.dir, **dict(short, pages=[]))
+        out = wr.step(self.dir, **short)
         self.assertEqual("incomplete", out["status"])
-        self.assertEqual("Weekly health report not posted: round 1: no query_jira result_id was given for request "
-                         "r1.4", out["text"])
+        self.assertEqual("Weekly health report not posted: round 1: the compact object holds 1 result(s), 4 were "
+                         "requested", out["text"])
 
     def test_the_round_asked_again_is_filed_when_it_matches(self):
         reqs = self.first_round()
@@ -489,11 +544,49 @@ class RoundMechanicsTest(unittest.TestCase):
                                                                          ("query_jira", {"jql": "b"}),
                                                                          ("github_file_content", {"path": "x"}))])
 
-    def test_a_failed_search_without_a_result_id_asks_for_the_round_again(self):
-        wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1)])
-        with self.assertRaises(wr.StateError) as err:
-            wr.load_round(self.dir, {"T1": {"tool": "query_jira", "result": {"error": "timeout"}}}, {}, {})
-        self.assertIn("cannot be matched to its request", str(err.exception))
+    def test_failed_searches_that_cannot_be_told_apart_are_each_filed_as_failed(self):
+        wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1)])
+        wr.load_round(self.dir, {"T1": {"tool": "query_jira", "result": {"error": "timeout"}},
+                                 "T2": {"tool": "query_jira", "result": {"error": "timeout"}}}, {}, {})
+        answers = wr.Answers(self.dir)
+        self.assertEqual([{"error": "round 1: no query_jira result_id was given for it"}] * 2,
+                         [wr.as_page(answers.get(wr.request_key("query_jira", {"jql": j}, 1))) for j in "ab"])
+
+    def test_a_failed_search_is_filed_under_its_request_as_a_failure(self):
+        # Mapped by the coordinator, or the only request it can be: that query is then incomplete
+        # (an optional one leaves only its list out), not the round asked again.
+        for mapped in (True, False):
+            with self.subTest(mapped=mapped):
+                ids = [r["id"] for r in wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1)])["requests"]]
+                pages = {ids[0]: "failed: timeout"} if mapped else {}
+                wr.load_round(self.dir, {"T1": {"tool": "query_jira", "result": {"error": "timeout"}}}, {}, pages)
+                got = wr.Answers(self.dir).get(wr.request_key("query_jira", {"jql": "a"}, 1))
+                self.assertEqual({"error": "timeout"}, wr.as_page(got))
+        ids = [r["id"] for r in wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1),
+                                                        ("query_jira", {"jql": "b"}, 1)])["requests"]]
+        wr.load_round(self.dir, {"T1": {"tool": "query_jira", "result": {"error": "timeout"}}},
+                      {"[buffer:jira_query#90]": "B"}, {ids[0]: "failed: timeout", ids[1]: "[buffer:jira_query#90]"})
+        answers = wr.Answers(self.dir)
+        self.assertEqual({"error": "timeout"}, wr.as_page(answers.get(wr.request_key("query_jira", {"jql": "a"}, 1))))
+        self.assertEqual("B", answers.get(wr.request_key("query_jira", {"jql": "b"}, 1)))
+
+    def test_a_packed_error_goes_only_to_the_request_with_the_same_error(self):
+        # B's error packed first; PAGES names only A's failure. B never gets A's error.
+        ids = [r["id"] for r in wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1),
+                                                        ("query_jira", {"jql": "b"}, 1)])["requests"]]
+        wr.load_round(self.dir, {"T1": {"tool": "query_jira", "result": {"error": "B: 502"}},
+                                 "T2": {"tool": "query_jira", "result": {"error": "A: timeout"}}},
+                      {}, {ids[0]: "failed: A: timeout"})
+        answers = wr.Answers(self.dir)
+        self.assertEqual([{"error": "A: timeout"}, {"error": "B: 502"}],
+                         [wr.as_page(answers.get(wr.request_key("query_jira", {"jql": j}, 1))) for j in "ab"])
+        # A mapped error no packed one matches: the leftover packed error is not given to B.
+        ids = [r["id"] for r in wr.new_round(self.dir, [("query_jira", {"jql": "c"}, 1),
+                                                        ("query_jira", {"jql": "d"}, 1)])["requests"]]
+        wr.load_round(self.dir, {"T1": {"tool": "query_jira", "result": {"error": "502"}}}, {},
+                      {ids[0]: "failed: worded otherwise"})
+        self.assertEqual({"error": "round 2: no query_jira result_id was given for it"},
+                         wr.as_page(wr.Answers(self.dir).get(wr.request_key("query_jira", {"jql": "d"}, 1))))
 
     def test_pages_are_filed_by_request_id_whatever_their_order(self):
         # Sol's run (2026-12-02): calls made in parallel finished out of order, so the result numbers
@@ -507,28 +600,27 @@ class RoundMechanicsTest(unittest.TestCase):
                          [answers.get(wr.request_key("query_jira", {"jql": f"project = {p} ORDER BY key DESC"}, 1))
                           for p in ("OCPEDGE", "USHIFT")])
 
-    def test_a_missing_or_repeated_result_id_asks_for_the_round_again(self):
-        wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1)])
-        with self.assertRaises(wr.StateError) as err:
-            wr.load_round(self.dir, None, {"[buffer:jira_query#f5]": "x"}, {"r1.1": "[buffer:jira_query#f5]"})
-        self.assertIn("no query_jira result_id was given for request r1.2", str(err.exception))
-        with self.assertRaises(wr.StateError) as err:
-            wr.load_round(self.dir, None, {"[buffer:jira_query#f6]": "x"},
-                          {"r1.1": "[buffer:jira_query#f6]", "r1.2": "[buffer:jira_query#f6]"})
-        self.assertIn("not all different", str(err.exception))
-
-    def test_a_redo_takes_only_pages_newer_than_the_failed_attempt(self):
-        wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1)])
-        with self.assertRaises(wr.StateError):  # one call failed without a result_id
-            wr.load_round(self.dir, None, {"[buffer:jira_query#5]": "old"}, {"r1.1": "[buffer:jira_query#5]"})
-        with self.assertRaises(wr.StateError) as err:  # the redo may not reuse the failed attempt's page
-            wr.load_round(self.dir, None, {"[buffer:jira_query#5]": "old", "[buffer:jira_query#12]": "B"},
-                          {"r1.1": "[buffer:jira_query#5]", "r1.2": "[buffer:jira_query#12]"})
-        self.assertIn("from an earlier round", str(err.exception))
-        wr.load_round(self.dir, None, {"[buffer:jira_query#13]": "A", "[buffer:jira_query#14]": "B"},
-                      {"r1.1": "[buffer:jira_query#13]", "r1.2": "[buffer:jira_query#14]"})
+    def test_a_missing_repeated_or_old_result_id_files_only_that_search_as_failed(self):
+        # The 2026-12-17 DM runs: one mapping left out of a long round made the whole round be
+        # asked again, and the redo slipped too, so the report was not posted. Only that search fails now.
+        def page(answers, jql, attempt=1):
+            got = answers.get(wr.request_key("query_jira", {"jql": jql}, attempt))
+            return wr.as_page(got) if str(got).startswith("{") else got
+        wr.new_round(self.dir, [("query_jira", {"jql": j}, 1) for j in "abcd"])
+        wr.load_round(self.dir, None, {"[buffer:jira_query#f5]": "A", "[buffer:jira_query#f6]": "B",
+                                       "[buffer:jira_query#f9]": "D"},
+                      {"r1.1": "[buffer:jira_query#f5]", "r1.2": "[buffer:jira_query#f6]",
+                       "r1.3": "[buffer:jira_query#f6]", "r1.4": "[buffer:jira_query#f9]"})
         answers = wr.Answers(self.dir)
-        self.assertEqual(["A", "B"], [answers.get(wr.request_key("query_jira", {"jql": j}, 1)) for j in "ab"])
+        self.assertEqual(["A", {"error": "round 1: [buffer:jira_query#f6] was given for more than one request"},
+                          {"error": "round 1: [buffer:jira_query#f6] was given for more than one request"}, "D"],
+                         [page(answers, j) for j in "abcd"])
+        wr.new_round(self.dir, [("query_jira", {"jql": "b"}, 2), ("query_jira", {"jql": "c"}, 2)])
+        wr.load_round(self.dir, None, {"[buffer:jira_query#f6]": "B", "[buffer:jira_query#f12]": "C"},
+                      {"r2.1": "[buffer:jira_query#f6]", "r2.2": "[buffer:jira_query#f12]"})
+        answers = wr.Answers(self.dir)
+        self.assertEqual([{"error": "round 2: [buffer:jira_query#f6] is from an earlier round"}, "C"],
+                         [page(answers, j, 2) for j in "bc"])
 
     def test_labels_sort_numerically(self):
         self.assertEqual(["T1", "T2", "T10"], wr._labels({"T10": 0, "T2": 0, "T1": 0, "kept": 0}))
@@ -625,7 +717,9 @@ class FakeCheckin:
         pred = ad._page_query(jql)[0]
         m = __import__("re").search(r"\bproject = (\w+) AND sprint", pred)
         project = m.group(1) if m else None
-        if pred.startswith("parent in ("):
+        if '"Story Points" is EMPTY' in pred:  # the next sprint's unpointed tickets (suggestions)
+            items = self.cw.get("unpointed", {})
+        elif pred.startswith("parent in ("):
             items = self.cw["children"]
         elif pred.startswith("key in ("):
             items = self.cw["epics"]
@@ -648,6 +742,8 @@ class FakeCheckin:
         return {"error": "tool call failed"} if items is None else ch.query_jira(jql, items)
 
     def get_jira_issue(self, args):
+        if args["issue_key"] not in self.cw["details"]:
+            return {"error": "tool call failed"}  # a read that fails, also when sent again
         urls, links = self.cw["details"][args["issue_key"]]
         return detail_text(args["issue_key"], urls, links)
 
@@ -679,7 +775,7 @@ class FakeCheckin:
         return result if isinstance(result, str) else json.dumps(result)
 
 
-def run_checkin(cw, max_rounds=20, misorder=None, **inputs):
+def run_checkin(cw, max_rounds=20, misorder=None, slip=None, **inputs):
     fake = FakeCheckin(cw)
     with tempfile.TemporaryDirectory() as state:
         out = wr.step(state, inputs={"today": "2026-11-30", **inputs}, mode="checkin")
@@ -688,7 +784,7 @@ def run_checkin(cw, max_rounds=20, misorder=None, **inputs):
             rounds += 1
             assert rounds <= max_rounds
             assert not out["loads"], "the synthetic pages shorten no value"
-            out = wr.step(state, **answer_round(out["requests"], fake.answer, misorder=misorder))
+            out = wr.step(state, **answer_round(out["requests"], fake.answer, misorder=misorder, slip=slip))
         return out, rounds
 
 
@@ -737,6 +833,7 @@ class CheckinTest(unittest.TestCase):
             "suggests one\n"
             ":grey_question: *1 ticket wasn't checked*: chai-bot couldn't confirm whether it's finished; check it and "
             "close it if it's done\n"
+            ":1234: *9 open tickets in Sprint 297 have no story points*: set them (the page's SP column shows which)\n"
             ":busts_in_silhouette: *1 ticket in Sprint 297 has no owner*: the Scrum Master assigns one or moves it out "
             "of the sprint\n\n"
             "2 people have tickets to update. They're tagged in the thread. Pick your name in the attached page to see "
@@ -758,8 +855,24 @@ class CheckinTest(unittest.TestCase):
         out, _ = run_checkin(cw)
         self.assertEqual({"never-started": ["OCPEDGE-1"]}, checkin_sections(out))
         lines = out["text"].split("\n" + wr.THREAD_DETAILS)[0].splitlines()
-        self.assertEqual(1, sum(1 for ln in lines if ln.startswith(":") and "Sprint 297 ends" not in ln))
+        self.assertEqual(1, sum(1 for ln in lines if ln.startswith(":") and "Sprint 297 ends" not in ln
+                                and not ln.startswith(":1234:")))
+        self.assertIn(":1234: *1 open ticket in Sprint 297 has no story points*: set it (the page's SP column shows "
+                      "which)", lines)
         self.assertIn("1 person has tickets to update.", lines[-1])
+
+    def test_a_pointed_ticket_is_not_counted_as_having_no_story_points(self):
+        cw = checkin_world()
+        for name in ("candidates", "in_progress"):
+            cw[name] = {p: {} for p in cw[name]}
+        cw.update(no_sprint={}, epics_nc={}, issues_nc={})
+        cw["not_started"]["OCPEDGE"]["OCPEDGE-1"] = B("OCPEDGE-1", status="To Do", summary="Write the plan",
+                                                     fields=["customfield_10028: 3.0"])
+        cw["unassigned"]["OCPBUGS"]["OCPBUGS-30"] = B("OCPBUGS-30", "Bug", status="New", assignee="Unassigned",
+                                                      summary="Nobody's bug", fields=["customfield_10028: 0.0"])
+        out, _ = run_checkin(cw)
+        self.assertNotIn("no story points", out["text"])
+        self.assertEqual(0, out["counts"]["no story points"])
 
     def test_tickets_with_no_owner_go_to_the_scrum_master(self):
         out, _ = run_checkin(checkin_world(), scrum_master="Morgan Manager")
@@ -877,6 +990,35 @@ class ShortenedValueTest(unittest.TestCase):
         self.assertEqual("ok", ad.parse_page(page)["status"])
         self.assertEqual([], ad.shortened_fields(ad.parse_page(page)["blocks"][0]))
 
+    def test_a_velocity_page_reads_sprint_values_unless_the_resolution_date_proves_the_sprint(self):
+        window = ["2030-01-07", "2030-01-28"]
+        resolved = page_with(STORED).replace("Priority: Major\n", "Priority: Major\n    Created: 2030-01-02 | "
+                                                                   "Resolved: 2030-01-20\n")
+        page = self.engine.with_whole_values([resolved], [4], [window])[0]
+        self.assertIn("(continues:", page)  # no round: the adapter credits it by resolution date
+        for text in (page_with(STORED),  # a Verified bug has no resolution date
+                     page_with(STORED).replace("Synthetic", "Synthetic Resolved: 2030-01-20"),  # a date in the title
+                     resolved.replace("2030-01-20", "2030-01-28")):  # the last day: maybe the next sprint's
+            with self.assertRaises(wr.NeedRound):
+                self.engine.with_whole_values([text], [4], [window])
+        with self.assertRaises(wr.NeedRound):  # on two sprints' pages: read whole, so it counts in one sprint only
+            self.engine.with_whole_values([resolved, page_with(f"    customfield_10020: {SPRINTS_WHOLE}")], [4, 5],
+                                          [window, ["2030-01-28", "2030-02-18"]])
+
+    def test_repeated_fetch_problems_are_one_short_entry(self):
+        problems = [f"OCPBUGS-{n}: sprint value was shortened" for n in range(27)] + ["page 2: call failed"]
+        self.assertEqual("27 issues (OCPBUGS-0, OCPBUGS-1 and 25 more): sprint value was shortened; page 2: call failed",
+                         wr.problems_text(problems))
+        self.assertEqual("A-1: x; A-2: x", wr.problems_text(["A-1: x", "A-2: x"]))
+
+    def test_a_velocity_page_never_reads_a_value_cut_with_its_newest_sprints_kept(self):
+        newest = STORED.replace("Test Sprint 10 (id 500, clo ", "Test Sprint 10 (id 500, closed, board 1000, "
+                                "start 2030-01-07T12:00:00.000Z, end 2030-01-28T12:00:00.000Z); +4 more ")
+        page = self.engine.with_whole_values([page_with(newest)], [4], [["2030-01-07", "2030-01-28"]])[0]
+        self.assertIn("+4 more", page)  # no round: the finishing sprint is kept
+        with self.assertRaises(wr.NeedRound):  # outside a velocity page the whole value is still read
+            self.engine.with_whole_values([page_with(newest)], [4])
+
     def test_a_pointed_value_is_read_with_get_jira_issue(self):
         call = ("get_jira_issue", {"issue_key": "TEST-7", "fields": "customfield_10020"})
         answer = ("[TEST-7] Synthetic\nType: Story | Status: In Progress\n\nRequested fields:\n"
@@ -942,12 +1084,11 @@ class LoadRoundTest(unittest.TestCase):
         self.assertEqual({"error": "not loaded"}, json.loads(got))
         self.assertIsNone(wr.whole_value(("load", {"result_id": self.handle}), got))
 
-    def test_calls_still_need_their_compact_object(self):
+    def test_a_search_without_its_result_id_beside_loads_is_filed_as_failed(self):
         wr.new_round(self.dir, [("query_jira", {"jql": "x"}, 1), ("load", {"result_id": self.handle}, 1)])
-        with self.assertRaises(wr.StateError) as err:
-            wr.load_round(self.dir, None, {self.handle: "v"})
-        self.assertIn("no query_jira result_id was given for request r1.1", str(err.exception))
-        wr.load_round(self.dir, None, {self.handle: "v", "[buffer:jira_query#1]": "page"}, {"r1.1": "[buffer:jira_query#1]"})
+        wr.load_round(self.dir, None, {self.handle: "v"})
+        got = wr.Answers(self.dir).get(wr.request_key("query_jira", {"jql": "x"}, 1))
+        self.assertEqual({"error": "round 1: no query_jira result_id was given for it"}, wr.as_page(got))
         self.assertTrue(wr.load_state(self.dir)["rounds"][0]["loaded"])
 
     def test_a_redo_sends_the_loads_again(self):
@@ -1184,3 +1325,317 @@ class CheckinConflictTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- OCPEDGE-3114 section 7: schedules mid-edit
+
+import datetime as dt  # noqa: E402
+
+import chai_report as cr  # noqa: E402
+
+# The real 5.2 schedule's task names (browse_product_pages_schedule, 2026-12-15, revision 35029,
+# every task draft). Only the dates the script reads are real; the others are placeholders.
+REAL_SCHEDULE_52_NAMES = (
+    "OpenShift Container Platform GA Release Schedule", "Program Preparation and Communication",
+    "Kubernetes 1.38 GA", "OCP 5.1 GA", "5.2 GA Go/No-Go (1 week prior to GA)", "Development for 5.2",
+    "5.2 Development Branch opens", "Sprint 298", "Shift Week", "OCP 5.2 Eng Priority Readouts",
+    "Sprint 299 (Includes End of Year Shutdown Dec 21 - Jan 03)", "Sprint 300", "Sprint 301", "Sprint 302",
+    "Sprint 303", "Sprint 304", "Stabilization window (formerly called Pencils Down) starts for 5.2",
+    "Main Branch Open for 5.3 / Target Branch Cut for OCP 5.2", "Post-Branching / Feature Freeze",
+    "Sprint 305", "Sprint 306", "Sprint 307", "Target Delivery Window for OCP 5.2")
+REAL_DATES_52 = {"5.2 Development Branch opens": "2026-11-30",
+                 "Stabilization window (formerly called Pencils Down) starts for 5.2": "2027-04-09",
+                 "Main Branch Open for 5.3 / Target Branch Cut for OCP 5.2": "2027-04-23"}
+
+
+def schedule_52(names=REAL_SCHEDULE_52_NAMES, wrap=None):
+    tasks = [{"name": n, "date_start": REAL_DATES_52.get(n, "2026-12-01"),
+              "date_finish": REAL_DATES_52.get(n, "2026-12-01"), "draft": True, "schedule_revision_id": 35029,
+              "id": 346556500 + i, "parent_task_id": None} for i, n in enumerate(names)]
+    return json.dumps(dict(wrap, data=tasks) if wrap is not None else tasks)
+
+
+def edge_sprints(active=298, first=298, last=307):
+    start = dt.date(2026, 11, 30)
+    return [{"id": str(90000 + n), "name": f"OpenShift Edge Sprint {n}", "originBoardId": 11479,
+             "state": "active" if n == active else "closed" if n < active else "future",
+             "start_date": f"{start + dt.timedelta(weeks=3 * (n - first))}T13:00:00.000Z",
+             "end_date": f"{start + dt.timedelta(weeks=3 * (n - first + 1))}T13:00:00.000Z"}
+            for n in range(first, last + 1)]
+
+
+class ScheduleMidEditTest(unittest.TestCase):
+    def test_pencils_down_is_found_under_its_new_name(self):
+        schedules = {"5.2": wr.release_schedule(schedule_52(), "5.2")}
+        ms = ch.sc.release_milestones("5.2", schedules)
+        self.assertEqual("2027-04-09", ms["pencils_down"].isoformat())
+        w = ch.sc.build_context({"today": "2027-04-06", "board_id": 11479, "sprints": edge_sprints(304),
+                                 "schedules": schedules, "release": "5.2"})["release"]
+        # Sprint 303 ends 2027-04-05, the last one before the stabilization window starts.
+        self.assertEqual(("OpenShift Edge Sprint 303", "OpenShift Edge Sprint 304", "pre-branch-cut"),
+                         (w["pencils_down_sprint"]["name"], w["branch_cut_sprint"]["name"], w["phase"]))
+
+    def test_the_separate_stabilization_range_is_not_pencils_down(self):
+        sched = [{"name": "Stabilization for 5.1", "date_start": "2026-11-09", "date_finish": "2026-11-27"}]
+        self.assertIsNone(ch.sc.release_milestones("5.1", {"5.1": sched})["pencils_down"])
+
+    def test_a_full_schedule_is_used(self):
+        self.assertEqual(23, len(wr.schedule_tasks(schedule_52())))
+        self.assertEqual(23, len(wr.schedule_tasks(schedule_52(wrap={"cursor": None, "count": 23}))))
+
+    def test_a_paged_or_partial_answer_is_never_the_whole_schedule(self):
+        for wrap, why in (({"cursor": "abc"}, "cursor set"), ({"next": "https://pp/next"}, "next set"),
+                          ({"count": 40}, "count 40 above the 23 tasks received")):
+            with self.subTest(wrap=wrap):
+                self.assertEqual({"error": f"schedule answer is partial ({why})"},
+                                 wr.schedule_tasks(schedule_52(wrap=wrap)))
+
+    def test_the_evidence_names_the_count_the_first_and_last_tasks_revision_and_draft(self):
+        self.assertEqual('23 tasks, first "OpenShift Container Platform GA Release Schedule", '
+                         'last "Target Delivery Window for OCP 5.2", schedule_revision_id 35029, draft',
+                         wr.schedule_evidence(schedule_52()))
+        self.assertIsNone(wr.schedule_evidence(json.dumps({"error": "timed out"})))
+
+    def _engine(self, answers):
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d))
+        engine = wr.Engine(d, {"today": "2026-12-14"})
+        given = {wr.request_key("browse_product_pages_schedule", {"entity_id": e}, n): v
+                 for (e, n), v in answers.items()}
+        engine.answers.get = lambda key: given.get(key)
+        engine._pp_every_page = lambda **f: ([{"shortname": "openshift", "id": 1}] if f.get("kind") == "product" else
+                                             [{"shortname": "openshift-5.1", "id": 51},
+                                              {"shortname": "openshift-5.2", "id": 52}])
+        return engine
+
+    def test_a_schedule_caught_mid_edit_is_asked_for_again(self):
+        partial = [n for n in REAL_SCHEDULE_52_NAMES if "Development Branch" not in n]
+        s51 = schedule_answer(REAL_SCHEDULE_51[:5])  # no "Main Branch Open for 5.2" either
+        first = {(51, 1): s51, (52, 1): schedule_52(partial)}
+        engine = self._engine(first)
+        with self.assertRaises(wr.NeedRound) as need:
+            engine.schedules(["5.2"])
+        # 5.2's own schedule and 5.1's (whose "Main Branch Open for 5.2" can be the missing milestone).
+        self.assertEqual([("browse_product_pages_schedule", {"entity_id": 51}, 2),
+                          ("browse_product_pages_schedule", {"entity_id": 52}, 2)], need.exception.requests)
+        engine = self._engine({**first, (51, 2): s51, (52, 2): schedule_52()})
+        out = engine.schedules(["5.2"])
+        self.assertEqual("2026-11-30", ch.sc.release_milestones("5.2", out)["dev_branch_opens"].isoformat())
+        self.assertEqual({}, engine.schedule_evidence)
+
+    def test_still_unreadable_after_the_retry_keeps_the_evidence(self):
+        partial = [n for n in REAL_SCHEDULE_52_NAMES if "Development Branch" not in n]
+        s51 = schedule_answer(REAL_SCHEDULE_51[:5])
+        engine = self._engine({(51, 1): s51, (52, 1): schedule_52(partial), (51, 2): s51,
+                               (52, 2): schedule_52(partial)})
+        engine.schedules(["5.2"])
+        self.assertTrue(engine.schedule_evidence["5.2"].startswith("22 tasks, first "))
+
+    def test_a_previous_release_that_gives_the_milestone_on_its_retry_is_used(self):
+        partial = [n for n in REAL_SCHEDULE_52_NAMES if "Development Branch" not in n]
+        s51 = schedule_answer(REAL_SCHEDULE_51[:5])
+        engine = self._engine({(51, 1): s51, (52, 1): schedule_52(partial), (51, 2): schedule_answer(REAL_SCHEDULE_51),
+                               (52, 2): schedule_52(partial)})
+        out = engine.schedules(["5.2"])
+        self.assertIsNotNone(ch.sc.release_milestones("5.2", out)["dev_branch_opens"])
+        self.assertEqual({}, engine.schedule_evidence)
+
+    def test_tasks_then_no_schedule_stays_unreadable_with_evidence(self):
+        partial = [n for n in REAL_SCHEDULE_52_NAMES if "Development Branch" not in n]
+        s51 = schedule_answer(REAL_SCHEDULE_51[:5])
+        engine = self._engine({(51, 1): s51, (52, 1): schedule_52(partial), (51, 2): s51,
+                               (52, 2): f"{wr.NO_SCHEDULE} 52"})
+        out = engine.schedules(["5.2"])
+        self.assertTrue(out["5.2"])  # the task-bearing answer, not "no schedule yet"
+        self.assertTrue(engine.schedule_evidence["5.2"].startswith("22 tasks, first "))
+
+    def test_a_refused_answer_that_held_tasks_keeps_its_evidence(self):
+        s51 = schedule_answer(REAL_SCHEDULE_51)
+        paged = schedule_52(wrap={"cursor": "abc"})
+        engine = self._engine({(51, 1): s51, (51, 2): s51, (52, 1): paged, (52, 2): paged})  # 5.1 asked again too
+        out = engine.schedules(["5.2"])
+        self.assertIsInstance(out["5.2"], dict)
+        self.assertTrue(engine.schedule_evidence["5.2"].startswith("23 tasks, first "))
+
+    def _retried(self, candidates, retry_51):
+        """5.1 readable on its own but without "Main Branch Open for 5.2", 5.2 caught mid-edit: both
+        are asked for again, and 5.1's retry answers ``retry_51``."""
+        partial = [n for n in REAL_SCHEDULE_52_NAMES if "Development Branch" not in n]
+        first = {(51, 1): schedule_answer([r for r in REAL_SCHEDULE_51 if r[0] != "Main Branch Open for 5.2"]),
+                 (52, 1): schedule_52(partial)}
+        with self.assertRaises(wr.NeedRound) as need:
+            self._engine(first).schedules(candidates)
+        self.assertEqual([("browse_product_pages_schedule", {"entity_id": 51}, 2),
+                          ("browse_product_pages_schedule", {"entity_id": 52}, 2)], need.exception.requests)
+        engine = self._engine({**first, (51, 2): retry_51, (52, 2): schedule_52(partial)})
+        return engine, engine.schedules(candidates)
+
+    def test_a_failed_retry_of_the_previous_release_keeps_its_schedule(self):
+        _, out = self._retried(["5.2"], '{"error": "timeout"}')
+        self.assertIsInstance(out["5.1"], list)
+        self.assertTrue(out["5.1"])
+
+    def test_a_readable_previous_release_is_not_replaced_by_an_unreadable_retry(self):
+        for candidates in (["5.2"], ["5.1", "5.2"]):  # 5.1 a candidate too, re-read for 5.2's milestone
+            engine, out = self._retried(candidates, schedule_answer(REAL_SCHEDULE_51[:5]))
+            self.assertFalse(engine._milestones_unreadable("5.1", out), candidates)
+            self.assertIsNotNone(wr.sc.release_milestones("5.1", wr.Engine._usable(out))["dev_branch_opens"],
+                                 candidates)
+
+    def test_a_retry_never_makes_a_readable_neighbour_unreadable(self):
+        # 5.1 caught mid-edit (no opening of its own), 5.2 readable through 5.1's "Main Branch Open for 5.2".
+        partial = [n for n in REAL_SCHEDULE_52_NAMES if "Development Branch" not in n]
+        first = {(51, 1): schedule_answer([r for r in REAL_SCHEDULE_51 if r[0] != "5.1 Development Branch opens"]),
+                 (52, 1): schedule_52(partial)}
+        with self.assertRaises(wr.NeedRound) as need:
+            self._engine(first).schedules(["5.1", "5.2"])
+        self.assertEqual([("browse_product_pages_schedule", {"entity_id": 51}, 2)], need.exception.requests)
+        # The retry drops 5.2's milestone: 5.1's first answer stays, and 5.2 stays readable.
+        engine = self._engine({**first, (51, 2): schedule_answer(REAL_SCHEDULE_51[:5])})
+        out = engine.schedules(["5.1", "5.2"])
+        self.assertFalse(engine._milestones_unreadable("5.2", out))
+        self.assertIsNotNone(wr.sc.release_milestones("5.2", wr.Engine._usable(out))["dev_branch_opens"])
+
+    def test_a_held_back_retry_is_taken_once_a_later_retry_removes_the_dependency(self):
+        def ans(*names):
+            return schedule_answer([(n, "2026-11-30", "2026-11-30") for n in (*names, "Development for X")])
+        # 5.1 has no opening of its own; 5.2 reads its opening from 5.1; 5.3 has none: all three retried.
+        first = {(51, 1): ans("Main Branch Open for 5.2"), (52, 1): ans("Stabilization"), (53, 1): ans("GA")}
+        retry = {(51, 2): ans("5.1 Development Branch opens"),  # readable, but drops 5.2's milestone
+                 (52, 2): ans("5.2 Development Branch opens", "Main Branch Open for 5.3"), (53, 2): ans("GA")}
+        engine = self._engine({**first, **retry})
+        engine._pp_every_page = lambda **f: ([{"shortname": "openshift", "id": 1}] if f.get("kind") == "product" else
+                                             [{"shortname": f"openshift-5.{n}", "id": 50 + n} for n in (1, 2, 3)])
+        out = engine.schedules(["5.1", "5.2", "5.3"])
+        # 5.2's retry gives it its own opening, so 5.1's held-back retry is taken after all.
+        self.assertEqual([], [r for r in ("5.1", "5.2", "5.3") if engine._milestones_unreadable(r, out)])
+        usable = wr.Engine._usable(out)  # every release kept, each with its own or inherited opening
+        self.assertEqual({r: "2026-11-30" for r in ("5.1", "5.2", "5.3")},
+                         {r: str(wr.sc.release_milestones(r, usable)["dev_branch_opens"]) for r in ("5.1", "5.2", "5.3")})
+
+    def test_a_retry_never_drops_a_milestone_a_readable_schedule_had(self):
+        def ans(*names):
+            return schedule_answer([(n, "2026-11-30", "2026-11-30") for n in (*names, "Development for X")])
+        # 5.2 has no opening (nor 5.1's "Main Branch Open for 5.2"), so 5.1 is asked again for it;
+        # 5.1's retry, caught mid-edit, keeps its opening but drops its pencils down.
+        first = {(51, 1): ans("5.1 Development Branch opens", "Stabilization window (formerly called Pencils Down)"),
+                 (52, 1): ans("GA")}
+        engine = self._engine({**first, (51, 2): ans("5.1 Development Branch opens"), (52, 2): ans("GA")})
+        out = engine.schedules(["5.1", "5.2"])
+        self.assertIsNotNone(wr.sc.release_milestones("5.1", out)["pencils_down"])
+
+    def test_a_refused_read_asks_the_previous_release_again_for_its_opening(self):
+        # 5.2 refused, then tasks with no opening; only 5.1's retry has "Main Branch Open for 5.2".
+        def ans(*names):
+            return schedule_answer([(n, "2026-11-30", "2026-11-30") for n in (*names, "Development for X")])
+        engine = self._engine({(51, 1): ans("GA"), (51, 2): ans("GA", "Main Branch Open for 5.2"),
+                               (52, 1): schedule_52(wrap={"cursor": "abc"}), (52, 2): ans("GA 5.2")})
+        out = engine.schedules(["5.2"])
+        self.assertIsNotNone(wr.sc.release_milestones("5.2", wr.Engine._usable(out))["dev_branch_opens"])
+
+    def test_a_retry_never_drops_an_opening_a_release_has_only_from_the_previous_one(self):
+        def ans(*names):
+            return schedule_answer([(n, "2026-11-30", "2026-11-30") for n in (*names, "Development for X")])
+        # 5.2 has no tasks yet: its opening is 5.1's "Main Branch Open for 5.2". 5.1 has no opening of
+        # its own, so it is asked again; its retry, caught mid-edit, drops the line 5.2 needs.
+        first = {(51, 1): ans("Main Branch Open for 5.2"), (52, 1): f"{wr.NO_SCHEDULE} 52"}
+        engine = self._engine({**first, (51, 2): ans("GA"), (52, 2): f"{wr.NO_SCHEDULE} 52"})
+        out = engine.schedules(["5.1", "5.2"])
+        self.assertIsNotNone(wr.sc.release_milestones("5.2", wr.Engine._usable(out))["dev_branch_opens"])
+
+    def test_a_malformed_milestone_date_is_unreadable_never_a_crash(self):
+        def ans(opening, pencils="2027-01-10"):
+            return schedule_answer([("5.2 Development Branch opens", opening, opening),
+                                    ("Stabilization window (formerly called Pencils Down)", pencils, pencils),
+                                    ("Development for X", "2026-11-30", "2026-11-30")])
+        good, s51 = ans("2026-11-30"), schedule_answer([("GA", "2026-10-01", "2026-10-01")])
+        # A malformed opening is unreadable: asked again, and the retry's opening is used.
+        engine = self._engine({(51, 1): s51, (51, 2): s51, (52, 1): ans("2026-13-45"), (52, 2): good})
+        got = wr.sc.release_milestones("5.2", wr.Engine._usable(engine.schedules(["5.2"])))
+        self.assertEqual("2026-11-30", got["dev_branch_opens"].isoformat())
+        # A malformed pencils down with a readable opening: not asked again; that milestone is dropped.
+        engine = self._engine({(51, 1): s51, (52, 1): ans("2026-11-30", pencils="soon")})
+        got = wr.sc.release_milestones("5.2", wr.Engine._usable(engine.schedules(["5.2"])))
+        self.assertIsNone(got["pencils_down"])
+        self.assertEqual("2026-11-30", got["dev_branch_opens"].isoformat())
+        engine = self._engine({(51, 1): s51, (51, 2): s51, (52, 1): ans("2026-13-45"), (52, 2): ans("2026-13-45")})
+        self.assertTrue(wr.Engine._milestones_unreadable("5.2", engine.schedules(["5.2"])))
+
+    def test_a_refused_answer_then_no_schedule_or_an_error_keeps_its_evidence(self):
+        s51 = schedule_answer(REAL_SCHEDULE_51)
+        paged = schedule_52(wrap={"cursor": "abc"})
+        for retry in (f"{wr.NO_SCHEDULE} 52", '{"error": "timeout"}'):
+            engine = self._engine({(51, 1): s51, (51, 2): s51, (52, 1): paged, (52, 2): retry})
+            out = engine.schedules(["5.2"])
+            self.assertIsInstance(out["5.2"], dict, retry)  # never "not scheduled yet"
+            self.assertTrue(engine.schedule_evidence["5.2"].startswith("23 tasks, first "), retry)
+
+    def test_the_top_post_says_when_release_checks_did_not_run(self):
+        self.assertEqual(["5.2 release checks didn't run (reason in the attached report)"], cr.release_checks_not_run([
+            {"what": "5.2 release section", "why": 'Product Pages schedule has no readable "Development Branch opens"'},
+            {"what": "5.3 release section", "why": "no Product Pages schedule yet"},
+            {"what": "Release section", "why": "no release in progress"}]))
+        self.assertEqual(["release checks didn't run (reason in the attached report)"], cr.release_checks_not_run(
+            [{"what": "Release sections", "why": "feature gate incomplete"}]))
+        self.assertEqual(["5.1 release health isn't available (reason in the thread)"], cr.release_checks_not_run(
+            [{"what": "5.1 Features section", "why": "KeyError: 'x'"}], "the thread"))
+
+    def test_tasks_with_no_usable_date_are_an_unreadable_schedule_not_a_missing_one(self):
+        why = wr.with_evidence(f"{cr.NO_SCHEDULE_YET} for 5.2", '1 task, first "Development opens"')
+        self.assertEqual(f'{wr.UNREADABLE_SCHEDULE} for 5.2; read twice, the schedule had 1 task, first '
+                         '"Development opens"', why)
+        self.assertEqual(["5.2 release checks didn't run (reason in the attached report)"],
+                         cr.release_checks_not_run([{"what": "5.2 release section", "why": why}]))
+
+
+class TestPlanPrTest(unittest.TestCase):
+    def test_a_test_plan_pr_on_the_spike_needs_no_judgement_only_comments_do(self):
+        plan, other = "https://github.com/openshift-eng/edge-context/pull/{}", "https://github.com/openshift-eng/edge-tooling/pull/370"
+        texts = {"T-1": f"Remote Links:\n- GitHub PR: {plan.format(1)}\nComments: 1 total, newest first:\n1. see {plan.format(9)}",
+                 "T-2": f"Comments: 1 total, newest first:\n1. plan: {plan.format(2)}",  # named in a comment
+                 "T-3": f"Remote Links:\n- GitHub PR: {other}\nComments: 1 total, newest first:\n1. not a net new feature",
+                 "T-4": "Comments: 1 total, newest first:\n1. writing it this week", "T-5": None}
+
+        class Stub:
+            test_plan_prs = wr.Engine.test_plan_prs
+
+            def issue_details(self, keys):
+                return {k: texts[k] for k in keys}
+        stub, n = Stub(), range(1, 6)
+        features = {"features": [{"key": f"F-{i}", "summary": "s", "status": "New"} for i in n]}
+        spikes = {"spike_map": {f"F-{i}": {"test_plan_spike_key": f"T-{i}", "test_plan_spike_status": "To Do"} for i in n}}
+        with tempfile.TemporaryDirectory() as stub.dir:
+            self.assertEqual({}, stub.test_plan_prs(features, spikes, week=1))  # week 1: no PR expected, nothing read
+            with self.assertRaises(wr.NeedJudge) as asked:
+                stub.test_plan_prs(features, spikes)
+            # Only the spike with comments and no test plan PR goes to chai-bot (an edge-tooling PR is not one).
+            self.assertEqual([("T-3", [other, "none", "not needed"])],
+                             [(b["key"], b["fields"][0]["allowed"]) for b in asked.exception.request["bugs"]])
+
+            def answer(value, sure=True):
+                with open(os.path.join(stub.dir, wr.JUDGEMENTS_FILE), "w", encoding="utf-8") as fh:
+                    json.dump({"T-3": {wr.TEST_PLAN_PR: {"value": value, "sure": sure}}}, fh)
+                return stub.test_plan_prs(features, spikes)
+            got = answer("not needed")
+            self.assertEqual([plan.format(1), plan.format(2)], [got["F-1"]["pr"], got["F-2"]["pr"]])  # linked first
+            self.assertTrue(got["F-3"]["not_needed"])
+            self.assertEqual({"spike": "T-4", "pr": None, "why": None}, got["F-4"])  # no "not needed" note: not judged
+            self.assertEqual("test plan spike not read", got["F-5"]["why"])
+            self.assertEqual({"spike": "T-3", "pr": None, "why": None}, answer("none")["F-3"])
+            self.assertEqual("test plan PR not judged", answer("not needed", sure=None)["F-3"]["why"])  # only true
+            os.remove(os.path.join(stub.dir, wr.JUDGEMENTS_FILE))
+            texts["T-6"] = "Comments: 2 total, newest first:\n1. Test plan not required: a later section's spike"
+            features["features"].append({"key": "F-6", "summary": "s", "status": "New"})
+            spikes["spike_map"]["F-6"] = {"test_plan_spike_key": "T-6", "test_plan_spike_status": "To Do"}
+            with self.assertRaises(wr.NeedJudge) as asked:  # T-3 was asked already: only T-6, once
+                stub.test_plan_prs(features, spikes)
+            self.assertEqual(["T-6"], [b["key"] for b in asked.exception.request["bugs"]])
+            self.assertEqual("test plan PR not judged", stub.test_plan_prs(features, spikes)["F-6"]["why"])
+
+    def test_which_comments_may_say_no_plan_is_needed(self):
+        for text in ("Test plan not required", "no QE needed", "No new test plan is required; the existing plan covers "
+                     "this change", "unnecessary here", "Won't do", "not a net new feature", "no need for one",
+                     "already covered by e2e"):
+            self.assertTrue(wr._NO_PLAN_HINT.search(text), text)
+        for text in ("writing it this week", "knowledge transfer", "noqa", "net"):  # \b: no match inside a word
+            self.assertFalse(wr._NO_PLAN_HINT.search(text), text)

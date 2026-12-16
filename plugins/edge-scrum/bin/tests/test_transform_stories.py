@@ -51,6 +51,8 @@ class TestTransformStory(unittest.TestCase):
         assert result["assignee_display"] == "Alice"
         assert result["sp"] == 5
         assert result["epic_key"] == "OCPEDGE-10"
+        assert result["resolution"] is None
+        assert transform_story(dict(raw, resolution={"name": "Duplicate"}), TODAY)["resolution"] == "Duplicate"
 
     def test_bug_sp_extracted(self):
         # Bugs are pointed like other work (edge-context decision 0003).
