@@ -2,6 +2,7 @@
 name: edge-ocp-ci:generate-dashboard
 description: "Generate an Edge OCP CI Monitor dashboard for OpenShift nightly payloads, with optional Chai investigations."
 argument-hint: "[--versions X.Y,X.Y] [--payloads N] [--skip-prow] [--skip-sippy] [--with-timing]"
+allowed-tools: Bash
 user-invocable: true
 ---
 
