@@ -162,6 +162,30 @@ class TestDeadline(unittest.TestCase):
         deadline = deadline_for("2026-11-30", "4.21.9")
         self.assertEqual(deadline, datetime(2026, 12, 1, 9, tzinfo=_IST))
 
+    def test_ticket_due_date_is_authoritative(self):
+        # The tracking ticket's due date (stamped by part 1 with the
+        # operator-supplied release date) overrides the weekday table,
+        # so a shifted schedule needs no code change: a 4.21 ticket
+        # whose release moved to Wednesday is due Wednesday.
+        deadline = deadline_for("2026-11-27", "4.21.9", "2026-12-02")
+        self.assertEqual(deadline, datetime(2026, 12, 2, 9, tzinfo=_IST))
+
+    def test_ticket_due_date_used_for_unknown_stream(self):
+        # A stream absent from the fallback table still gets its real
+        # deadline from the ticket.
+        deadline = deadline_for("2026-11-27", "4.23.1", "2026-12-03")
+        self.assertEqual(deadline, datetime(2026, 12, 3, 9, tzinfo=_IST))
+
+    def test_unparseable_due_date_falls_back(self):
+        deadline = deadline_for("2026-11-27", "4.21.9", "not-a-date")
+        self.assertEqual(deadline, datetime(2026, 12, 1, 9, tzinfo=_IST))
+
+    def test_empty_due_date_falls_back(self):
+        deadline = deadline_for("2026-11-27", "4.21.9", None)
+        self.assertEqual(deadline, datetime(2026, 12, 1, 9, tzinfo=_IST))
+        deadline = deadline_for("2026-11-27", "4.21.9", "")
+        self.assertEqual(deadline, datetime(2026, 12, 1, 9, tzinfo=_IST))
+
 
 class TestPreflightCacheMiss(unittest.TestCase):
     def test_cache_miss_detected(self):

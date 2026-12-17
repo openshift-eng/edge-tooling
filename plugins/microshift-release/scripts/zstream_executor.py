@@ -38,8 +38,9 @@ Schedule (every run reconciles the same state; extra runs are safe):
                             (e.g. a cache refresh triggered at 09:00 is
                             used by the 15:00 run). Each stream's
                             artifact deadline is its release day at 09:00
-                            IST (5.0/4.22/4.21 Tuesday, 4.20/4.19
-                            Wednesday, 4.18/4.16 Thursday) — at the
+                            IST, taken from the tracking ticket's due
+                            date (a stream-weekday table is the fallback
+                            for tickets without one) — at the
                             deadline a version with artifacts still
                             missing is handed over with a why-diagnosis
                             for human takeover. Runs with pending
@@ -141,11 +142,16 @@ _QE_SUMMARY_RE = re.compile(
 )
 
 # --- Deadline --------------------------------------------------------------
-# z-stream errata ship on different weekdays per stream; a version's
-# artifact deadline is its stream's release day at 09:00 IST.
+# A version's artifact deadline is its stream's release day at 09:00 IST.
+# The authoritative source is the tracking ticket's Jira due date: part 1
+# (request_release-to-art.sh) stamps it with the release date the operator
+# passed on the command line, so it always reflects the current schedule.
+# The weekday table below is only a fallback for tickets that carry no
+# due date (e.g. created outside the part 1 workflow) — it is a snapshot
+# of the schedule at the time of writing and is allowed to go stale.
 _DEADLINE_TZ = ZoneInfo("Asia/Kolkata")
 _DEADLINE_HOUR = 9
-_RELEASE_WEEKDAY = {  # Monday=0 ... Sunday=6
+_RELEASE_WEEKDAY = {  # fallback: Monday=0 ... Sunday=6
     (5, 0): 1, (4, 22): 1, (4, 21): 1,   # Tuesday
     (4, 20): 2, (4, 19): 2,              # Wednesday
     (4, 18): 3, (4, 16): 3,              # Thursday
@@ -255,10 +261,10 @@ def extract_art_key(issuelinks):
 
 
 def release_weekday(version):
-    """Weekday (Monday=0) on which this stream's z-stream errata ships.
-
-    Streams ship on different days: 5.0/4.22/4.21 on Tuesday, 4.20/4.19
-    on Wednesday, 4.18/4.16 on Thursday. Unknown streams default to the
+    """Fallback weekday (Monday=0) for a stream without a ticket due
+    date: a snapshot of the shipping schedule (5.0/4.22/4.21 Tuesday,
+    4.20/4.19 Wednesday, 4.18/4.16 Thursday) that may go stale as
+    streams EOL and new ones appear. Unknown streams default to the
     earliest group.
     """
     try:
@@ -268,10 +274,24 @@ def release_weekday(version):
     return _RELEASE_WEEKDAY.get((major, minor), _DEFAULT_RELEASE_WEEKDAY)
 
 
-def deadline_for(created_str, version):
-    """Artifact deadline: the stream's release day at 09:00 IST, on the
-    days following the ticket's creation (part 1 creates tickets Friday,
-    so a Tuesday stream is due the following Tuesday, and so on)."""
+def deadline_for(created_str, version, due_date=None):
+    """Artifact deadline: the stream's release day at 09:00 IST.
+
+    ``due_date`` is the tracking ticket's Jira due date (YYYY-MM-DD),
+    stamped by part 1 with the release date the operator supplied —
+    always the current schedule, unlike the fallback table. Without it,
+    the deadline is the first of the stream's usual weekdays after the
+    ticket's creation (part 1 creates tickets Friday, so a Tuesday
+    stream is due the following Tuesday, and so on)."""
+    if due_date:
+        try:
+            due = date.fromisoformat(str(due_date)[:10])
+        except ValueError:
+            logger.warning("Unparseable due date %r for %s; falling back "
+                           "to the stream weekday table", due_date, version)
+        else:
+            return datetime(due.year, due.month, due.day, _DEADLINE_HOUR,
+                            tzinfo=_DEADLINE_TZ)
     created = date.fromisoformat(created_str[:10])
     due = created + timedelta(days=1)
     while due.weekday() != release_weekday(version):
@@ -854,7 +874,8 @@ def advance_version(entry, execute, poll_interval, ci_timeout):
         # The deadline is judged on a fresh check: a deadline-day run
         # with artifacts that landed overnight proceeds with testing
         # rather than handing over on stale information.
-        deadline = deadline_for(entry["created"], version)
+        deadline = deadline_for(entry["created"], version,
+                                entry.get("due_date"))
         deadline_reached = datetime.now(_DEADLINE_TZ) >= deadline
 
         if outcome == "ready":
