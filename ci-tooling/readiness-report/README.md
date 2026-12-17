@@ -2,7 +2,7 @@
 
 CLI that fetches [Sippy Component Readiness](https://sippy.dptools.openshift.org/sippy-ng/component_readiness/main) views for edge topologies and prints a compact triage report: how many tests are regressed, which are already triaged (with JIRA links), and optionally the untriaged remainder.
 
-Default views compare HA against two-node fencing, two-node arbiter, and single-node. Use this when the Payload Manager or a component owner needs a snapshot of CR status for a release — not the full nightly payload dashboard from [payload-monitor](../../payload-monitor/).
+Default views compare HA against two-node fencing, two-node arbiter, and single-node. Use this CLI for a Component Readiness snapshot for a release. For the full nightly payload dashboard, see [Edge OCP CI Monitor](../../edge-ocp-ci-monitor/).
 
 ## Prerequisites
 

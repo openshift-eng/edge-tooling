@@ -18,11 +18,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
 
-from payload_monitor.__main__ import _collect_jobs_by_type
-from payload_monitor.job_health import priority_sippy_findings, sippy_findings
-from payload_monitor.models import JobType, MonitorReport
-
 from .jira import JIRA_SCHEMA, validate_jira
+from .job_health import collect_jobs_by_type, priority_sippy_findings, sippy_findings
+from .models import JobType, MonitorReport
 from .security import protect_logs, redact_token
 
 logger = logging.getLogger(__name__)
@@ -131,7 +129,7 @@ def build_targets(report: MonitorReport) -> dict:
         for finding in stream.regressions:
             if finding.jira_bug:
                 known_bugs.setdefault((stream.version, finding.test_name), []).append(finding.jira_bug)
-    for job in _collect_jobs_by_type(report, JobType.BLOCKING):
+    for job in collect_jobs_by_type(report, JobType.BLOCKING):
         # One URL can occur in more than one sampled payload.
         if job["prow_url"] in blocking:
             previous = blocking[job["prow_url"]]["previous_attempt_urls"]

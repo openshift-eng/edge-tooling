@@ -5,9 +5,10 @@ from __future__ import annotations
 import re
 from urllib.parse import urlencode
 
-from payload_monitor.collectors.jira import JIRA_BASE
-from payload_monitor.config import Config
-from payload_monitor.models import SuggestedBug
+from .config import Config
+from .models import SuggestedBug
+
+JIRA_BASE = "https://redhat.atlassian.net"
 
 EDGE_TOPOLOGIES = {"SNO", "TNA", "TNF"}
 # Red Hat Jira Cloud's multi-version picker (see edge-scrum's Jira field reference).

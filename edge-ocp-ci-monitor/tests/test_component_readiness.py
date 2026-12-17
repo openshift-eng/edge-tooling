@@ -3,10 +3,9 @@
 from unittest.mock import patch
 
 import pytest
-from payload_monitor.models import ComponentRegression
-from requests import HTTPError
-
 from edge_ocp_ci_monitor import component_readiness as cr
+from edge_ocp_ci_monitor.models import ComponentRegression
+from requests import HTTPError
 
 
 @patch.object(cr, "_session")

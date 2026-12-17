@@ -12,8 +12,7 @@ Automation, AI skills, and deployment tools for OpenShift edge engineering. This
 | Automatic EC2 shutdown and weekly Slack report | [watchman/](watchman/) |
 | Single Node OpenShift with DU config | [sno-deploy/](sno-deploy/) |
 | LVM Operator development workspace | [environments/lvm-operator/](environments/lvm-operator/) |
-| Nightly payload health monitoring | [payload-monitor/](payload-monitor/) |
-| Nightly payload dashboard with Chai MCP analysis | [edge-ocp-ci-monitor/](edge-ocp-ci-monitor/) |
+| Nightly payload health dashboard with optional Chai analysis | [edge-ocp-ci-monitor/](edge-ocp-ci-monitor/) |
 | Component Readiness triage report (HA vs edge) | [ci-tooling/readiness-report/](ci-tooling/readiness-report/) |
 | Multi-repo workspace management | [workspace plugin](plugins/workspace/) via the marketplace |
 | Claude Code plugins for edge workflows | [plugins/](plugins/) via the marketplace |
@@ -75,8 +74,7 @@ Then enable whichever plugins you need. See the [plugin README](plugins/README.m
 | [ec2-deploy/](ec2-deploy/) | Spin up EC2 instances for development and hypervisor use |
 | [watchman/](watchman/) | Stop stale EC2 instances and send weekly Slack reports |
 | [sno-deploy/](sno-deploy/) | Deploy Single Node OpenShift with DU configuration |
-| [payload-monitor/](payload-monitor/) | Nightly payload health monitoring for edge topologies |
-| [edge-ocp-ci-monitor/](edge-ocp-ci-monitor/) | The same payload dashboard enriched by Chai Bot over MCP |
+| [edge-ocp-ci-monitor/](edge-ocp-ci-monitor/) | Nightly payload health for SNO, TNA, and TNF with optional Chai Bot investigations |
 | [environments/lvm-operator/](environments/lvm-operator/) | Development workspace for the LVM Storage operator |
 
 ## CI Tools

@@ -1,6 +1,6 @@
 # edge-ocp-ci
 
-Automated monitoring of OpenShift nightly payload health across edge topologies (SNO, TNA, TNF). Generates an interactive HTML dashboard with failure analysis, suggested JIRA bug links, Sippy regressions, Component Readiness comparisons, and optional timing insights. When run as a Claude Code skill, blocking job failures and the worst five Sippy job-health findings are automatically analyzed by AI, reusing evidence when they overlap.
+Run Edge OCP CI Monitor from Claude Code to generate an HTML dashboard for OpenShift nightly payloads across SNO, TNA, and TNF. The dashboard includes Sippy job health, Component Readiness comparisons, and optional timing insights. With Chai configured, the monitor adds investigations and Jira drafts.
 
 ## Installation
 
@@ -13,7 +13,7 @@ Automated monitoring of OpenShift nightly payload health across edge topologies 
 
 | Skill | Description |
 |---|---|
-| `/edge-ocp-ci:generate-dashboard` | Collect data, generate HTML dashboard, and run AI analysis on blocking failures and the worst five Sippy jobs |
+| `/edge-ocp-ci:generate-dashboard` | Generate a dashboard with optional Chai investigations of blocking failures and up to five Sippy findings |
 
 ## Usage
 
@@ -33,20 +33,13 @@ Automated monitoring of OpenShift nightly payload health across edge topologies 
 
 ## Requirements
 
-- Python 3 (venv created automatically)
-- `gsutil` (Google Cloud SDK) — for Prow artifact fetching
-- Marketplace CI skills from [ai-helpers](https://github.com/openshift-eng/ai-helpers) — for deep analysis of blocking failures and selected Sippy jobs
-- **Category:** ci-cd
+- An `edge-tooling` checkout and Python 3.11 or newer
+- Google Cloud CLI (or standalone `gsutil`) for local Prow artifact collection. Use `--skip-prow` to skip this step.
+- `CHAI_MCP_URL` and `CHAI_MCP_TOKEN` in the environment for Chai investigations. The monitor still generates the dashboard with collected CI data when Chai is unavailable.
 
-## How It Works
+## Documentation
 
-1. Runs the `payload-monitor` Python tool to collect data from Release Controller, Sippy, Component Readiness, and Prow
-2. Generates a self-contained HTML dashboard report
-3. Reads blocking job failures from stdout and the exact selected Sippy jobs from the report's `.ai-targets.json` file
-4. Analyzes blocking failures and every selected Sippy job using marketplace CI skills, reusing investigations of identical Prow runs
-5. Patches AI analysis cards into blocking details and the matching expandable Sippy Job Health Status rows, including when no blocking jobs failed
-
-For detailed architecture, configuration, and CLI reference, see [`payload-monitor/README.md`](../../payload-monitor/README.md). For a Sippy Component Readiness-only triage report (no payload/Prow collection), see [`ci-tooling/readiness-report/README.md`](../../ci-tooling/readiness-report/README.md).
+For setup, command-line options, and report details, see [Edge OCP CI Monitor](../../edge-ocp-ci-monitor/README.md). For a compact Component Readiness triage report, see [Readiness Report](../../ci-tooling/readiness-report/README.md).
 
 ## Author
 

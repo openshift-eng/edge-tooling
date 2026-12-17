@@ -28,4 +28,4 @@ Snapshot HA vs edge topology regressions from Sippy (TNF, TNA, SNO). Requires Go
 3. Markdown with untriaged tests: `go run ./cmd -format md -untriaged`
 4. List views for a release: `go run ./cmd -list-views -release 4.22`
 
-See [ci-tooling/readiness-report/README.md](../../ci-tooling/readiness-report/README.md) for flags and output columns. For nightly payload health (blocking jobs, Prow, JIRA), use [payload-monitor](../../payload-monitor/).
+See [ci-tooling/readiness-report/README.md](../../ci-tooling/readiness-report/README.md) for flags and output columns. For nightly payload health, Prow failures, and Jira triage, use [Edge OCP CI Monitor](../../edge-ocp-ci-monitor/).
