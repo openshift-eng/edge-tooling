@@ -12,6 +12,9 @@ ENVDIR="${OUTPUT_DIR}/release_testing"
 # lib/gh_app_token.sh — the single implementation, also sourced by the
 # openshift/release zstream-executor step — with the rationale for
 # per-invocation refresh documented there.
+# The lib is linted on its own; SC1091's follow would need a path
+# relative to the lint invocation's cwd, which we do not control.
+# shellcheck source=/dev/null
 source "${SCRIPTDIR}/lib/gh_app_token.sh"
 if [[ -n "${GITHUB_APP_ID_PATH:-}" && -f "${GITHUB_APP_ID_PATH}" \
         && -n "${GITHUB_KEY_PATH:-}" && -f "${GITHUB_KEY_PATH}" ]] \

@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # GitHub App installation-token mint — the single implementation,
 # shared by every consumer of GH_TOKEN in this pipeline.
 #
