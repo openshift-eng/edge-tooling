@@ -1,4 +1,4 @@
-"""Standalone Chai frontend over unchanged payload collector modules."""
+"""Command-line entry point for Edge OCP CI Monitor."""
 
 from __future__ import annotations
 
@@ -6,10 +6,8 @@ import asyncio
 import logging
 import os
 import webbrowser
-from copy import deepcopy
 
 import click
-from payload_monitor import __main__ as payload_cli
 
 from .analysis import AnalysisResult, Settings, analyze_targets, build_targets
 from .collection import collect_report
@@ -19,15 +17,19 @@ from .security import protect_logs
 logger = logging.getLogger("edge_ocp_ci_monitor")
 
 
-def _monitor_params():
-    params = deepcopy([param for param in payload_cli.main.params if param.name != "from_json"])
-    for param in params:
-        if param.name == "merge_analysis_path":
-            param.help = "Patch externally supplied analysis JSON into an existing HTML report."
-    return params
-
-
-@click.command(name="edge-ocp-ci-monitor", params=_monitor_params())
+@click.command(name="edge-ocp-ci-monitor")
+@click.option("--versions", help="Override versions, comma-separated (e.g., '4.18,4.19')")
+@click.option("--output", "output_path", type=click.Path(), help="Output HTML file path")
+@click.option("--json", "export_json", is_flag=True, help="Also export full report data as JSON")
+@click.option("--open", "open_browser", is_flag=True, help="Open report in browser after generation")
+@click.option("--verbose", is_flag=True, help="Enable verbose logging")
+@click.option("--skip-prow", is_flag=True, help="Skip Prow artifact fetching (faster, less detail)")
+@click.option("--skip-sippy", is_flag=True, help="Skip Sippy regression and Component Readiness checks")
+@click.option("--with-timing", is_flag=True, help="Include install/upgrade timing insights (disabled by default)")
+@click.option("--payloads", type=click.IntRange(min=1, max=10),
+              help="Number of payloads to analyze per stream (1-10, default 5)")
+@click.option("--merge-analysis", "merge_analysis_path", type=click.Path(exists=True),
+              help="Patch externally supplied analysis JSON into an existing HTML report.")
 @click.pass_context
 @protect_logs(lambda *args, **kwargs: os.environ.get("CHAI_MCP_TOKEN", "").strip())
 def main(ctx, **options):

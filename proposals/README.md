@@ -6,7 +6,7 @@ Each proposal is a single Markdown file. Add a new file when you want to introdu
 
 ## How to add a proposal
 
-1. Copy `TEMPLATE.md` to a new file named after the service or initiative, for example `payload-monitor-dashboard.md`.
+1. Copy `TEMPLATE.md` to a new file named after the service or initiative, for example `edge-ocp-ci-monitor.md`.
 2. Fill every section. Use `N/A` only when the question truly does not apply, with a one-line justification.
 3. Open a pull request and request review from people who would own or operate the service.
 

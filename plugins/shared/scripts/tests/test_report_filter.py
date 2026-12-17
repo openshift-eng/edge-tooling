@@ -1,17 +1,20 @@
-"""Report search probes: counts are rendered groups/jobs, scoped to tab and day.
+"""Report search probes: counts are rendered groups/jobs, scoped to tab and the Last N hours window.
 
 Run with: python3 plugins/shared/scripts/tests/test_report_filter.py
 The Node harness runs the actual embedded renderer with a dependency-free DOM.
 """
 
+import contextlib
 import importlib.util
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
@@ -19,6 +22,94 @@ SPEC = importlib.util.spec_from_file_location("report", SCRIPTS / "create-report
 REPORT = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(REPORT)
 MISSING = object()  # fixture sentinel: leave the field out of the Prow status entry
+# Fixed old generation instants: the Last N hours window counts back from the report's
+# embedded generation time, so these fixtures never depend on the clock running the tests.
+GENERATED = datetime(2021, 6, 15, 6, 0, tzinfo=timezone.utc)
+REPORT_DAY = GENERATED.date().isoformat()
+GENERATED_EARLY = datetime(2021, 6, 15, 1, 30, tzinfo=timezone.utc)
+
+
+class FrozenClock(datetime):
+    """datetime whose now() is GENERATED, so create-report.py stamps a fixed old report."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return GENERATED.astimezone(tz) if tz else GENERATED.replace(tzinfo=None)
+
+
+def embedded_report_data(html):
+    """The REPORT_DATA object embedded in a generated report."""
+    return json.loads(html.split("window.REPORT_DATA = ", 1)[1].split(";</script>", 1)[0])
+
+
+def recent_fixture():
+    """Synthetic releases, Prow status and PR data around GENERATED_EARLY for the Last N hours test.
+
+    Failure associations carry a date only, as the analyzers record them; their run's status
+    entry (matched by URL) gives the finish time.
+    """
+    def run(name, finished=MISSING, status="success"):
+        job = {"job": name, "type": "periodic", "status": status, "duration": "1h0m0s",
+               "url": f"https://example.invalid/{name}"}
+        if finished is not MISSING:
+            job["finished"] = finished
+        return job
+
+    def affected(name, date=MISSING, url=True):
+        job = {"name": name}
+        if url:
+            job["url"] = f"https://example.invalid/{name}"
+        if date is not MISSING:
+            job["date"] = date
+        return job
+
+    def issue(number, title, jobs, failure_type="test"):
+        return {"number": number, "title": title, "job_count": len(jobs), "severity": "HIGH",
+                "failure_type": failure_type, "affected_jobs": jobs}
+
+    after_midnight = int((GENERATED_EARLY - timedelta(hours=1, minutes=15)).timestamp())
+    status = {
+        "4.20": [
+            run("at-generation", "2021-06-15T01:30:00Z"),
+            run("just-before", "2021-06-15T01:29:59Z", "failure"),
+            run("offset-zone", "2021-06-15T03:00:00+02:00"),
+            run("after-midnight", after_midnight, "failure"),
+            run("before-midnight", "2021-06-14T23:00:00Z", "failure"),
+            run("window-start", "2021-06-14T01:30:00Z"),
+            run("before-window", "2021-06-14T01:29:59Z", "failure"),
+            run("future", "2021-06-15T01:30:01Z", "failure"),
+            run("date-only", "2021-06-15"),
+            run("malformed", "not-a-time"),
+            run("running", status="pending"),
+            run("old", "2020-01-01T00:00:00Z"),
+        ],
+        "4.21": [
+            run("other-release-recent", "2021-06-14T20:00:00Z"),
+            run("other-release-old", "2021-05-01T00:00:00Z", "failure"),
+        ],
+    }
+    releases = {
+        "4.20": {"total_failed": 10, "issues": [
+            issue(1, "midnight failure", [affected("before-midnight", "2021-06-14"), affected("after-midnight", "2021-06-15")]),
+            issue(2, "stale failure", [affected("before-window", "2021-06-14")], "build"),
+            issue(3, "future failure", [affected("future", "2021-06-15")]),
+            issue(4, "mixed failure", [affected("just-before", "2021-06-15"), affected("old", "2020-01-01")], "infrastructure"),
+            issue(5, "own timestamp failure", [affected("unlisted-run", "2021-06-15T00:45:00Z")]),
+            issue(6, "unmatched day failure", [affected("unlisted-day", "2021-06-15")]),
+            issue(7, "unknown time failure", [affected("no-time", url=False)]),
+            issue(8, "malformed time failure", [affected("malformed", "2021-06-15")]),
+            issue(9, "window start failure", [affected("window-start", "2021-06-14")]),
+        ]},
+        "4.21": {"total_failed": 2, "issues": [
+            issue(1, "other release failure", [affected("other-release-recent", "2021-06-14")]),
+            issue(2, "other release old failure", [affected("other-release-old", "2021-05-01")]),
+        ]},
+    }
+    pr_data = {"has_content": True, "total_failed": 1, "prs": [
+        {"number": 11, "title": "PR", "failed": 1, "issues": [
+            issue(1, "PR failure", [affected("pr-run", "2020-01-01")])]},
+    ]}
+    return releases, status, pr_data
 
 
 def job_summary(text, status_class, visible):
@@ -42,9 +133,45 @@ class ReportFilterTests(unittest.TestCase):
         self.assertNotIn('literal matching', html)
         self.assertIn('aria-describedby="report-filter-error" aria-invalid="false"', html)
         self.assertIn('id="report-filter-error" class="filter-error" role="alert"', html)
-        payload = html.split("window.REPORT_DATA = ", 1)[1].split(";</script>", 1)[0]
-        data = json.loads(payload)
+        data = embedded_report_data(html)
         self.assertEqual(data["releases_data"]["4.20"]["issues"][0]["causal_chain"], chain)
+
+    def test_embedded_generation_instant_is_explicit_utc(self):
+        """The Last N hours anchor is an unambiguous UTC instant that matches the displayed UTC time."""
+        cases = [
+            datetime(2021, 6, 15, 1, 30, 5, 999999, tzinfo=timezone.utc),
+            datetime(2021, 6, 15, 1, 30, 5),  # naive: already UTC
+            datetime(2021, 6, 15, 3, 30, 5, tzinfo=timezone(timedelta(hours=2))),
+            datetime(2021, 6, 14, 22, 30, 5, tzinfo=timezone(timedelta(hours=-3))),  # previous local day
+        ]
+        for timestamp in cases:
+            with self.subTest(timestamp=timestamp.isoformat()):
+                html = REPORT.generate_html("Probe", {}, [], None, None, timestamp)
+                data = embedded_report_data(html)
+                self.assertEqual(data["generated_at"], "2021-06-15T01:30:05Z")
+                self.assertEqual(data["timestamp"], "2021-06-15 01:30:05")
+                self.assertEqual(data["date"], "2021-06-15")
+        self.assertNotIn("Today only", REPORT.JS)
+        self.assertNotIn("filter-today", REPORT.JS)
+        self.assertNotIn("new Date().toISOString().substring(0, 10)", REPORT.JS)
+
+    def test_last_hours_filter_counts_back_from_generation(self):
+        releases, status, pr_data = recent_fixture()
+        with tempfile.TemporaryDirectory() as temporary:
+            renderer = Path(temporary) / "renderer.js"
+            renderer.write_text(REPORT.JS)
+            html = Path(temporary) / "report.html"
+            html.write_text(REPORT.generate_html(
+                "Probe", releases, [], pr_data, None, GENERATED_EARLY, status_data=status,
+            ))
+            result = subprocess.run(
+                ["node", str(Path(__file__).with_name("test_report_filter.js")), str(renderer),
+                 "", "", str(html), "--recent-tests"],
+                capture_output=True, text=True, check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("PASS Last N hours filter", result.stdout)
+        print(result.stdout.strip().splitlines()[-1])
 
     def test_embedded_renderer_filters_and_counters(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -104,12 +231,12 @@ class ReportFilterTests(unittest.TestCase):
         self.assertIn(f"PASS supplied Finished timestamps: {len(jobs)} actual job rows", result.stdout)
         print(result.stdout.strip())
 
-    def run_jobs_table_harness(self, fixtures, search, today):
+    def run_jobs_table_harness(self, fixtures, search):
         """Run create-report.py on synthetic Prow status files and drive the All Jobs tables.
 
         fixtures maps a release to (job, finished, status, Prow duration, Duration cell)
         tuples; MISSING leaves the finished or duration field out of the status file.
-        today is the UTC date the fixtures used for Today only.
+        The report is generated at GENERATED, which anchors Last N hours.
         """
         def prow_job(name, finished, status, duration):
             job = {"job": name, "type": "periodic", "status": status,
@@ -129,13 +256,12 @@ class ReportFilterTests(unittest.TestCase):
                 (workdir / "jobs" / f"release-{version}-status.json").write_text(json.dumps([
                     prow_job(name, finished, status, duration)
                     for name, finished, status, duration, _ in jobs]))
-            generated = subprocess.run(
-                [sys.executable, str(SCRIPTS / "create-report.py"), "--component", "microshift",
-                 "--workdir", str(workdir), ",".join(fixtures)],
-                capture_output=True, text=True, check=False,
-            )
-            self.assertEqual(generated.returncode, 0, generated.stdout + generated.stderr)
+            argv = ["create-report.py", "--component", "microshift", "--workdir", str(workdir), ",".join(fixtures)]
+            with mock.patch.object(REPORT, "datetime", FrozenClock), mock.patch.object(sys, "argv", argv), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                REPORT.main()
             html = workdir / "report-microshift-ci-doctor.html"
+            self.assertEqual(embedded_report_data(html.read_text())["generated_at"], "2021-06-15T06:00:00Z")
             renderer_source = html.read_text().rsplit("<script>\n", 1)[1].split("\n</script>", 1)[0]
             self.assertEqual(renderer_source, REPORT.JS)
             renderer = workdir / "renderer.js"
@@ -145,19 +271,18 @@ class ReportFilterTests(unittest.TestCase):
                  "", "", str(html), "--jobs-table-tests", search],
                 capture_output=True, text=True, check=False,
             )
-        if datetime.now(timezone.utc).date().isoformat() != today:
-            self.skipTest("UTC date changed during the run; Today only fixtures are stale")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         report = json.loads(result.stdout.split("JOBS TABLE ", 1)[1].splitlines()[0])
         self.assertEqual(report["durations"], {
             name: expected for jobs in fixtures.values() for name, *_, expected in jobs})
         return report, result.stdout
 
-    def test_generated_report_job_durations_and_today_pass_counts(self):
-        today = datetime.now(timezone.utc).date().isoformat()
+    def test_generated_report_job_durations_and_recent_pass_counts(self):
+        today = REPORT_DAY
         old = "2020-01-01"
         epoch = int(datetime.fromisoformat(f"{today}T03:00:00+00:00").timestamp())
-        # (job, finished, status, Prow duration, expected Duration cell); only today-* finish today.
+        # (job, finished, status, Prow duration, expected Duration cell); only today-* finish in the
+        # 24 hours before the report was generated at 06:00 UTC.
         fixtures = {
             "4.20": [
                 ("today-go-duration", f"{today}T01:00:00Z", "success", "2h5m22s", "2h 5m"),
@@ -187,31 +312,31 @@ class ReportFilterTests(unittest.TestCase):
                 ("old-only", f"{old}T06:00:00Z", "success", "1h2m3s", "1h 2m"),
             ],
         }
-        report, stdout = self.run_jobs_table_harness(fixtures, "failure|go-duration|old-hour", today)
+        report, stdout = self.run_jobs_table_harness(fixtures, "failure|go-duration|old-hour")
 
         names = [name for name, *_ in fixtures["4.20"]]
         today_names = [name for name in names if name.startswith("today-")]
         no_jobs = job_summary("0/0 passed", "", [])
         all_jobs = {"4.20": job_summary("5/22 passed (23%)", " status-fail", names),
                     "4.21": job_summary("1/1 passed (100%)", " status-pass", ["old-only"])}
-        today_jobs = {"4.20": job_summary("4/5 passed (80%)", "", today_names), "4.21": no_jobs}
+        recent_jobs = {"4.20": job_summary("4/5 passed (80%)", "", today_names), "4.21": no_jobs}
         search_jobs = {"4.20": job_summary("2/3 passed (67%)", " status-fail",
                                            ["old-hour", "today-failure", "today-go-duration"]),
                        "4.21": no_jobs}
-        today_search_jobs = {"4.20": job_summary("1/2 passed (50%)", " status-fail",
-                                                 ["today-failure", "today-go-duration"]),
-                             "4.21": no_jobs}
+        recent_search_jobs = {"4.20": job_summary("1/2 passed (50%)", " status-fail",
+                                                  ["today-failure", "today-go-duration"]),
+                              "4.21": no_jobs}
         self.assertEqual(report["states"], {
-            "initial": all_jobs, "today": today_jobs, "reset": all_jobs, "todayAgain": today_jobs,
-            "todaySearch": today_search_jobs, "search": search_jobs, "cleared": all_jobs,
-            "sortedToday": today_jobs, "sortedReset": all_jobs,
+            "initial": all_jobs, "recent": recent_jobs, "reset": all_jobs, "recentAgain": recent_jobs,
+            "recentSearch": recent_search_jobs, "search": search_jobs, "cleared": all_jobs,
+            "sortedRecent": recent_jobs, "sortedReset": all_jobs,
         })
-        self.assertIn("PASS All Jobs table: 23 duration cells, 9 Today/search states, 5 headers sorted both ways",
+        self.assertIn("PASS All Jobs table: 23 duration cells, 9 Last N hours/search states, 5 headers sorted both ways",
                       stdout)
         print(stdout.strip().splitlines()[-1])
 
     def test_generated_report_duration_header_sorts_by_parsed_duration(self):
-        today = datetime.now(timezone.utc).date().isoformat()
+        today = REPORT_DAY
         old = "2020-01-01"
         # (job, finished, status, Prow duration, expected Duration cell). Each *-early/*-late
         # pair shares a rounded label, so only the parsed duration can order it.
@@ -230,7 +355,7 @@ class ReportFilterTests(unittest.TestCase):
             ("invalid", f"{old}T06:00:00Z", "failure", "soon", "\u2014"),
             ("null", f"{today}T06:00:00Z", "failure", None, "\u2014"),
         ]
-        report, stdout = self.run_jobs_table_harness({"4.20": jobs}, "", today)
+        report, stdout = self.run_jobs_table_harness({"4.20": jobs}, "")
         sorts = report["sorts"]["4.20"]
 
         by_duration = ["zero", "seconds-early", "seconds-late", "eight-minutes", "under-hour",
@@ -254,9 +379,11 @@ class ReportFilterTests(unittest.TestCase):
         self.assertEqual([status_label[name] for name in sorts["Status"]["asc"]], statuses)
         self.assertEqual([status_label[name] for name in sorts["Status"]["desc"]], statuses[::-1])
 
+        # The null run finished at 06:00, the generation instant itself: the window includes it.
         today_names = [name for name, finished, *_ in jobs
                        if finished is not MISSING and finished.startswith(today)]
-        self.assertEqual(report["states"]["sortedToday"],
+        self.assertIn("null", today_names)
+        self.assertEqual(report["states"]["sortedRecent"],
                          {"4.20": job_summary("3/6 passed (50%)", " status-fail", today_names)})
         self.assertEqual(report["states"]["sortedReset"], {
             "4.20": job_summary("7/13 passed (54%)", " status-fail", [name for name, *_ in jobs])})

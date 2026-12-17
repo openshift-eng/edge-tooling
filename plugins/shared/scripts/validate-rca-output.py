@@ -53,7 +53,6 @@ def _log_debug(event, **fields):
     write to the same file simultaneously.
     """
     log_path = os.environ.get("CI_DOCTOR_HOOK_LOG")
-    print(f"DEBUG: _log_debug: CI_DOCTOR_HOOK_LOG={log_path!r}, event={event}", file=sys.stderr)
     if not log_path:
         return
     entry = {"event": event, **fields}
@@ -395,7 +394,7 @@ def main():
         print("WARNING: validate-rca-output: malformed JSON on stdin, skipping validation", file=sys.stderr)
         sys.exit(0)
 
-    print(f"DEBUG: validate-rca-output: stdin input: {json.dumps(payload)}", file=sys.stderr)
+    _log_debug("hook_payload", payload=payload)
 
     if not isinstance(payload, dict):
         print("WARNING: validate-rca-output: expected dict payload, skipping validation", file=sys.stderr)
@@ -431,20 +430,6 @@ def main():
         print(f"WARNING: validate-rca-output: unrecognized hook_event_name {hook_event!r}, skipping", file=sys.stderr)
         sys.exit(0)
 
-    # Log what the hook actually received for debugging stale-output issues.
-    if message:
-        preview = message[:500] + ("..." if len(message) > 500 else "")
-        print(
-            f"DEBUG: validate-rca-output: last_assistant_message "
-            f"({len(message)} chars): {preview}",
-            file=sys.stderr,
-        )
-    else:
-        print(
-            "DEBUG: validate-rca-output: last_assistant_message is empty/None",
-            file=sys.stderr,
-        )
-
     _log_debug("hook_input",
                input_len=len(message) if message else 0,
                input_text=(message if message else ""))
@@ -457,10 +442,7 @@ def main():
     if errors:
         reason = "RCA output validation failed:\n" + "\n".join(f"  - {e}" for e in errors)
         result = {"decision": "block", "reason": reason}
-        print(f"DEBUG: validate-rca-output: stdout output: {json.dumps(result)}", file=sys.stderr)
         json.dump(result, sys.stdout)
-    else:
-        print("DEBUG: validate-rca-output: stdout output: (none, allowing)", file=sys.stderr)
 
     sys.exit(0)
 

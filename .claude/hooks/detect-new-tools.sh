@@ -25,7 +25,6 @@ DOCUMENTED_TOOLS=(
     "openshift-tests"
     "ec2-deploy"
     "sno-deploy"
-    "payload-monitor"
     "edge-ocp-ci-monitor"
     "ci-tooling"
     "ci-tooling/readiness-report"

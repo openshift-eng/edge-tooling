@@ -67,7 +67,8 @@ class JiraSearchClientTests(unittest.TestCase):
             self.assertEqual(jira_search.search("project = USHIFT"), [])
 
     def test_http_failure_is_not_empty_success(self):
-        error = urllib.error.HTTPError("url", 503, "unavailable", {}, None)
+        error = urllib.error.HTTPError(
+            "url", 503, "unavailable", {}, io.BytesIO(b"unavailable"))
         with mock.patch.object(jira_search.urllib.request, "urlopen",
                                side_effect=error):
             with self.assertRaises(jira_search.JiraSearchError):

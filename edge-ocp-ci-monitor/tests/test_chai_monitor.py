@@ -9,23 +9,8 @@ from types import SimpleNamespace
 
 import httpx2
 import pytest
+import requests
 from click.testing import CliRunner
-from jinja2 import FileSystemLoader
-from payload_monitor import __main__ as core
-from payload_monitor.models import (
-    ComponentRegression,
-    DeepAnalysis,
-    JobResult,
-    JobRun,
-    JobType,
-    MonitorReport,
-    Payload,
-    PayloadStatus,
-    PreviousAttempt,
-    Regression,
-    StreamReport,
-)
-
 from edge_ocp_ci_monitor import __main__ as cli
 from edge_ocp_ci_monitor import analysis, collection
 from edge_ocp_ci_monitor import report as report_rendering
@@ -39,8 +24,23 @@ from edge_ocp_ci_monitor.analysis import (
     build_targets,
     validate_batch,
 )
+from edge_ocp_ci_monitor.collectors import release_controller
+from edge_ocp_ci_monitor.models import (
+    ComponentRegression,
+    DeepAnalysis,
+    JobResult,
+    JobRun,
+    JobType,
+    MonitorReport,
+    Payload,
+    PayloadStatus,
+    PreviousAttempt,
+    Regression,
+    StreamReport,
+)
 from edge_ocp_ci_monitor.report import generate_html as generate_chai_html
 from edge_ocp_ci_monitor.report import generate_json
+from jinja2 import FileSystemLoader
 
 
 @pytest.fixture
@@ -820,9 +820,9 @@ def test_cli_fallback_retains_fresh_dashboard_markers_and_sidecars(collected_rep
     assert not out.with_suffix(".analysis.json").exists()
     assert not out.with_suffix(".chai-status.json").exists()
     assert not out.with_suffix(".ai-targets.json").exists()
-    snapshot = core.load_json(out.with_suffix(".json"))
-    assert snapshot.streams[0].payloads
-    assert snapshot.streams[0].regressions[0].latest_failure_ms == 100_000
+    snapshot = json.loads(out.with_suffix(".json").read_text())
+    assert snapshot["streams"][0]["payloads"]
+    assert snapshot["streams"][0]["regressions"][0]["latest_failure_ms"] == 100_000
     assert set(tmp_path.iterdir()) == {out, out.with_suffix(".json"), out.with_suffix(".sippy-summary.json")}
 
 
@@ -900,9 +900,9 @@ def test_cli_selects_storage_command_for_prow_attempts(collected_report, tmp_pat
             [*command, f"gs://bucket/logs/job-sno/{build}/artifacts/junit_operator.xml"]
             for build in ("latest", "previous")
         ]
-        exported = core.load_json(out.with_suffix(".json")).streams[0].payloads[0].jobs[0]
-        assert exported.failing_tests[0].name == "junit-test"
-        assert exported.previous_attempts[0].failing_tests[0].name == "junit-test"
+        exported = json.loads(out.with_suffix(".json").read_text())["streams"][0]["payloads"][0]["edge_jobs"][0]
+        assert exported["failing_tests"][0]["name"] == "junit-test"
+        assert exported["previous_attempts"][0]["failing_tests"][0]["name"] == "junit-test"
 
 
 def test_cli_empty_stream_is_unavailable(collected_report, tmp_path, monkeypatch):
@@ -917,6 +917,158 @@ def test_cli_empty_stream_is_unavailable(collected_report, tmp_path, monkeypatch
     assert "Payload data unavailable" in html
     assert "No terminal payload data for 4.19" in html
     assert "No blocking failures found" not in html
+    assert "All edge jobs are passing across all monitored payloads" not in html
+    assert "UNAVAILABLE|4.19|" in result.stdout.splitlines()
+
+
+RC_TAGS = ("4.19.0-0.nightly-2026-12-02-000000", "4.19.0-0.nightly-2026-12-01-000000")
+RC_SNO_FAILURE = {"results": {"blockingJobs": {
+    "periodic-ci-example-e2e-sno": {"url": "https://prow.example/sno/1", "state": "Failed"},
+}}}
+RC_NON_EDGE_ONLY = {"results": {"blockingJobs": {
+    "periodic-ci-example-e2e-aws": {"url": "https://prow.example/aws/1", "state": "Succeeded"},
+}}}
+
+
+def run_with_release_controller(tmp_path, monkeypatch, details):
+    """Drive the shared collector offline; a None detail exhausts retries like repeated 500s."""
+    def get(url, timeout=None):
+        response = SimpleNamespace(raise_for_status=lambda: None)
+        if url.endswith("/tags"):
+            response.json = lambda: {"tags": [{"name": tag, "phase": "Rejected"} for tag in details]}
+        elif (detail := details[url.rsplit("/", 1)[1]]) is None:
+            raise requests.exceptions.RetryError("too many 500 error responses")
+        else:
+            response.json = lambda: detail
+        return response
+
+    monkeypatch.delenv("CHAI_MCP_TOKEN", raising=False)
+    monkeypatch.delenv("CHAI_MCP_URL", raising=False)
+    monkeypatch.setattr(release_controller, "_session", SimpleNamespace(get=get))
+    out = tmp_path / "report.html"
+    result = CliRunner().invoke(cli.main, [
+        "--versions", "4.19", "--payloads", "2", "--skip-sippy", "--skip-prow", "--json", "--output", str(out),
+    ])
+    assert result.exit_code == 0, result.exception
+    return result.stdout, out.read_text(), json.loads(out.with_suffix(".json").read_text())
+
+
+def test_cli_partial_release_controller_failure_keeps_results_and_warns(tmp_path, monkeypatch):
+    stdout, html, data = run_with_release_controller(
+        tmp_path, monkeypatch, {RC_TAGS[0]: None, RC_TAGS[1]: RC_SNO_FAILURE},
+    )
+    assert stdout.splitlines() == [
+        "BLOCKING_JOBS_START",
+        f"BLOCKING|periodic-ci-example-e2e-sno|https://prow.example/sno/1|SNO|4.19|{RC_TAGS[1]}|",
+        "BLOCKING_JOBS_END",
+        "UNAVAILABLE_PAYLOADS_START",
+        f"UNAVAILABLE|4.19|{RC_TAGS[0]}",
+        "UNAVAILABLE_PAYLOADS_END",
+    ]
+    assert f"Release Controller: Job results unavailable for 1 of 2 payloads in 4.19: {RC_TAGS[0]}" in html
+    assert "Payload coverage is incomplete" in html
+    assert "timeline-dot edge-unavailable" in html
+    assert '<span class="payload-tip-note">Job results unavailable</span>' in html
+    assert [p["job_data_available"] for p in data["streams"][0]["payloads"]] == [False, True]
+    # One collected payload cannot establish a trend against an unobserved older half.
+    trend = html.split('<div class="health-trend">', 1)[1].split("</div>", 1)[0]
+    assert "insufficient data" in trend
+    assert "worsening" not in trend and "0.0 older" not in trend
+
+
+@pytest.mark.parametrize("availability,failing,expected", [
+    ((True, False, False), (True, False, False), "insufficient data"),
+    ((True,), (True,), "insufficient data"),
+    ((True, True), (True, False), "trend-indicator worsening"),
+    ((True, False, True), (True, False, False), "trend-indicator worsening"),
+    ((True, True), (False, True), "trend-indicator improving"),
+])
+def test_trend_requires_observed_recent_and_older_payloads(availability, failing, expected):
+    job = JobRun("job-sno", "https://prow.example/latest", JobResult.FAILURE, JobType.BLOCKING, "SNO")
+    payloads = [
+        Payload(f"4.19.0-0.nightly-2026-11-1{i}-070000", "nightly", "4.19", PayloadStatus.REJECTED,
+                jobs=[job] if fails else [], job_data_available=available)
+        for i, (available, fails) in enumerate(zip(availability, failing, strict=True))
+    ]
+    html = generate_chai_html(MonitorReport(generated_at="now", streams=[StreamReport("nightly", "4.19", payloads)]))
+    trend = html.split('<div class="health-trend">', 1)[1].split("</div>", 1)[0]
+    assert expected in trend
+    if expected == "insufficient data":
+        assert "&#9660;" not in trend and "&#9650;" not in trend and "0.0 older" not in trend
+    else:
+        assert "insufficient data" not in trend
+
+
+def test_cli_total_release_controller_failure_is_unavailable(tmp_path, monkeypatch):
+    stdout, html, data = run_with_release_controller(tmp_path, monkeypatch, dict.fromkeys(RC_TAGS))
+    assert "BLOCKING_JOBS_START" not in stdout
+    assert [line for line in stdout.splitlines() if line.startswith("UNAVAILABLE|")] == [
+        f"UNAVAILABLE|4.19|{tag}" for tag in RC_TAGS
+    ]
+    assert 'class="health-status unavailable"' in html
+    assert 'title="No job results collected"' in html
+    assert "Payload data unavailable" in html
+    assert "Rejected for non-edge reasons" not in html
+    assert "All edge jobs are passing across all monitored payloads" not in html
+    assert "No failing blocking jobs found across monitored payloads." not in html
+    assert "No blocking failures found" not in html
+    assert not any(p["job_data_available"] for p in data["streams"][0]["payloads"])
+
+
+def test_cli_partial_release_controller_failure_without_failures_is_incomplete(tmp_path, monkeypatch):
+    stdout, html, data = run_with_release_controller(
+        tmp_path, monkeypatch, {RC_TAGS[0]: None, RC_TAGS[1]: RC_NON_EDGE_ONLY},
+    )
+    assert stdout.splitlines() == [
+        "UNAVAILABLE_PAYLOADS_START",
+        f"UNAVAILABLE|4.19|{RC_TAGS[0]}",
+        "UNAVAILABLE_PAYLOADS_END",
+    ]
+    assert 'class="health-status incomplete"' in html
+    assert 'title="Job results unavailable for 1 of 2 payloads"' in html
+    assert "No failing blocking jobs found in available payload data." in html
+    assert "&#9675;</span> job results unavailable" in html
+    assert "Payload coverage is incomplete" in html
+    assert "All edge jobs are passing across all monitored payloads" not in html
+    assert [p["job_data_available"] for p in data["streams"][0]["payloads"]] == [False, True]
+
+
+def test_cli_collector_crash_reports_every_release_unavailable(collected_report, tmp_path, monkeypatch):
+    monkeypatch.delenv("CHAI_MCP_TOKEN", raising=False)
+    monkeypatch.delenv("CHAI_MCP_URL", raising=False)
+
+    def crash(*args):
+        raise RuntimeError("synthetic collector failure")
+
+    monkeypatch.setattr(collection, "collect_payloads", crash)
+    out = tmp_path / "report.html"
+    result = CliRunner().invoke(cli.main, ["--output", str(out), "--skip-prow"])
+    assert result.exit_code == 0, result.exception
+    assert result.stdout.splitlines() == [
+        "UNAVAILABLE_PAYLOADS_START",
+        "UNAVAILABLE|4.19|",
+        "UNAVAILABLE_PAYLOADS_END",
+    ]
+    html = out.read_text()
+    assert "Release Controller: synthetic collector failure" in html
+    assert "Release Controller: No terminal payload data for 4.19" in html
+    assert 'class="health-status unavailable"' in html
+    assert "All edge jobs are passing across all monitored payloads" not in html
+    # Sippy results collected alongside the failed payload collection stay in the report.
+    assert "job-sno" in html
+
+
+def test_cli_valid_results_without_edge_jobs_remain_healthy(tmp_path, monkeypatch):
+    stdout, html, data = run_with_release_controller(
+        tmp_path, monkeypatch, {RC_TAGS[0]: RC_NON_EDGE_ONLY, RC_TAGS[1]: {"results": {}}},
+    )
+    assert stdout == ""
+    assert "Release Controller:" not in html
+    assert "Payload coverage is incomplete" not in html
+    assert 'class="health-status healthy"' in html
+    assert "All edge jobs are passing across all monitored payloads" in html
+    assert "No failing blocking jobs found across monitored payloads." in html
+    assert all(p["job_data_available"] for p in data["streams"][0]["payloads"])
 
 
 @pytest.mark.parametrize("available,export_json", [(True, True), (False, False)])

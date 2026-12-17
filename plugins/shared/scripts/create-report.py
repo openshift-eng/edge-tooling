@@ -144,6 +144,12 @@ CSS = """\
         .toc-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
         .filter-toggle { cursor: pointer; user-select: none; font-size: 0.9em; color: var(--muted); font-weight: 400; }
         .filter-toggle input[type="checkbox"] { margin-right: 5px; vertical-align: middle; }
+        .hidden-job-count { margin-left: 6px; font-size: 0.9em; color: var(--muted); }
+        .recent-filter { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+        .recent-filter label { cursor: pointer; }
+        .recent-filter input[type="number"] { width: 4.5em; padding: 2px 4px; border: 1px solid var(--border); border-radius: 4px; font-size: 1em; background: var(--surface); color: var(--text); cursor: text; }
+        .recent-filter input[aria-invalid="true"] { border-color: var(--error); }
+        .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
         .timestamp { color: var(--muted); font-size: 0.9em; }
         a { color: var(--link); }
         .tab-bar { display: flex; gap: 0; margin: 20px 0 0 0; border-bottom: 2px solid var(--border); }
@@ -407,11 +413,77 @@ function matchIssueText(iss, q) {
     var fields = issueSearchFields(iss);
     return fields.some(function(field) { return matchSearch(field, q); });
 }
-function matchIssue(iss, q, day) {
+function matchIssue(iss, q, recent) {
     return matchIssueText(iss, q) || (iss.affected_jobs || []).some(function(job) {
-        return (!day || (job.date || '').substring(0, 10) === day) &&
-            matchSearch(job.name || '', q);
+        return recentAffectedJob(job, recent) && matchSearch(job.name || '', q);
     });
+}
+// === Last N hours window ===
+// The window ends at the report's embedded UTC generation instant, never the viewer's clock,
+// and includes both ends. While it is active, times that are missing, malformed or after
+// generation are outside it.
+var DEFAULT_RECENT_HOURS = 24;
+var recentHours = DEFAULT_RECENT_HOURS;
+function eventTime(value) {
+    var iso = finishedISO(value);
+    return iso ? Date.parse(iso) : NaN;
+}
+function reportGeneratedTime() {
+    var value = D.generated_at;
+    return typeof value === 'string' && /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$/.test(value) ? eventTime(value) : NaN;
+}
+function parseRecentHours(value) {
+    var text = String(value == null ? '' : value).trim();
+    var hours = /^\\d+$/.test(text) ? Number(text) : NaN;
+    return Number.isSafeInteger(hours) && hours >= 1 ? hours : null;
+}
+function recentHoursText(hours) {
+    return hours + (hours === 1 ? ' hour' : ' hours');
+}
+// Reads the hours box. An invalid count is reported and the last valid count stays in
+// effect, so an edit in progress never hides every row. The checkbox is named after the
+// count in effect.
+function syncRecentHours(toggle, input) {
+    var hours = parseRecentHours(input.value);
+    if (hours !== null) recentHours = hours;
+    input.setAttribute('aria-invalid', hours === null ? 'true' : 'false');
+    toggle.setAttribute('aria-label', 'Last ' + recentHoursText(recentHours));
+    var error = document.getElementById('filter-recent-error');
+    if (error) error.textContent = hours === null ?
+        'Enter a whole number of hours (1 or more). Using ' + recentHoursText(recentHours) + '.' : '';
+    var unit = document.getElementById('filter-recent-unit');
+    if (unit && hours !== null) unit.textContent = hours === 1 ? 'hour' : 'hours';
+}
+// The active Last N hours window, or null when the filter is off or the report has no
+// generation instant. Status rows are read each time because the report data is not cached.
+function recentWindow() {
+    var toggle = document.getElementById('filter-recent');
+    var input = document.getElementById('filter-recent-hours');
+    if (!toggle || !input) return null;
+    syncRecentHours(toggle, input);
+    var end = reportGeneratedTime();
+    if (!toggle.checked || !Number.isFinite(end)) return null;
+    var runTimes = new Map();
+    Object.keys(D.status_data || {}).forEach(function(version) {
+        var jobs = D.status_data[version];
+        if (!Array.isArray(jobs)) return;
+        jobs.forEach(function(job) {
+            var time = job && job.url ? eventTime(job.finished) : NaN;
+            if (Number.isFinite(time) && !runTimes.has(job.url)) runTimes.set(job.url, time);
+        });
+    });
+    return {start: end - recentHours * 3600000, end: end, runTimes: runTimes};
+}
+function inRecentWindow(time, recent) {
+    return !recent || (Number.isFinite(time) && time >= recent.start && time <= recent.end);
+}
+// A failure association records only the day its run finished; the run's Prow status entry
+// (matched by run URL) has the finish time. Without one, the association's own value is used
+// when it is a full timestamp.
+function recentAffectedJob(job, recent) {
+    if (!recent) return true;
+    var time = job.url && recent.runTimes.has(job.url) ? recent.runTimes.get(job.url) : eventTime(job.date);
+    return inRecentWindow(time, recent);
 }
 function relatedIssues(job, issues) {
     return issues.filter(function(issue) {
@@ -420,7 +492,7 @@ function relatedIssues(job, issues) {
         });
     });
 }
-function failureGroupCounts(issues, day) {
+function failureGroupCounts(issues, recent) {
     var runs = new Set();
     var counts = {groups: issues.length, runs: 0, unidentified: 0, build: 0, test: 0, infrastructure: 0, hasCritical: false};
     issues.forEach(function(issue) {
@@ -428,7 +500,7 @@ function failureGroupCounts(issues, day) {
         counts[type === 'build' || type === 'infrastructure' ? type : 'test']++;
         if ((issue.severity || '').toUpperCase() === 'CRITICAL') counts.hasCritical = true;
         (issue.affected_jobs || []).forEach(function(job) {
-            if (day && (job.date || '').substring(0, 10) !== day) return;
+            if (!recentAffectedJob(job, recent)) return;
             if (job.url) runs.add(job.url);
             else counts.unidentified++;
         });
@@ -481,13 +553,12 @@ function prStatusSummary(pr) {
         (!pr.analysis || (Array.isArray(pr.analysis.issues) && !pr.analysis.issues.length)) ? '' :
         ' \\u2014 All PR jobs: ' + tocStatusSummary(pr.status);
 }
-function periodicTocStatus(version, query, day) {
+function periodicTocStatus(version, query, recent) {
     var jobs = (D.status_data || {})[version];
     if (!Array.isArray(jobs)) return null;
     var issues = ((D.releases_data || {})[version] || {}).issues || [];
     jobs = jobs.filter(function(job) {
-        var date = finishedISO(job.finished);
-        return (!day || date.substring(0, 10) === day) &&
+        return inRecentWindow(eventTime(job.finished), recent) &&
             (matchSearch(job.job || '', query) ||
             relatedIssues(job, issues).some(function(issue) { return matchIssueText(issue, query); }));
     });
@@ -682,6 +753,7 @@ function renderAffectedJobs(parent, jobs) {
         var li = document.createElement('li');
         var dateSpan = h('span', 'job-date', '[' + (job.date || '') + ']');
         li.setAttribute('data-date', (job.date || '').substring(0, 10));
+        li.reportAffectedJob = job;
         li.appendChild(dateSpan); li.appendChild(document.createTextNode(' '));
         if (job.url) { li.appendChild(makeLink(job.url, job.name || '', '', '_blank')); }
         else { li.appendChild(document.createTextNode(job.name || '')); }
@@ -894,6 +966,34 @@ function renderOverview(parent) {
     parent.appendChild(prCard);
 }
 
+// === Last N hours control ===
+function renderRecentFilter() {
+    var generated = reportGeneratedTime();
+    var available = Number.isFinite(generated);
+    var tip = available ? 'Shows periodic jobs and failures whose runs finished within the chosen number of hours up to when this report was generated (' +
+        new Date(generated).toISOString().replace('T', ' ').substring(0, 19) + ' UTC). Counts back from report generation, not from when you view the report.' :
+        'Unavailable: this report does not record when it was generated.';
+    var group = setAttr(h('span', 'filter-toggle recent-filter'), {title: tip});
+    var toggle = document.createElement('input');
+    toggle.type = 'checkbox'; toggle.id = 'filter-recent'; toggle.disabled = !available;
+    setAttr(toggle, {'aria-label': 'Last ' + recentHoursText(DEFAULT_RECENT_HOURS),
+        'aria-describedby': 'filter-recent-help', title: tip});
+    var label = setAttr(h('label', '', 'Last'), {'for': 'filter-recent'});
+    label.id = 'filter-recent-label';
+    var hours = document.createElement('input');
+    hours.type = 'number'; hours.id = 'filter-recent-hours'; hours.value = String(DEFAULT_RECENT_HOURS); hours.disabled = !available;
+    setAttr(hours, {min: 1, step: 1, inputmode: 'numeric', 'aria-label': 'Hours to look back from report generation',
+        'aria-describedby': 'filter-recent-help filter-recent-error', 'aria-invalid': 'false', title: tip});
+    var unit = h('span', '', 'hours');
+    unit.id = 'filter-recent-unit';
+    var help = h('span', 'sr-only', tip);
+    help.id = 'filter-recent-help';
+    var error = setAttr(h('span', 'filter-error'), {'aria-live': 'polite'});
+    error.id = 'filter-recent-error';
+    [toggle, label, hours, unit, help, error].forEach(function(el) { group.appendChild(el); });
+    return {group: group, toggle: toggle, hours: hours};
+}
+
 // === Periodics tab ===
 function renderPeriodics(parent) {
     var rd = D.releases_data || {};
@@ -904,10 +1004,8 @@ function renderPeriodics(parent) {
     var toc = h('div', 'toc');
     var tocHeader = h('div', 'toc-header');
     tocHeader.appendChild(h('h3', '', 'Table of Contents'));
-    var todayLabel = document.createElement('label'); todayLabel.className = 'filter-toggle';
-    var todayCb = document.createElement('input'); todayCb.type = 'checkbox'; todayCb.id = 'filter-today';
-    todayLabel.appendChild(todayCb); todayLabel.appendChild(document.createTextNode(' Today only'));
-    tocHeader.appendChild(todayLabel);
+    var recentControl = renderRecentFilter();
+    tocHeader.appendChild(recentControl.group);
     var sbsLabel = document.createElement('label'); sbsLabel.className = 'filter-toggle';
     var sbsCb = document.createElement('input'); sbsCb.type = 'checkbox'; sbsCb.id = 'toggle-side-by-side';
     sbsLabel.appendChild(sbsCb); sbsLabel.appendChild(document.createTextNode(' Side by side'));
@@ -939,9 +1037,94 @@ function renderPeriodics(parent) {
     versions.forEach(function(ver) {
         renderReleaseSection(parent, ver, rd[ver], sd[ver], jim);
     });
+    renderHiddenJobsToggle(tocHeader);
     // Event handlers
-    todayCb.addEventListener('change', applyReportFilter);
+    recentControl.toggle.addEventListener('change', applyReportFilter);
+    recentControl.hours.addEventListener('input', applyReportFilter);
+    recentControl.hours.addEventListener('change', applyReportFilter);
     sbsCb.addEventListener('change', function() { toggleSideBySide(this.checked); });
+}
+
+function jobStatusBadge(status) {
+    var st = String(status || 'unknown');
+    var stBadge = h('span', 'severity-badge', '');
+    if (st === 'success') { stBadge.className = 'severity-badge severity-low'; stBadge.style.background = '#d4edda'; stBadge.style.color = '#155724'; stBadge.textContent = 'PASS'; }
+    else if (st === 'failure') { stBadge.className = 'severity-badge severity-high'; stBadge.textContent = 'FAIL'; }
+    else if (st === 'pending') { stBadge.className = 'severity-badge'; stBadge.style.background = '#cce5ff'; stBadge.style.color = '#004085'; stBadge.textContent = 'RUNNING'; }
+    else { stBadge.className = 'severity-badge'; stBadge.style.background = '#e2e3e5'; stBadge.style.color = '#383d41'; stBadge.textContent = st.toUpperCase(); }
+    return stBadge;
+}
+function jobNameCell(job) {
+    var td = document.createElement('td');
+    if (job.url) { td.appendChild(makeLink(job.url, job.job || '', '', '_blank')); }
+    else { td.textContent = job.job || ''; }
+    return td;
+}
+function finishedCell(job) {
+    return setAttr(h('td', '', fmtEpoch(job.finished)), {'data-sort-value': finishedISO(job.finished)});
+}
+
+// === Hidden jobs ===
+// Jobs the component's CI doctor does not analyze (hidden_jobs.py) are listed per release in
+// their own table, shown only while "Show hidden jobs" is checked. They are not in
+// status_data, so job counts, pass rates, filters and health badges never include them.
+function hiddenJobs(version) {
+    var jobs = (D.hidden_data || {})[version];
+    return Array.isArray(jobs) ? jobs.filter(function(job) { return job && typeof job === 'object'; }) : [];
+}
+function hiddenJobsText(count) {
+    return count + ' not analyzed';
+}
+function renderHiddenJobs(parent, version) {
+    var jobs = hiddenJobs(version);
+    if (!jobs.length) return;
+    var panel = h('div', 'hidden-jobs-panel');
+    panel.id = 'hidden-jobs-' + version;
+    panel.style.display = 'none';
+    var heading = h('h3', '', 'Hidden Jobs \\u2014 ' + hiddenJobsText(jobs.length));
+    heading.id = 'hidden-jobs-heading-' + version;
+    panel.appendChild(heading);
+    var table = setAttr(h('table', 'data-table'), {'data-default-sort': '2,asc', 'aria-labelledby': heading.id});
+    var thead = document.createElement('thead');
+    var thRow = document.createElement('tr');
+    ['Status', 'Job Name', 'Finished', 'Reason Analysis Was Skipped'].forEach(function(t) {
+        thRow.appendChild(setAttr(h('th', '', t), {scope: 'col'}));
+    });
+    thead.appendChild(thRow); table.appendChild(thead);
+    var tbody = document.createElement('tbody');
+    jobs.forEach(function(job) {
+        var tr = h('tr', 'hidden-job-row');
+        tr.appendChild(h('td', '', jobStatusBadge(job.status)));
+        tr.appendChild(jobNameCell(job));
+        tr.appendChild(finishedCell(job));
+        tr.appendChild(h('td', '', String(job.reason || '')));
+        tbody.appendChild(tr);
+    });
+    table.appendChild(tbody); panel.appendChild(table);
+    parent.appendChild(panel);
+}
+// The checkbox only shows or hides the hidden job tables; it never re-runs the filters.
+function showHiddenJobs(on) {
+    document.querySelectorAll('#tab-periodics .hidden-jobs-panel').forEach(function(panel) {
+        panel.style.display = on ? '' : 'none';
+    });
+}
+function renderHiddenJobsToggle(parent) {
+    var panels = Array.from(document.querySelectorAll('#tab-periodics .hidden-jobs-panel'));
+    var count = document.querySelectorAll('#tab-periodics .hidden-job-row').length;
+    if (!count) return;
+    var group = h('span');
+    var label = h('label', 'filter-toggle');
+    var toggle = document.createElement('input');
+    toggle.type = 'checkbox'; toggle.id = 'toggle-hidden-jobs'; toggle.checked = false;
+    setAttr(toggle, {'aria-controls': panels.map(function(panel) { return panel.id; }).join(' '),
+        'aria-describedby': 'hidden-job-count'});
+    label.appendChild(toggle); label.appendChild(document.createTextNode(' Show hidden jobs'));
+    var countEl = h('span', 'hidden-job-count', '(' + hiddenJobsText(count) + ')');
+    countEl.id = 'hidden-job-count';
+    group.appendChild(label); group.appendChild(countEl);
+    parent.appendChild(group);
+    toggle.addEventListener('change', function() { showHiddenJobs(this.checked); });
 }
 
 function renderReleaseSection(parent, version, rdata, status, jim) {
@@ -953,6 +1136,7 @@ function renderReleaseSection(parent, version, rdata, status, jim) {
         hdr.appendChild(h('span', 'badge badge-nodata', 'no data'));
         sec.appendChild(hdr);
         sec.appendChild(h('p', '', 'Analysis failed to produce results.'));
+        renderHiddenJobs(sec, version);
         parent.appendChild(sec); return;
     }
     if (rdata.collection_error) {
@@ -1007,18 +1191,9 @@ function renderReleaseSection(parent, version, rdata, status, jim) {
             var tr = h('tr', 'job-row');
             tr.reportJob = sj;
             tr.reportIssues = relatedIssues(sj, rdata.issues || []);
-            var st = sj.status || 'unknown';
-            var stBadge = h('span', 'severity-badge', '');
-            if (st === 'success') { stBadge.className = 'severity-badge severity-low'; stBadge.style.background = '#d4edda'; stBadge.style.color = '#155724'; stBadge.textContent = 'PASS'; }
-            else if (st === 'failure') { stBadge.className = 'severity-badge severity-high'; stBadge.textContent = 'FAIL'; }
-            else if (st === 'pending') { stBadge.className = 'severity-badge'; stBadge.style.background = '#cce5ff'; stBadge.style.color = '#004085'; stBadge.textContent = 'RUNNING'; }
-            else { stBadge.className = 'severity-badge'; stBadge.style.background = '#e2e3e5'; stBadge.style.color = '#383d41'; stBadge.textContent = st.toUpperCase(); }
-            tr.appendChild(h('td', '', stBadge));
-            var nameTd = document.createElement('td');
-            if (sj.url) { nameTd.appendChild(makeLink(sj.url, sj.job || '', '', '_blank')); }
-            else { nameTd.textContent = sj.job || ''; }
-            tr.appendChild(nameTd);
-            tr.appendChild(setAttr(h('td', '', fmtEpoch(sj.finished)), {'data-sort-value': finishedISO(sj.finished)}));
+            tr.appendChild(h('td', '', jobStatusBadge(sj.status)));
+            tr.appendChild(jobNameCell(sj));
+            tr.appendChild(finishedCell(sj));
             tr.appendChild(setAttr(h('td', '', fmtDuration(sj.duration)), {'data-sort-value': knownDurationSeconds(sj.duration)}));
             // Issues cross-reference
             var issTd = document.createElement('td'); issTd.style.fontSize = '0.85em';
@@ -1050,6 +1225,7 @@ function renderReleaseSection(parent, version, rdata, status, jim) {
         panels.appendChild(faDet);
     }
     sec.appendChild(panels);
+    renderHiddenJobs(sec, version);
     parent.appendChild(sec);
 }
 
@@ -1306,16 +1482,16 @@ document.querySelectorAll('.tab-btn').forEach(function(btn) {
 });
 
 // === Filtered periodic summaries ===
-function updatePeriodicSummaries(day) {
+function updatePeriodicSummaries(recent) {
     document.querySelectorAll('#tab-periodics .release-section').forEach(function(sec) {
         var id = sec.id.replace('release-', '');
         var rows = sec.querySelectorAll('.issue-row');
         var issues = Array.from(rows).filter(function(row) { return row.style.display !== 'none'; })
             .map(function(row) { return row.reportIssue; });
-        var counts = failureGroupCounts(issues, day);
+        var counts = failureGroupCounts(issues, recent);
         var summary = failureGroupSummary(counts);
         var tocEl = document.querySelector('.toc-counts[data-release="' + id + '"]');
-        var stats = periodicTocStatus(id, appliedFilter.query, day);
+        var stats = periodicTocStatus(id, appliedFilter.query, recent);
         if (tocEl) tocEl.textContent = tocAnalysisSummary((D.releases_data || {})[id], counts, stats);
         var statusEl = document.querySelector('.toc-status[data-release="' + id + '"]');
         if (statusEl) statusEl.textContent = ' \\u2014 ' + tocStatusSummary(stats);
@@ -1490,7 +1666,7 @@ document.querySelectorAll('.data-table').forEach(function(table) {
     window.addEventListener('hashchange', openAnchor);
 })();
 
-// === Text and Today-only filters ===
+// === Text and Last N hours filters ===
 function regexWorker() {
     self.onmessage = function(event) {
         try {
@@ -1575,15 +1751,14 @@ function renderAppliedFilter() {
     var countEl = document.getElementById('filter-count');
     if (!input || !countEl) return;
     var query = appliedFilter.query;
-    var todayToggle = document.getElementById('filter-today');
-    var day = todayToggle && todayToggle.checked ? new Date().toISOString().substring(0, 10) : null;
+    var recent = recentWindow();
     document.querySelectorAll('.issue-row').forEach(function(row) {
         var issue = row.reportIssue;
-        var issueDay = row.closest('#tab-periodics') ? day : null;
-        row.reportEligible = !issueDay || (issue.affected_jobs || []).some(function(job) {
-            return (job.date || '').substring(0, 10) === issueDay;
+        var issueRecent = row.closest('#tab-periodics') ? recent : null;
+        row.reportEligible = !issueRecent || (issue.affected_jobs || []).some(function(job) {
+            return recentAffectedJob(job, issueRecent);
         });
-        var visible = row.reportEligible && matchIssue(issue, query, issueDay);
+        var visible = row.reportEligible && matchIssue(issue, query, issueRecent);
         row.style.display = visible ? '' : 'none';
         var detail = row.nextElementSibling;
         if (detail && detail.classList.contains('detail-row')) {
@@ -1593,16 +1768,15 @@ function renderAppliedFilter() {
     });
     document.querySelectorAll('#tab-periodics .job-row').forEach(function(row) {
         var job = row.reportJob;
-        var finishedDate = finishedISO(job.finished);
-        row.reportEligible = !day || finishedDate.substring(0, 10) === day;
+        row.reportEligible = inRecentWindow(eventTime(job.finished), recent);
         var matches = matchSearch(job.job || '', query) ||
             row.reportIssues.some(function(issue) { return matchIssueText(issue, query); });
         row.style.display = row.reportEligible && matches ? '' : 'none';
     });
     document.querySelectorAll('#tab-periodics .detail-row li[data-date]').forEach(function(item) {
-        item.style.display = !day || item.getAttribute('data-date') === day ? '' : 'none';
+        item.style.display = recentAffectedJob(item.reportAffectedJob, recent) ? '' : 'none';
     });
-    updatePeriodicSummaries(day);
+    updatePeriodicSummaries(recent);
     updatePRSummaries();
     var active = document.querySelector('.tab-content.active');
     countEl.textContent = '';
@@ -1701,7 +1875,7 @@ def discover_files(workdir, releases):
     bugs_dir = os.path.join(workdir, "bugs")
 
     for version in releases:
-        entry = {"summary": None, "bugs": None, "jobs": None, "status": None, "error": None}
+        entry = {"summary": None, "bugs": None, "jobs": None, "status": None, "hidden": None, "error": None}
         path = os.path.join(jobs_dir, f"release-{version}-summary.json")
         if os.path.exists(path):
             entry["summary"] = path
@@ -1714,6 +1888,9 @@ def discover_files(workdir, releases):
         path = os.path.join(jobs_dir, f"release-{version}-status.json")
         if os.path.exists(path):
             entry["status"] = path
+        path = os.path.join(jobs_dir, f"release-{version}-hidden.json")
+        if os.path.exists(path):
+            entry["hidden"] = path
         path = os.path.join(jobs_dir, f"release-{version}-error.txt")
         if os.path.exists(path):
             with open(path) as f:
@@ -2304,9 +2481,13 @@ def _read_commit_info():
     return info
 
 
-def generate_html(component_title, releases_data, all_bug_candidates, pr_data, pr_status, timestamp, pr_error=None, bugs_tab_data=None, images_tab_data=None, index_data=None, jira_cfg=None, status_data=None, diagnostics_text=None, bug_decisions=None, commit_version="unknown", commit_subject="", commit_date=""):
-    date_str = timestamp.strftime("%Y-%m-%d")
-    time_str = timestamp.strftime("%Y-%m-%d %H:%M:%S")
+def generate_html(component_title, releases_data, all_bug_candidates, pr_data, pr_status, timestamp, pr_error=None, bugs_tab_data=None, images_tab_data=None, index_data=None, jira_cfg=None, status_data=None, diagnostics_text=None, bug_decisions=None, commit_version="unknown", commit_subject="", commit_date="", hidden_data=None):
+    # The report states its generation time in UTC, and the Last N hours filter counts back
+    # from that instant (generated_at). A naive timestamp is already UTC.
+    generated = (timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    date_str = generated.strftime("%Y-%m-%d")
+    time_str = generated.strftime("%Y-%m-%d %H:%M:%S")
+    generated_at = generated.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     # --- Pre-compute bug matches and metrics for JSON data model ---
     for _ver, _rd in releases_data.items():
@@ -2347,6 +2528,7 @@ def generate_html(component_title, releases_data, all_bug_candidates, pr_data, p
     report_data = {
         "component_title": component_title,
         "timestamp": time_str,
+        "generated_at": generated_at,
         "commit_version": commit_version,
         "commit_subject": commit_subject,
         "commit_date": commit_date,
@@ -2360,6 +2542,7 @@ def generate_html(component_title, releases_data, all_bug_candidates, pr_data, p
         "index_data": index_data,
         "jira_cfg": jira_cfg,
         "status_data": status_data,
+        "hidden_data": hidden_data or {},
         "diagnostics_text": diagnostics_text,
         "has_chartjs": bool(_CHARTJS_SRC),
     }
@@ -2497,6 +2680,22 @@ def main():
 
     files = discover_files(workdir, releases)
 
+    # Jobs the component hides (hidden_jobs.py): listed in the report on
+    # request, never part of status_data or its counts. They come from
+    # prepare, not analysis, so a release whose only failures are hidden has
+    # no summary but still has jobs to list.
+    hidden_data = {}
+    for version in releases:
+        hidden = load_json(files["releases"][version].get("hidden"))
+        if isinstance(hidden, list) and hidden:
+            hidden_data[version] = hidden
+    # Hidden job records are JSON objects; other entries are not counted.
+    hidden_counts = {version: sum(1 for job in jobs if isinstance(job, dict))
+                     for version, jobs in hidden_data.items()}
+
+    def _hidden_jobs_text(count):
+        return f"{count} hidden {'job' if count == 1 else 'jobs'}"
+
     # Report discovery
     print("Files discovered:")
     found_any = False
@@ -2509,6 +2708,9 @@ def main():
         else:
             parts.append("summary MISSING")
         parts.append("bug mapping found" if entry["bugs"] else "no bug mapping")
+        if hidden_counts.get(version):
+            parts.append(_hidden_jobs_text(hidden_counts[version]))
+            found_any = True
         print(f"  Release {version}: {', '.join(parts)}")
 
     pr_entry = files["prs"]
@@ -2658,7 +2860,7 @@ def main():
     # Generate HTML
     timestamp = datetime.now(timezone.utc)
     commit_info = _read_commit_info()
-    html_content = generate_html(component_title, releases_data, all_bug_candidates, pr_data, pr_status, timestamp, pr_error, bugs_tab_data, images_tab_data, index_data, COMPONENT_JIRA_CREATE.get(component), status_data=status_data, diagnostics_text=diagnostics_text, bug_decisions=bug_decisions, commit_version=commit_info["sha"], commit_subject=commit_info["subject"], commit_date=commit_info["date"])
+    html_content = generate_html(component_title, releases_data, all_bug_candidates, pr_data, pr_status, timestamp, pr_error, bugs_tab_data, images_tab_data, index_data, COMPONENT_JIRA_CREATE.get(component), status_data=status_data, diagnostics_text=diagnostics_text, bug_decisions=bug_decisions, commit_version=commit_info["sha"], commit_subject=commit_info["subject"], commit_date=commit_info["date"], hidden_data=hidden_data)
 
     output_path = os.path.join(workdir, f"report-{component}-ci-doctor.html")
     with open(output_path, "w", encoding="utf-8") as f:
@@ -2679,6 +2881,8 @@ def main():
                 passed = sum(1 for j in status if j.get("status") == "success")
                 rate = round(passed / total * 100) if total > 0 else 0
                 extra = f" ({passed}/{total} passed, {rate}% pass rate)"
+            if hidden_counts.get(version):
+                extra += f"; {_hidden_jobs_text(hidden_counts[version])} not analyzed"
             print(f"    Release {version}: {len(rdata.get('issues', []))} "
                   f"{'failure' if len(rdata.get('issues', [])) == 1 else 'failures'} "
                   f"({rdata['total_failed']} producer job/entry associations){extra}")

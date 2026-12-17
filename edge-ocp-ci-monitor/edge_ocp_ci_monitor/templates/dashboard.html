@@ -135,17 +135,16 @@
   </div>
   {% for view in stream_views %}
   {% set stream = view.stream %}
-  {% set latest = stream.latest_payload %}
   {% set blocking_count = stream.total_blocking_edge_failures %}
   {% set informing_count = stream.total_informing_edge_failures %}
   <div class="health-row">
     <div class="health-version">{{ stream.version }}</div>
-    <div class="health-status {% if not latest %}unavailable{% elif blocking_count > 0 %}critical clickable{% elif informing_count > 0 %}warning clickable{% else %}healthy{% endif %}"
-         {% if blocking_count > 0 or informing_count > 0 %}role="button" tabindex="0" onkeydown="if(event.target===this && (event.key==='Enter'||event.key===' ')){event.preventDefault();this.click();}" onclick="jumpToFailures('{{ stream.version }}')" title="View all edge failures for {{ stream.version }}"{% endif %}>
-      {% if not latest %}Unavailable{% elif blocking_count > 0 %}Critical{% elif informing_count > 0 %}Warning{% else %}Healthy{% endif %}
+    <div class="health-status {{ view.status }}{% if blocking_count > 0 or informing_count > 0 %} clickable{% endif %}"
+         {% if blocking_count > 0 or informing_count > 0 %}role="button" tabindex="0" onkeydown="if(event.target===this && (event.key==='Enter'||event.key===' ')){event.preventDefault();this.click();}" onclick="jumpToFailures('{{ stream.version }}')" title="View all edge failures for {{ stream.version }}"{% elif view.unavailable_count %}title="Job results unavailable for {{ view.unavailable_count }} of {{ stream.payloads | length }} payload{{ 's' if stream.payloads | length != 1 else '' }}"{% endif %}>
+      {{ view.status | capitalize }}
     </div>
     <div class="health-counts">
-      {% if latest %}
+      {% if view.status != 'unavailable' %}
       {% if blocking_count > 0 %}
       <a href="#section-edge-failures" class="health-count red clickable" role="button" tabindex="0" onkeydown="if(event.target===this && (event.key==='Enter'||event.key===' ')){event.preventDefault();this.click();}" onclick="event.preventDefault();jumpToFailures('{{ stream.version }}','blocking')" title="View blocking failures for {{ stream.version }}">{{ blocking_count }}</a>
       {% else %}
@@ -170,10 +169,12 @@
       {% endif %}
     </div>
     <div class="health-trend">
-      {% if not latest %}
-      <span class="meta" title="No terminal payload data">&mdash;</span>
+      {% if view.status == 'unavailable' %}
+      <span class="meta" title="No job results collected">&mdash;</span>
       {% elif blocking_count == 0 and informing_count == 0 %}
-      <span class="trend-indicator stable" title="No failures">&#9644;</span>
+      <span class="trend-indicator stable" title="{{ 'No failures in collected job results' if view.unavailable_count else 'No failures' }}">&#9644;</span>
+      {% elif not view.trend_comparable %}
+      <span class="meta" title="Trend needs collected job results in both recent and older payloads">insufficient data</span>
       {% elif view.trend_signal < 2 %}
       <span class="trend-indicator stable" title="Not enough recent failures to establish a trend">&#9644; stable</span>
       {% elif view.recent_fails > view.older_fails %}
@@ -189,7 +190,7 @@
       {% set b_fails = payload.blocking_edge_failures %}
       {% set i_fails = payload.informing_edge_failures %}
       <a href="{{ payload.url }}" target="_blank"
-         class="timeline-dot {% if b_fails %}edge-critical{% elif i_fails %}edge-warning{% elif payload.status.value == 'Rejected' %}rejected-noedge{% else %}edge-healthy{% endif %}"
+         class="timeline-dot {% if b_fails %}edge-critical{% elif i_fails %}edge-warning{% elif not payload.job_data_available %}edge-unavailable{% elif payload.status.value == 'Rejected' %}rejected-noedge{% else %}edge-healthy{% endif %}"
          title="{{ payload.tag }}">
         <span class="tooltip">
           {% include '_payload_tooltip.html' %}
@@ -206,6 +207,7 @@
       <span><span style="color:var(--yellow)">&#9679;</span> informing failures</span>
       <span><span style="color:var(--red)">&#9679;</span> blocking failures</span>
       <span><span style="color:var(--text-muted)">&#9679;</span> non-edge rejection</span>
+      {% if stream_views | sum(attribute='unavailable_count') %}<span><span style="color:var(--text-muted)">&#9675;</span> job results unavailable</span>{% endif %}
     </span>
     <span class="health-legend-note">across last {{ report.streams[0].payloads | length if report.streams else 6 }} payloads per stream</span>
   </div>
@@ -228,10 +230,15 @@
 <div class="findings-summary">
 
 
+  {% if payload_coverage_note %}
+  <div class="warning-banner" role="status">{{ payload_coverage_note }}</div>
+  {% endif %}
   {% if ns.total_failures == 0 and ns.regression_count == 0 and ns.component_regression_count == 0 and not retried_successes %}
+  {% if not payload_data_incomplete %}
   <div class="fs-healthy-banner">
     All edge jobs are passing across all monitored payloads. No Sippy job health or component findings detected.
   </div>
+  {% endif %}
   {% else %}
 
   {# Situation bar: compact horizontal summary with real context #}

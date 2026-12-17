@@ -4,24 +4,24 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urlparse
 
-from payload_monitor.collectors.component_readiness import (
-    CR_API_URL,
-    STATUS_REGRESSION,
-    _test_detail_url,
-)
-from payload_monitor.collectors.http import create_session
-from payload_monitor.config import CR_VIEW_PATTERNS
-from payload_monitor.models import ComponentRegression
+from .collectors.http import create_session
+from .config import CR_VIEW_PATTERNS
+from .models import ComponentRegression
+
+BASE_URL = "https://sippy.dptools.openshift.org"
+CR_API_URL = f"{BASE_URL}/api/component_readiness"
+STATUS_REGRESSION = -400
 
 logger = logging.getLogger(__name__)
 _session = create_session()
 
-# Component Readiness coverage from Sippy
+# Expected Component Readiness comparisons in Sippy. A view is unavailable until published.
 # https://sippy.dptools.openshift.org/api/component_readiness/views
 _RELEASE_GROUPS = (
     (("4.18", "4.19", "4.20", "4.21"), ("SNO",)),
-    (("4.22", "4.23", "5.0", "5.1"), ("SNO", "TNA", "TNF")),
+    (("4.22", "4.23", "5.0", "5.1", "5.2"), ("SNO", "TNA", "TNF")),
 )
 
 CR_VIEWS = [
@@ -34,6 +34,21 @@ CR_VIEWS = [
     for version in versions
     for topology in topologies
 ]
+
+
+def _test_detail_url(view: str, test_id: str, links: dict) -> str:
+    """Build the Sippy UI URL for a component readiness test detail.
+
+    The API returns an 'test_details' link pointing to the API endpoint.
+    We convert it to the UI page URL instead.
+    """
+    api_url = links.get("test_details", "")
+    if api_url:
+        parsed = urlparse(api_url)
+        return f"{BASE_URL}/sippy-ng/component_readiness/test_details?{parsed.query}"
+    if test_id:
+        return f"{BASE_URL}/sippy-ng/component_readiness/test_details?view={view}&testId={test_id}"
+    return ""
 
 
 def fetch_component_regressions(version: str, view: str, comparison: str) -> list[ComponentRegression]:

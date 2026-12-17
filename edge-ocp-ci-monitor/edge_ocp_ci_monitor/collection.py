@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -11,30 +12,31 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from payload_monitor.__main__ import (
-    _collect_jobs_by_type,
-    _emit_job_section,
-    _setup_logging,
-    _write_sippy_summary,
-)
-from payload_monitor.analyzer import (
+from . import component_readiness, prow
+from .analyzer import (
     _correlate_cross_topology,
     _find_escalation_risks,
     _find_recurring_failures,
 )
-from payload_monitor.collectors import sippy, timing
-from payload_monitor.collectors.release_controller import (
+from .collectors import sippy, timing
+from .collectors.release_controller import (
     collect as collect_payloads,
 )
-from payload_monitor.collectors.release_controller import (
+from .collectors.release_controller import (
     configured_stream_names,
+    coverage_gaps,
     version_from_stream,
 )
-from payload_monitor.config import Config
-from payload_monitor.job_health import priority_sippy_findings, sippy_findings
-from payload_monitor.models import JobResult, JobType, MonitorReport, Regression
-
-from . import component_readiness, prow
+from .config import Config
+from .job_health import collect_jobs_by_type, priority_sippy_findings, sippy_findings
+from .models import (
+    JobResult,
+    JobType,
+    MonitorReport,
+    Regression,
+    StreamReport,
+    sort_versions,
+)
 from .report import generate_html, generate_json, patch_analysis_html
 from .security import protect_logs, redact_data
 
@@ -43,6 +45,70 @@ from .security import protect_logs, redact_data
 class MonitorOutput:
     report: MonitorReport | None
     html_path: Path
+
+
+def _setup_logging(verbose: bool) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)-5s %(name)s — %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+
+def _emit_job_section(label: str, jobs: list[dict]) -> None:
+    """Print a labeled section of pipe-delimited job entries to stdout."""
+    if not jobs:
+        return
+    print(f"{label}_JOBS_START")
+    for j in jobs:
+        prev = ";".join(j.get("previous_attempt_urls", []))
+        print(f"{label}|{j['name']}|{j['prow_url']}|{j['topology']}|{j['version']}|{j['payload_tag']}|{prev}")
+    print(f"{label}_JOBS_END")
+
+
+def _emit_unavailable_section(report: MonitorReport) -> None:
+    """Print releases and payloads without job results; nothing when complete.
+
+    An empty payload tag means no payload data was collected for the release.
+    """
+    lines = []
+    for stream in report.streams:
+        if not stream.payloads:
+            lines.append(f"UNAVAILABLE|{stream.version}|")
+        lines.extend(f"UNAVAILABLE|{stream.version}|{p.tag}" for p in stream.unavailable_payloads)
+    if not lines:
+        return
+    print("UNAVAILABLE_PAYLOADS_START")
+    for line in lines:
+        print(line)
+    print("UNAVAILABLE_PAYLOADS_END")
+
+
+def _record_coverage_gaps(stream_reports: list[StreamReport], data_errors: list[str]) -> list[str]:
+    """Report missing Release Controller data instead of letting it read as healthy."""
+    gaps = coverage_gaps(stream_reports)
+    for gap in gaps:
+        logging.getLogger(__name__).warning("Release Controller: %s", gap)
+        data_errors.append(f"Release Controller: {gap}")
+    return gaps
+
+
+def _write_sippy_summary(
+    html_path: Path, versions: list[str], results: dict[str, list[Regression]],
+) -> None:
+    """Write compact per-release counts for Slack; null means unavailable.
+
+    Count every distinct job with a >50% relative drop and at least 3 runs,
+    independently of the dashboard's five-job limit and payload failures.
+    """
+    counts = {
+        version: len({r.test_name for r in results[version]
+                      if r.current_runs >= 3 and r.severe_drop})
+        if version in results else None
+        for version in sort_versions(set(versions))
+    }
+    html_path.with_suffix(".sippy-summary.json").write_text(json.dumps(counts, indent=2))
 
 
 def _latest_sippy_failure(finding: Regression) -> int:
@@ -136,13 +202,9 @@ def collect_report(
         except Exception as e:
             logger.exception("Release Controller collection failed")
             data_errors.append(f"Release Controller: {e}")
-            stream_reports = []
+            stream_reports = [StreamReport(stream=s, version=version_from_stream(s)) for s in stream_names]
 
-        empty_streams = [s.version for s in stream_reports if not s.payloads]
-        if empty_streams:
-            message = f"No terminal payload data for {', '.join(empty_streams)}"
-            logger.warning("%s", message)
-            data_errors.append(f"Release Controller: {message}")
+        coverage_incomplete = bool(_record_coverage_gaps(stream_reports, data_errors))
 
         if not skip_sippy:
             try:
@@ -248,11 +310,14 @@ def collect_report(
     total_edge_failures = sum(s.total_edge_failures for s in report.streams)
     total_regressions = sum(len(s.regressions) for s in report.streams)
     logger.info(f"Done. {total_edge_failures} edge failures, {total_regressions} regressions")
+    if coverage_incomplete:
+        logger.warning("Payload coverage incomplete: failure counts include only collected job results")
     logger.info(f"Report: {html_path.resolve()}")
 
     # Print job summaries to stdout for skill consumption
-    _emit_job_section("BLOCKING", _collect_jobs_by_type(report, JobType.BLOCKING))
-    _emit_job_section("INFORMING", _collect_jobs_by_type(report, JobType.INFORMING))
+    _emit_job_section("BLOCKING", collect_jobs_by_type(report, JobType.BLOCKING))
+    _emit_job_section("INFORMING", collect_jobs_by_type(report, JobType.INFORMING))
+    _emit_unavailable_section(report)
 
     return MonitorOutput(report, html_path)
 

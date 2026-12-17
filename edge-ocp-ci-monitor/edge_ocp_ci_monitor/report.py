@@ -1,7 +1,8 @@
-"""Chai rendering and in-memory merging over the unchanged payload report model."""
+"""Render dashboard HTML and export report data."""
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -10,9 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader
-from payload_monitor.job_health import sippy_findings
-from payload_monitor.models import JobType, MonitorReport
-from payload_monitor.report import generator as payload_report
+from markupsafe import escape
 
 from .analysis import build_targets
 from .analysis_cards import (
@@ -24,20 +23,32 @@ from .analysis_cards import (
     remove_jira_draft_links,
 )
 from .jira import AGENT_ISSUE_LABEL, suggested_bugs
+from .job_health import sippy_findings
+from .models import AttemptAnalysis, DeepAnalysis, JobType, MonitorReport
+from .report_context import _build_template_context
 from .security import protect_logs, redact_data
 
 logger = logging.getLogger(__name__)
 
+TEMPLATES_DIR = Path(__file__).parent / "templates"
+
+
+def _js_attr(value):
+    """Escape a value for use inside an HTML-attribute JavaScript context.
+
+    Produces a JSON-quoted string (JS-safe) with double quotes HTML-escaped
+    to &quot; so it nests safely inside onclick="..." attributes.
+    """
+    return escape(json.dumps(str(value)))
+
+
 _JINJA_ENV = Environment(
-    loader=FileSystemLoader([
-        str(Path(__file__).parent / "templates"),
-        str(payload_report.TEMPLATES_DIR),
-    ]),
+    loader=FileSystemLoader(str(TEMPLATES_DIR)),
     autoescape=True,
     # A checkpoint can run long after the Python renderer was loaded.
     auto_reload=False,
 )
-_JINJA_ENV.filters["js_attr"] = payload_report._js_attr
+_JINJA_ENV.filters["js_attr"] = _js_attr
 _JINJA_ENV.filters["safe_attempts"] = _safe_attempt_analyses
 _JINJA_ENV.filters["jira_links"] = _jira_links
 
@@ -64,9 +75,7 @@ def generate_html(
 ) -> str:
     """Render Chai's template overrides with the existing dashboard data and assets."""
     report = redact_data(report, os.environ.get("CHAI_MCP_TOKEN", "").strip())
-    context = payload_report._build_template_context(report)
-    context["payload_data_available"] = any(stream.payloads for stream in report.streams)
-    context["payload_data_incomplete"] = not report.streams or any(not stream.payloads for stream in report.streams)
+    context = _build_template_context(report)
     context["component_readiness_incomplete"] = any(
         error.startswith("Component Readiness:") for error in report.data_errors
     )
@@ -93,13 +102,12 @@ def generate_html(
         "by_prow_url": prow_status,
         "by_sippy_job": {finding.analysis_key: bool(finding.deep_analysis) for finding in context["priority_sippy"]},
     }
-    templates = Path(__file__).parent / "templates"
     context.update(
         css="\n".join(path.read_text() for path in (
-            payload_report.TEMPLATES_DIR / "styles.css", templates / "jira_drafts.css", templates / "dashboard.css",
+            TEMPLATES_DIR / "styles.css", TEMPLATES_DIR / "jira_drafts.css", TEMPLATES_DIR / "dashboard.css",
         )),
         js="\n".join(path.read_text() for path in (
-            payload_report.TEMPLATES_DIR / "scripts.js", templates / "jira_drafts.js", templates / "dashboard.js",
+            TEMPLATES_DIR / "scripts.js", TEMPLATES_DIR / "jira_drafts.js", TEMPLATES_DIR / "dashboard.js",
         )),
         ai_warnings=redact_data(ai_warnings or [], os.environ.get("CHAI_MCP_TOKEN", "").strip()),
         jira_draft_label=AGENT_ISSUE_LABEL,
@@ -114,8 +122,90 @@ def generate_html(
 
 @protect_logs(lambda *args, **kwargs: os.environ.get("CHAI_MCP_TOKEN", "").strip())
 def generate_json(report: MonitorReport, output_path: Path) -> None:
-    """Sanitize the report before the shared serializer can write any bytes."""
-    payload_report.generate_json(redact_data(report, os.environ.get("CHAI_MCP_TOKEN", "").strip()), output_path)
+    """Export report data as JSON for external consumption."""
+    report = redact_data(report, os.environ.get("CHAI_MCP_TOKEN", "").strip())
+    data = {
+        "generated_at": report.generated_at,
+        "streams": [],
+        "suggested_bugs": [asdict(b) for b in report.suggested_bugs],
+        "component_regressions": [asdict(cr) for cr in report.component_regressions],
+        "failure_counts": report.failure_counts,
+        "escalation_risks": [asdict(er) for er in report.escalation_risks],
+        "cross_topology": report.cross_topology,
+        "recurring_threshold": report.recurring_threshold,
+        "persistent_threshold": report.persistent_threshold,
+    }
+
+    for stream in report.streams:
+        stream_data = {
+            "stream": stream.stream,
+            "version": stream.version,
+            "total_edge_failures": stream.total_edge_failures,
+            "payloads": [],
+            "regressions": [asdict(r) for r in stream.regressions],
+        }
+        for payload in stream.payloads:
+            payload_data = {
+                "tag": payload.tag,
+                "status": payload.status.value,
+                "url": payload.url,
+                "job_data_available": payload.job_data_available,
+                "edge_jobs": [],
+            }
+            for j in payload.jobs:
+                payload_data["edge_jobs"].append({
+                    "name": j.name,
+                    "result": j.result.value,
+                    "job_type": j.job_type.value,
+                    "topology": j.topology,
+                    "prow_url": j.prow_url,
+                    "error_summary": j.error_summary,
+                    "failing_tests": [
+                        {"name": t.name, "error": t.error_message}
+                        for t in j.failing_tests
+                    ],
+                    "deep_analysis": asdict(j.deep_analysis) if j.deep_analysis else None,
+                    "retries": j.retries,
+                    "previous_attempts": [
+                        {
+                            "prow_url": pa.prow_url,
+                            "result": pa.result.value,
+                            "failing_tests": [
+                                {"name": t.name, "error": t.error_message}
+                                for t in pa.failing_tests
+                            ],
+                            "error_summary": pa.error_summary,
+                        }
+                        for pa in j.previous_attempts
+                    ],
+                })
+            stream_data["payloads"].append(payload_data)
+        data["streams"].append(stream_data)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(data, indent=2))
+    logger.info(f"JSON data written to {output_path}")
+
+
+def _build_deep_analysis(da_raw: dict) -> DeepAnalysis:
+    """Build a DeepAnalysis from a raw dict, sanitizing URLs."""
+    return DeepAnalysis(
+        root_cause=da_raw.get("root_cause", ""),
+        failure_type=da_raw.get("failure_type", ""),
+        impact=da_raw.get("impact", ""),
+        suspect_prs=_safe_urls(da_raw.get("suspect_prs", [])),
+        recommendation=da_raw.get("recommendation", ""),
+        same_root_cause=da_raw.get("same_root_cause", True),
+        attempt_analyses=[
+            AttemptAnalysis(
+                prow_url=aa["prow_url"],
+                root_cause=aa.get("root_cause", ""),
+                failure_type=aa.get("failure_type", ""),
+            )
+            for aa in da_raw.get("attempt_analyses", [])
+            if aa.get("prow_url")
+        ],
+    )
 
 
 def merge_analysis_data(report: MonitorReport, data: dict) -> None:
@@ -126,10 +216,10 @@ def merge_analysis_data(report: MonitorReport, data: dict) -> None:
         for payload in stream.payloads:
             for job in payload.jobs:
                 if job.prow_url in by_url:
-                    job.deep_analysis = payload_report._build_deep_analysis(by_url[job.prow_url])
+                    job.deep_analysis = _build_deep_analysis(by_url[job.prow_url])
     for finding in sippy_findings(report):
         if finding.analysis_key in by_sippy_job:
-            finding.deep_analysis = payload_report._build_deep_analysis(by_sippy_job[finding.analysis_key])
+            finding.deep_analysis = _build_deep_analysis(by_sippy_job[finding.analysis_key])
     # Rebuild from cumulative decisions, so a later batch finding an existing
     # bug can retract an earlier draft instead of leaving a stale suggestion.
     report.suggested_bugs = suggested_bugs(build_targets(report), data)

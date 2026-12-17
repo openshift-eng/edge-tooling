@@ -23,7 +23,7 @@ Run the remaining commands from this directory in the same shell.
 
 ### 2. Generate a dashboard
 
-For local Chai investigations, export `CHAI_MCP_URL` and `CHAI_MCP_TOKEN`. Use the full HTTPS MCP endpoint for a persona your existing token can access.
+Run `python -m edge_ocp_ci_monitor` for a dashboard with the collected CI data. For local Chai investigations, export `CHAI_MCP_URL` and `CHAI_MCP_TOKEN` before running the monitor. Use the full HTTPS MCP endpoint for a persona your existing token can access.
 Replace the example URL and load your existing token into `CHAI_MCP_TOKEN` before exporting it.
 
 ```bash
@@ -45,9 +45,9 @@ Start with **Edge OCP Jobs Health Overview** and **Findings Summary**, then use 
 | **Component Readiness** | Test regressions in saved Sippy comparisons of edge topologies against the HA baseline. |
 | **Timing Insights** | Install and upgrade durations when collected with `--with-timing`. |
 
-Component Readiness queries the saved views listed in the repository. With no `--versions` filter it queries all 16 configured comparisons. Releases 4.18 through 4.21 have SNO comparisons, and 4.22, 4.23, 5.0 and 5.1 have SNO, TNA and TNF comparisons. For example, `--versions 5.1` queries the three 5.1 views. See the [Component Readiness lookup](edge_ocp_ci_monitor/component_readiness.py).
+Component Readiness queries the saved views listed in the repository. With no `--versions` filter it queries all 19 configured comparisons. Releases 4.18 through 4.21 have SNO comparisons. Releases 4.22, 4.23, 5.0, 5.1, and 5.2 have SNO, TNA, and TNF comparisons. For example, `--versions 5.1` queries the three 5.1 views. See the [Component Readiness lookup](edge_ocp_ci_monitor/component_readiness.py).
 
-A release with no collected terminal payloads shows **Unavailable**. The Component Readiness tab distinguishes a successful check with no regressions from unavailable views, and the data collection errors identify the affected views.
+A release shows **Unavailable** when no terminal payloads or no payload job results were collected. It shows **Incomplete** when some payloads lack job results and the collected results have no edge failures. Collected failures keep the **Critical** or **Warning** status. A payload without job results keeps its Accepted or Rejected status. The dashboard lists it under **Data collection errors** and skips it when counting passing jobs and calculating consecutive failures. A payload whose results contain no matching edge jobs is complete data. The Component Readiness tab distinguishes a successful check with no regressions from unavailable views, and the data collection errors identify the affected views.
 
 ### Review a Jira draft
 
@@ -66,7 +66,7 @@ python -m edge_ocp_ci_monitor --versions 4.19,5.1 --payloads 3 \
 
 | Option | Effect |
 | --- | --- |
-| `--versions X.Y,X.Y` | Select releases for payloads, Sippy job health, Component Readiness, and optional timing. The default releases are 4.18 through 4.23, 5.0, and 5.1. |
+| `--versions X.Y,X.Y` | Select releases for payloads, Sippy job health, Component Readiness, and optional timing. The default releases are 4.18 through 4.23, 5.0, 5.1, and 5.2. |
 | `--payloads N` | Fetch 1–10 recent payloads per stream. The default is 5. |
 | `--skip-prow` | Skip local Prow artifact enrichment. Chai can still investigate selected targets using the persona's tools. |
 | `--skip-sippy` | Skip Sippy job health and Component Readiness. Blocking payload failures still qualify for Chai analysis. |
@@ -98,7 +98,7 @@ python -m edge_ocp_ci_monitor --merge-analysis reports/investigations.json \
   --output reports/edge-ci.html
 ```
 
-The import accepts analysis maps named `by_prow_url` and `by_sippy_job`, keyed by the exact latest Prow URL and the exact Sippy `analysis_key` respectively. The Sippy row must also contain an analysis placeholder or an existing analysis card. See the [analysis fields below](#mcp-response-contract). When at least one card matches, the import clears Jira drafts and draft actions because the imported analysis can change the diagnosis. It also updates the incomplete-analysis warning when the report tracks which targets still need analysis. An import with zero matching cards leaves the report untouched. Only the HTML is updated. For regenerating HTML from a full data export, use the separate Payload Monitor command with `--from-json`. See the [Payload Monitor CLI reference](../payload-monitor/README.md#cli-reference).
+The import accepts analysis maps named `by_prow_url` and `by_sippy_job`, keyed by the exact latest Prow URL and the exact Sippy `analysis_key` respectively. The Sippy row must also contain an analysis placeholder or an existing analysis card. See the [analysis fields below](#mcp-response-contract). When at least one card matches, the import clears Jira drafts and draft actions because the imported analysis can change the diagnosis. It also updates the incomplete-analysis warning when the report tracks which targets still need analysis. An import with zero matching cards leaves the report untouched. Only the HTML is updated.
 
 ## Chai scope, timing, and troubleshooting
 
@@ -114,8 +114,6 @@ Keep the token out of command arguments, Git, and saved reports. The client send
 
 ## Maintainer reference
 
-The monitor imports collectors and report models from the sibling `payload-monitor/` directory. Include both directories when packaging the tool outside the repository checkout.
-
 ### MCP response contract
 
 The monitor pins FastMCP to MCP `2026-07-28` and calls `ask_persona` over stateless Streamable HTTP. Chai streams progress notifications and the final result on the tool response. If the endpoint refuses this protocol version, the monitor reports the failure and keeps the collected dashboard. See the [MCP adapter](edge_ocp_ci_monitor/analysis.py).
@@ -129,14 +127,16 @@ Each category response is JSON, accepted as plain text or in a single JSON code 
 
 ### Release integration
 
-Fresh runs emit the `Report:` path in the terminal and pipe-delimited `BLOCKING_JOBS_START` and `INFORMING_JOBS_START` sections on stdout when those categories have failures. For a migration from the release repository's Claude workflow, invoke this module directly, capture its stdout as `failing-jobs.txt`, publish the actual HTML path as `edge-ci-monitor-summary.html`, and preserve the Sippy summary as `sippy-summary.json` for Slack. Supply the MCP credentials in the job environment, budget for collection and Chai requests, and replace the Claude session archive and continuation steps as part of that migration.
+Fresh runs emit the `Report:` path in the terminal and pipe-delimited `BLOCKING_JOBS_START` and `INFORMING_JOBS_START` sections on stdout when those categories have failures. When Release Controller job results are missing, an `UNAVAILABLE_PAYLOADS_START` section follows. A Slack summary that reads only the job sections reports no failures for a run with incomplete coverage, so read this section too. For a migration from the release repository's Claude workflow, invoke this module directly, capture its stdout as `failing-jobs.txt`, publish the actual HTML path as `edge-ci-monitor-summary.html`, and preserve the Sippy summary as `sippy-summary.json` for Slack. Supply the MCP credentials in the job environment, budget for collection and Chai requests, and replace the Claude session archive and continuation steps as part of that migration.
+
+Each line in the unavailable section has the form `UNAVAILABLE|<version>|<payload_tag>`. An empty tag means no terminal payloads were collected for that release. With `--json`, each payload records job result coverage in `job_data_available`.
 
 ### Tests
 
-Run from `edge-ocp-ci-monitor/` with the virtual environment activated. The suites use synthetic credentials and mocked services.
+Run from `edge-ocp-ci-monitor/` with the virtual environment activated. The tests use synthetic credentials and mocked services.
 
 ```bash
 python -m pip install pytest ruff
-python -m pytest tests ../payload-monitor/tests
+python -m pytest tests
 python -m ruff check edge_ocp_ci_monitor tests
 ```
