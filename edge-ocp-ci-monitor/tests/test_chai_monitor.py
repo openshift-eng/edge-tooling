@@ -11,23 +11,6 @@ import httpx2
 import pytest
 import requests
 from click.testing import CliRunner
-from jinja2 import FileSystemLoader
-from payload_monitor import __main__ as core
-from payload_monitor.collectors import release_controller
-from payload_monitor.models import (
-    ComponentRegression,
-    DeepAnalysis,
-    JobResult,
-    JobRun,
-    JobType,
-    MonitorReport,
-    Payload,
-    PayloadStatus,
-    PreviousAttempt,
-    Regression,
-    StreamReport,
-)
-
 from edge_ocp_ci_monitor import __main__ as cli
 from edge_ocp_ci_monitor import analysis, collection
 from edge_ocp_ci_monitor import report as report_rendering
@@ -41,8 +24,23 @@ from edge_ocp_ci_monitor.analysis import (
     build_targets,
     validate_batch,
 )
+from edge_ocp_ci_monitor.collectors import release_controller
+from edge_ocp_ci_monitor.models import (
+    ComponentRegression,
+    DeepAnalysis,
+    JobResult,
+    JobRun,
+    JobType,
+    MonitorReport,
+    Payload,
+    PayloadStatus,
+    PreviousAttempt,
+    Regression,
+    StreamReport,
+)
 from edge_ocp_ci_monitor.report import generate_html as generate_chai_html
 from edge_ocp_ci_monitor.report import generate_json
+from jinja2 import FileSystemLoader
 
 
 @pytest.fixture
@@ -822,9 +820,9 @@ def test_cli_fallback_retains_fresh_dashboard_markers_and_sidecars(collected_rep
     assert not out.with_suffix(".analysis.json").exists()
     assert not out.with_suffix(".chai-status.json").exists()
     assert not out.with_suffix(".ai-targets.json").exists()
-    snapshot = core.load_json(out.with_suffix(".json"))
-    assert snapshot.streams[0].payloads
-    assert snapshot.streams[0].regressions[0].latest_failure_ms == 100_000
+    snapshot = json.loads(out.with_suffix(".json").read_text())
+    assert snapshot["streams"][0]["payloads"]
+    assert snapshot["streams"][0]["regressions"][0]["latest_failure_ms"] == 100_000
     assert set(tmp_path.iterdir()) == {out, out.with_suffix(".json"), out.with_suffix(".sippy-summary.json")}
 
 
@@ -902,9 +900,9 @@ def test_cli_selects_storage_command_for_prow_attempts(collected_report, tmp_pat
             [*command, f"gs://bucket/logs/job-sno/{build}/artifacts/junit_operator.xml"]
             for build in ("latest", "previous")
         ]
-        exported = core.load_json(out.with_suffix(".json")).streams[0].payloads[0].jobs[0]
-        assert exported.failing_tests[0].name == "junit-test"
-        assert exported.previous_attempts[0].failing_tests[0].name == "junit-test"
+        exported = json.loads(out.with_suffix(".json").read_text())["streams"][0]["payloads"][0]["edge_jobs"][0]
+        assert exported["failing_tests"][0]["name"] == "junit-test"
+        assert exported["previous_attempts"][0]["failing_tests"][0]["name"] == "junit-test"
 
 
 def test_cli_empty_stream_is_unavailable(collected_report, tmp_path, monkeypatch):

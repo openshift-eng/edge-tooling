@@ -12,7 +12,9 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
-from payload_monitor.models import (
+from edge_ocp_ci_monitor.analysis import Settings, _BatchProgress
+from edge_ocp_ci_monitor.analysis_cards import _render_analysis_card
+from edge_ocp_ci_monitor.models import (
     AttemptAnalysis,
     DeepAnalysis,
     EscalationRisk,
@@ -26,9 +28,6 @@ from payload_monitor.models import (
     Regression,
     StreamReport,
 )
-
-from edge_ocp_ci_monitor.analysis import Settings, _BatchProgress
-from edge_ocp_ci_monitor.analysis_cards import _render_analysis_card
 from edge_ocp_ci_monitor.report import generate_html, patch_analysis_html
 
 
@@ -55,8 +54,6 @@ def diagnosis(cause="Original diagnosis"):
 
 
 def test_drafts_follow_producing_targets_through_rendering_and_drawer(report, tmp_path):
-    from payload_monitor.report.generator import load_json
-
     from edge_ocp_ci_monitor.analysis import build_targets
     from edge_ocp_ci_monitor.report import generate_json, merge_analysis_data
 
@@ -94,11 +91,11 @@ def test_drafts_follow_producing_targets_through_rendering_and_drawer(report, tm
     assert {key for bug in report.suggested_bugs for key in bug.analysis_keys} == expected
     path = tmp_path / "report.json"
     generate_json(report, path)
-    restored = load_json(path)
-    assert [bug.analysis_keys for bug in restored.suggested_bugs] == [
+    exported = json.loads(path.read_text())
+    assert [bug["analysis_keys"] for bug in exported["suggested_bugs"]] == [
         bug.analysis_keys for bug in report.suggested_bugs
     ]
-    html = generate_html(restored)
+    html = generate_html(report)
     references = re.findall(r'data-finding-source="([^"]+)"', html)
     assert len(references) == len(set(references)) == 4
     assert all(f'id="{reference}"' in html for reference in references)
@@ -131,7 +128,7 @@ def test_drafts_follow_producing_targets_through_rendering_and_drawer(report, tm
         key = source["data-analysis-key"]
         row = html.split(f'id="{source["id"]}"', 1)[1].split("</details>", 1)[0]
         actual = [url for url in Links(row).hrefs if "CreateIssue!default.jspa" in url]
-        draft = next((bug for bug in restored.suggested_bugs if key in bug.analysis_keys), None)
+        draft = next((bug for bug in report.suggested_bugs if key in bug.analysis_keys), None)
         assert actual == ([draft.create_url] if draft else [])
         if draft:
             assert draft.title == key

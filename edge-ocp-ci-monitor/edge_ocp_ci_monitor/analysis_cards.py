@@ -1,4 +1,4 @@
-"""Edge-owned analysis rendering and HTML imports, isolated from payload-monitor."""
+"""Render analysis cards and import them into existing reports."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from urllib.parse import urlparse
 
 from jinja2 import Environment, FileSystemLoader
 from markupsafe import Markup, escape
-from payload_monitor.report.generator import _load_json
 
 from .jira import JIRA_BASE
 from .security import redact_data, redact_token
@@ -239,6 +238,17 @@ def _update_analysis_warning(content: str, replacements: dict[str, dict[str, boo
     return _update_legacy_analysis_warning(content, resolved)
 
 
+def _load_analysis_json(path: Path) -> dict:
+    """Load JSON from *path*, raising a clear, path-aware error on failure."""
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Analysis JSON not found: {path}") from None
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Analysis JSON is not valid JSON ({path}): {e}") from e
+
+
 def patch_analysis_cards(html_path: Path, analysis_path: Path) -> str | None:
     """Patch AI analysis cards directly into an existing HTML report.
 
@@ -251,7 +261,7 @@ def patch_analysis_cards(html_path: Path, analysis_path: Path) -> str | None:
     - ``data-enrichment-status="data-only"`` marks the header status div
     """
     token = os.environ.get("CHAI_MCP_TOKEN", "").strip()
-    data = redact_data(_load_json(analysis_path, "Analysis JSON"), token)
+    data = redact_data(_load_analysis_json(analysis_path), token)
 
     by_url = data.get("by_prow_url", {})
     by_sippy_job = data.get("by_sippy_job", {})
