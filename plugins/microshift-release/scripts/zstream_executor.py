@@ -3,7 +3,8 @@
 
 Watches for the MicroShift release-tracking tickets that part 1 creates
 on Friday 09:00 IST (step 0a analysis → review →, when a release is
-required, ``request_release-to-art.sh``), polls for completed ART
+required, ``request_release-to-art.sh`` — human-driven, see the
+schedule note below), polls for completed ART
 builds, runs Prow release testing once (no retries — a failure is
 posted for the team to debug), publishes results to S3, and notifies
 Slack. It never decides whether to release and never requests builds —
@@ -26,9 +27,17 @@ where the last one stopped.
 
 Schedule (every run reconciles the same state; extra runs are safe):
 
-    Friday 09:00 IST        part 1: step 0a analysis → review → ticket
-                            creation (request_release-to-art.sh) when a
-                            release is required
+    Friday 09:00 IST        part 1 — human-driven, not scheduled: the
+                            release engineer runs the step 0a analysis
+                            and review, then the
+                            microshift-release:request-release-to-art
+                            skill (request_release-to-art.sh), which
+                            raises the ART/QE tracking tickets when a
+                            release is required. No Prow job or timer
+                            executes it in this phase; the only
+                            scheduled piece is this executor's Prow
+                            periodic (Mon-Thu 09:00 & 15:00 IST), which
+                            picks up whatever tickets part 1 created
     Sunday                  build-cache jobs refresh the S3 RPM cache
     Mon-Thu 09:00 & 15:00   this executor, twice daily: Monday morning is
                IST          the main run; later runs reattempt versions
@@ -77,6 +86,28 @@ records outside the pod, derived at the start of every run:
 Completion itself is the closed PR carrying the completion comment.
 The local state file remains the per-run working copy and the
 pilot's persistent record.
+
+Where results and status are posted — every state-machine outcome
+lands somewhere a human can find without digging:
+- Slack (#team-edge-notifications, SLACK_WEBHOOK_URL_NOTIFICATIONS):
+  every attention event — artifacts failing validation, test failure
+  (with links for the team to debug), download/upload/completion
+  errors, deadline handover with the why-diagnosis, and the success
+  handoff asking for the RPM advisory REL_PREP move and the docs
+  ``docs_approved`` label — plus a run summary on every run with
+  pending versions (what was triggered, what is pending and why,
+  and that pending versions are reattempted on the next run).
+- The release-testing PR (openshift/microshift): PR checks carry the
+  live CI status; a ``[zstream-executor] TEST FAILED`` comment is the
+  durable failure record; completion is the closed PR carrying the
+  completion comment.
+- The version's USHIFT tracking ticket: a
+  ``[zstream-executor] DEADLINE HANDED OVER`` marker comment.
+- The state file: per-version ``history`` (one line per state-machine
+  step, via record_event) and notification ledger — in Prow, copied
+  to the job's artifacts as state.json, next to the run summary JSON
+  the job tees from stdout.
+- The S3 results object is the published test result itself.
 
 Credentials — the same methodology the sibling scripts in this plugin
 already use; nothing new is invented here:
