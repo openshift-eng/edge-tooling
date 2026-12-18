@@ -5,6 +5,9 @@ the repo is cloned into _output/microshift (relative to the edge-tooling
 repo root). Subsequent calls fetch updates instead of re-cloning.
 """
 
+import base64
+import contextlib
+import fcntl
 import logging
 import os
 import re
@@ -41,19 +44,23 @@ def ensure_microshift_repo():
 
     output_dir = os.path.join(_get_edge_tooling_root(), "_output", "microshift")
 
-    if os.path.isdir(os.path.join(output_dir, ".git")):
-        logger.info("Updating MicroShift repo at %s...", output_dir)
-        subprocess.run(
-            ["git", "fetch", "--all", "--tags", "--prune"],
-            cwd=output_dir, capture_output=True, text=True,
-        )
-    else:
-        logger.info("Cloning MicroShift repo to %s...", output_dir)
-        os.makedirs(os.path.dirname(output_dir), exist_ok=True)
-        subprocess.run(
-            ["git", "clone", "--filter=blob:none", MICROSHIFT_REMOTE, output_dir],
-            capture_output=True, text=True, check=True,
-        )
+    # Serialize clone initialization and fetching: concurrent workers
+    # (or processes) checking/creating the same clone would race — two
+    # clones into one directory corrupt it.
+    with clone_mutation_lock():
+        if os.path.isdir(os.path.join(output_dir, ".git")):
+            logger.info("Updating MicroShift repo at %s...", output_dir)
+            subprocess.run(
+                ["git", "fetch", "--all", "--tags", "--prune"],
+                cwd=output_dir, capture_output=True, text=True,
+            )
+        else:
+            logger.info("Cloning MicroShift repo to %s...", output_dir)
+            os.makedirs(os.path.dirname(output_dir), exist_ok=True)
+            subprocess.run(
+                ["git", "clone", "--filter=blob:none", MICROSHIFT_REMOTE, output_dir],
+                capture_output=True, text=True, check=True,
+            )
 
     _microshift_dir = output_dir
     return _microshift_dir
@@ -66,7 +73,8 @@ def get_gh_username():
         str: GitHub username.
 
     Raises:
-        RuntimeError: If gh CLI is not authenticated.
+        RuntimeError: If gh CLI is not authenticated, or authenticated as
+            a GitHub App installation (bots have no user identity).
     """
     global _gh_username
     if _gh_username:
@@ -83,6 +91,56 @@ def get_gh_username():
         )
     _gh_username = result.stdout.strip()
     return _gh_username
+
+
+def gh_identity():
+    """Classify the gh CLI authentication.
+
+    Returns:
+        ("user", login) for a user token, ("bot", None) for a GitHub App
+        installation token, or ("unknown", reason) when the lookup
+        failed for any other reason (network error, bad credentials,
+        gh missing).
+
+    A failed lookup is never treated as a bot: only the integration
+    identity error positively identifies an App installation, and
+    misclassifying a transient failure would push directly to the
+    upstream repository.
+    """
+    try:
+        result = subprocess.run(
+            ["gh", "api", "user", "-q", ".login"],
+            capture_output=True, text=True,
+        )
+    except OSError as exc:
+        return "unknown", f"could not launch gh: {exc}"
+    if result.returncode == 0 and result.stdout.strip():
+        return "user", result.stdout.strip()
+    detail = (result.stderr.strip() or result.stdout.strip()
+              or f"exit {result.returncode}")
+    if "not accessible by integration" in detail.lower():
+        return "bot", None
+    return "unknown", detail
+
+
+@contextlib.contextmanager
+def clone_mutation_lock():
+    """Serialize branch mutations in the shared MicroShift clone.
+
+    Concurrent workers (threads in one executor run, or separate
+    processes) share a single clone; interleaved checkout/commit/push
+    sequences would commit and push one version's branch onto another's.
+    The flock is released automatically if the holder dies.
+    """
+    lock_path = os.path.join(_get_edge_tooling_root(), "_output",
+                             "microshift-clone.lock")
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    fh = open(lock_path, "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+    finally:
+        fh.close()
 
 
 def ensure_fork_remote():
@@ -127,6 +185,103 @@ def get_repo_root():
         str: Absolute path to the MicroShift repo clone.
     """
     return ensure_microshift_repo()
+
+
+def _sanitize(text, token):
+    """Strip an embedded credential from git output before it is logged."""
+    return text.replace(token, "***") if token else text
+
+
+def pr_head_arg(username, branch):
+    """The ``gh pr create --head`` value: a user fork, or a same-repo branch."""
+    return f"{username}:{branch}" if username else branch
+
+
+def _bot_push_env(token):
+    """Git environment authenticating a bot push via an HTTP header.
+
+    The token is passed through git's environment-based configuration
+    (``GIT_CONFIG_*``, git >= 2.31) as an ``http.extraheader`` basic
+    credential — the documented GitHub App mechanism. It therefore never
+    appears in process arguments, in the repository's ``.git/config``,
+    or in exception text, and the push target stays a clean,
+    credential-free URL.
+    """
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    # Strip inherited tracing variables: GIT_CURL_VERBOSE would print
+    # the AUTHORIZATION header, and GIT_TRACE* can log credential-
+    # bearing values. GIT_TRACE_REDACT is belt-and-braces in case a
+    # trace is re-enabled some other way.
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith("GIT_TRACE") and k != "GIT_CURL_VERBOSE"
+    }
+    env.update(
+        GIT_CONFIG_COUNT="1",
+        GIT_CONFIG_KEY_0="http.extraheader",
+        GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {basic}",
+        GIT_TRACE_REDACT="1",
+    )
+    return env
+
+
+def push_branch(branch):
+    """Push a release-testing branch and return the gh ``--head`` value.
+
+    Humans push to their fork (``username:branch``). Bots — GitHub App
+    installation tokens — have no ``gh api user`` identity and cannot
+    own forks, so the branch is pushed directly to openshift/microshift,
+    authenticated via the environment (see ``_bot_push_env``); the PR
+    then uses the same-repo branch, the same approach as the MicroShift
+    auto-rebase automation.
+
+    Returns:
+        str: the ``--head`` argument for ``gh pr create``.
+
+    Raises:
+        RuntimeError: On push failure or missing authentication.
+    """
+    repo_dir = ensure_microshift_repo()
+    identity, detail = gh_identity()
+
+    if identity == "user":
+        username = detail
+        remote = ensure_fork_remote()
+        result = subprocess.run(
+            ["git", "push", remote, branch],
+            cwd=repo_dir, capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"git push to fork failed: {result.stderr.strip()}")
+        return f"{username}:{branch}"
+
+    if identity != "bot":
+        # A transient gh failure is not a bot identity: refuse to push
+        # rather than push directly to the upstream repository.
+        raise RuntimeError(
+            f"Cannot determine the GitHub identity ({detail}); refusing "
+            "to push a release-testing branch")
+
+    token = (os.environ.get("GH_TOKEN")
+             or os.environ.get("GITHUB_TOKEN") or "").strip()
+    if not token:
+        raise RuntimeError(
+            "Not authenticated as a user and GH_TOKEN/GITHUB_TOKEN is not "
+            "set; cannot push a release-testing branch")
+
+    result = subprocess.run(
+        ["git", "push", MICROSHIFT_REMOTE, branch],
+        cwd=repo_dir, capture_output=True, text=True,
+        env=_bot_push_env(token),
+    )
+    if result.returncode != 0:
+        # Redact both credential forms: the raw token and the base64
+        # value embedded in the Authorization header.
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        msg = result.stderr.replace(token, "***").replace(basic, "***")
+        raise RuntimeError("git push to the repository failed: " + msg)
+    return branch
 
 
 def list_release_branches():

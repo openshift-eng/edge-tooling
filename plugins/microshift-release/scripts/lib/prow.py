@@ -20,6 +20,12 @@ GCS_BASE = "https://storage.googleapis.com/test-platform-results-public"
 GCS_PR_PREFIX = "pr-logs/pull/openshift_microshift"
 PROW_VIEW = "https://prow.ci.openshift.org/view/gs/test-platform-results-public"
 S3_BUCKET = "s3://release-testing-results/microshift"
+
+# Durable failure record: the marker comment posted on the release
+# testing PR when a version fails terminally. A stateless run derives
+# FAILED from it, so the version is neither retriggered nor
+# re-notified on later runs.
+FAILURE_MARKER = "[zstream-executor] TEST FAILED"
 S3_BUILD_CACHE = "s3://microshift-build-cache-us-west-2"
 
 _CI_JOBS_421 = [
@@ -108,26 +114,31 @@ def parse_version(version_str):
     }
 
 
-def find_release_testing_pr(pr_title):
-    """Find an open release testing PR by title.
+def find_release_testing_pr(pr_title, state="open"):
+    """Find a release testing PR by title in the given state.
 
     Args:
         pr_title: Exact PR title to match.
+        state: PR state to search, e.g. "open" (default) or "closed".
 
     Returns:
         dict with number, title, url, headRefName — or None if not found.
         If multiple matches, returns a list.
     """
-    result = subprocess.run(
-        [
-            "gh", "pr", "list",
-            "--repo", GH_REPO,
-            "--state", "open",
-            "--limit", "100",
-            "--json", "number,title,url,headRefName",
-        ],
-        capture_output=True, text=True,
-    )
+    cmd = [
+        "gh", "pr", "list",
+        "--repo", GH_REPO,
+        "--state", state,
+        "--limit", "100",
+        "--json", "number,title,url,headRefName",
+    ]
+    if state != "open":
+        # Closed PRs vastly outnumber open ones: filter server-side by
+        # title so the result limit cannot exclude the PR being looked
+        # for. The exact-title match and duplicate checks below still
+        # decide the result.
+        cmd += ["--search", f'"{pr_title}" in:title']
+    result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"gh pr list failed: {result.stderr.strip()}")
 
@@ -194,10 +205,18 @@ def list_pr_jobs(pr_number):
     url = f"{GCS_API}?prefix={GCS_PR_PREFIX}/{pr_number}/&delimiter=/"
     resp = _http_get(url)
     if resp is None or resp.status_code != 200:
-        logger.warning("GCS API returned %s for PR %s", resp.status_code if resp else "None", pr_number)
-        return []
+        # None, not []: a failed listing is not an empty one. Reported as
+        # empty it reads as "no job has started", which would have the
+        # caller submit jobs that are already running.
+        logger.warning("GCS API returned %s for PR %s",
+                       resp.status_code if resp else "None", pr_number)
+        return None
 
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError:
+        logger.warning("GCS job listing for PR %s was not JSON", pr_number)
+        return None
     prefixes = data.get("prefixes", [])
     prefix_to_strip = f"{GCS_PR_PREFIX}/{pr_number}/"
     return [p.replace(prefix_to_strip, "").rstrip("/") for p in prefixes]
@@ -218,6 +237,39 @@ def match_ci_jobs(gcs_jobs, minor):
         full = next((j for j in gcs_jobs if j.endswith(short)), None)
         matched[short] = full
     return matched
+
+
+def count_build_attempts(pr_number, full_job_name):
+    """Count build attempts (runs) for a job on a PR.
+
+    Each run of a Prow job creates a numbered build directory under
+    the job's GCS prefix, so listing those directories counts how many
+    times the job has run — the durable retry ledger for the failure
+    decision: a failed job with one attempt has not been retried yet,
+    one with two or more attempts has failed after a retry.
+
+    Args:
+        pr_number: PR number (int or str).
+        full_job_name: Full GCS job name.
+
+    Returns:
+        int: Number of build attempts; 0 when the listing fails.
+    """
+    url = (f"{GCS_API}?prefix={GCS_PR_PREFIX}/{pr_number}/"
+           f"{full_job_name}/&delimiter=/")
+    try:
+        resp = _http_get(url)
+    except Exception:
+        # Best-effort metadata: a transport error (including exotic
+        # ones requests does not wrap, like test environments blocking
+        # sockets) must never break the status fetch itself.
+        return 0
+    if resp is None or resp.status_code != 200:
+        return 0
+    try:
+        return len(resp.json().get("prefixes") or [])
+    except (ValueError, AttributeError):
+        return 0
 
 
 def get_latest_build(pr_number, full_job_name):
@@ -328,6 +380,25 @@ def fetch_all_job_statuses(pr_number, matched_jobs, minor):
 
     jobs_to_fetch = {short: full for short, full in matched_jobs.items() if full}
 
+    # Count attempts BEFORE reading status. A retry that starts between
+    # the two reads must not pair a fresh attempt count with the
+    # previous attempt's FAILURE — that combination reads as "failed
+    # after its retry" and would declare a false terminal failure while
+    # the retry is still running. Counting first can only under-count,
+    # which keeps the job "unretried" and waits: the safe direction.
+    attempts = {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        attempt_futures = {
+            pool.submit(count_build_attempts, pr_number, full): short
+            for short, full in jobs_to_fetch.items()
+        }
+        for future in as_completed(attempt_futures):
+            short = attempt_futures[future]
+            try:
+                attempts[short] = future.result()
+            except Exception:
+                attempts[short] = 0
+
     with ThreadPoolExecutor(max_workers=6) as pool:
         futures = {
             pool.submit(get_latest_build, pr_number, full): short
@@ -365,6 +436,11 @@ def fetch_all_job_statuses(pr_number, matched_jobs, minor):
         gh_state = check_statuses.get(short)
         if gh_state in _GH_ACTIVE_STATES:
             entry["status"] = "PENDING"
+
+        # Build-attempt count: the durable retry ledger (a failed job
+        # with one attempt has not been retried; two or more means the
+        # retry ran and failed too). Unmatched jobs never ran: zero.
+        entry["attempts"] = attempts.get(short, 0) if entry.get("job") else 0
 
         ordered.append(entry)
 
