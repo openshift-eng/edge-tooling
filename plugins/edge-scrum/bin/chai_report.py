@@ -20,7 +20,13 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 import _scrum_rules as rules  # noqa: E402
-from _jira_transforms import DONE_STATUSES_SPRINT, normalize_name, sprint_day_counts  # noqa: E402
+from _jira_transforms import (  # noqa: E402
+    DONE_STATUSES_SPRINT,
+    build_roster_index,
+    normalize_name,
+    roster_match,
+    sprint_day_counts,
+)
 from scrum_context import (  # noqa: E402
     NOT_SCHEDULED,
     PHASE_LOOKUP_FAILED,
@@ -244,12 +250,15 @@ def release_feature_gate(gate_fetch):
     return {"complete": True, "counts": counts, "releases": sorted(counts, key=_version_key), "why": None}
 
 
+NO_SCHEDULE_YET = "no Product Pages schedule yet"
+
+
 def _not_scheduled_reason(window):
     """Why a release has no refinement sprint: no schedule at all, a schedule
     without the refinement milestone, or a milestone no sprint starts near."""
     milestones = window.get("milestones")
     if not isinstance(milestones, dict) or not milestones:
-        return "no Product Pages schedule yet"
+        return NO_SCHEDULE_YET
     if milestones.get("development_branch_opens") not in (None, NOT_SCHEDULED):
         return REFINEMENT_NOT_PLACED
     return (f'Product Pages schedule has no readable "Development Branch opens" milestone '
@@ -391,6 +400,30 @@ def _still_open(open_issues):
             **out}
 
 
+OVERLOAD_SP = 3  # SP over what fits in the days left before a person's open work is shown
+
+
+def _overloaded(open_issues, roster, remaining, total_days):
+    """How many people have to-do and in-progress work (not in review) at least :data:`OVERLOAD_SP`
+    more than their ``sp_target`` covers in the sprint's days left (calendar share; absences are
+    not used). A count only: decision 0018 shows no per-person load. None (not shown) with no
+    roster or no days left (the sprint-end check-in covers the last day)."""
+    if not roster or remaining <= 0 or total_days <= 0:
+        return None
+    index, left, members = build_roster_index(roster), {}, {}
+    for i in open_issues:
+        if not _status_is(i, *WORK_STATUSES):
+            continue
+        m = roster_match(i.get("assignee"), i.get("assignee_display"), index)
+        if not m or not _num(m.get("sp_target")):
+            continue
+        who = m.get("username") or m.get("display_name")  # one row per roster member, never per name
+        members[who] = m
+        left[who] = left.get(who, 0) + (i.get("sp") or 0)
+    return sum(sp - _num(members[who]["sp_target"]) * remaining / total_days >= OVERLOAD_SP
+               for who, sp in left.items())
+
+
 def _problems(value):
     """``links_problems`` as a list of non-empty strings (a single string is one problem)."""
     items = [value] if isinstance(value, str) else list(value or ())
@@ -398,7 +431,8 @@ def _problems(value):
 
 
 def sprint_health(sprint_issues, sprint, today, mode, velocity=None, availability=None,
-                  skipped_signals=(), links_complete=True, goal=None, velocity_reason=None, links_problems=()):
+                  skipped_signals=(), links_complete=True, goal=None, velocity_reason=None, links_problems=(),
+                  roster=None, next_sprint=None):
     """Team-level sprint health for capacity or mid-sprint mode.
 
     ``sprint_issues`` is ``transform-sprint-issues.py`` output; ``sprint`` is
@@ -416,7 +450,11 @@ def sprint_health(sprint_issues, sprint, today, mode, velocity=None, availabilit
     optional ``{"rating", "note"}`` shown in the sprint reply. ``links_problems``
     names the blocked-by fetches that failed and their errors (the blocked items
     query, or ``attach_issue_links`` problems): the Left out reason when the links
-    are incomplete; any problem makes them incomplete.
+    are incomplete; any problem makes them incomplete. Mid-sprint mode also says why the sprint is
+    where it is: ``not_started`` (from week 2, the open issues still To Do or New), ``blocked`` and
+    ``parked`` counts, and ``overloaded`` (:func:`_overloaded`, with ``roster``: a count).
+    ``next_sprint`` (``{"name", "availability"}``) is shown in the final week: the coming sprint's
+    absences (a holiday week) don't change this sprint's availability.
     """
     links_problems = _problems(links_problems)
     links_complete = links_complete and not links_problems
@@ -425,7 +463,9 @@ def sprint_health(sprint_issues, sprint, today, mode, velocity=None, availabilit
     out = {"mode": mode, "sprint": sprint.get("name"), "week": sprint.get("week"),
            "committed_sp": sprint_issues.get("total_sp", 0), "issues": len(issues),
            "risks": [], "items": [], "team_items": [], "left_out": [], "goal": goal,
-           "links_complete": links_complete}
+           "links_complete": links_complete, "velocity": _num(velocity),
+           "availability": _num(availability),  # both shown on the page; only capacity uses availability
+           "next_sprint": None}
     if mode not in ("capacity", "mid-sprint"):
         # sprint_mode() returned None (week missing or not numeric): run neither
         # analysis; the section is left out with the reason.
@@ -495,6 +535,15 @@ def sprint_health(sprint_issues, sprint, today, mode, velocity=None, availabilit
         out["blockers"] = [{"key": k, "reasons": v} for k, v in blocks.items()]
         open_issues = [i for i in issues if i.get("status") not in DONE_STATUSES_SPRINT]
         out["ready"] = len(open_issues) - len(blocks)
+        parked = {k for k, why in blocks.items() if rules.LABEL_PARKED in why}
+        out["blocked"], out["parked"] = len(blocks) - len(parked), len(parked)
+        if (_num(sprint.get("week")) or 0) >= 2:  # past the first week, To Do work should have started
+            waiting = [i for i in open_issues if _status_is(i, "To Do", "New")]
+            out["not_started"] = {"issues": len(waiting), "sp": round(sum(i.get("sp") or 0 for i in waiting), 1),
+                                  "keys": [i["key"] for i in waiting]}
+        out["overloaded"] = _overloaded(open_issues, roster, remaining, total_days)
+        if final and isinstance(next_sprint, dict) and _num(next_sprint.get("availability")) is not None:
+            out["next_sprint"] = {"name": next_sprint.get("name"), "availability": _num(next_sprint["availability"])}
         if final:
             out["final_week"] = True
             out["still_open"] = _still_open(open_issues)
@@ -553,10 +602,359 @@ def _feature_risks(tag, findings):
             out.append({"severity": severity, "text": f"{tag}: {len(keys)} feature(s) {text}"})
     red = {"no_sme", "no_refinement_spike", "refinement_overdue", "behind_schedule", "blocked", "epic_blocked",
            "blocked_label", "parked_label", "below_cut_line"}
-    rest = {f["key"] for f in findings if f["check"] not in red}
+    rest = {f["key"] for f in findings if f["check"] not in red and rules.is_gap(f)}  # info: owner only
     if rest:
         out.append({"severity": YELLOW, "text": f"{tag}: {len(rest)} feature(s) with other gaps"})
     return out
+
+
+DOTS = {"red": RED, "yellow": YELLOW, "green": GREEN}
+PENCILS_PHASES = ("pencils-down sprint", "pre-branch-cut")
+# The refinement checklist on the HTML page: item → the checks that mean it is not done.
+CHECKLIST = (("SME", ("no_sme",)),
+             ("Refinement spike", ("no_refinement_spike", "refinement_overdue", "spike_not_in_refinement_sprint",
+                                   "still_in_refinement", "still_in_refinement_late")),
+             ("Test plan spike", ("test_plan_spike_missing",)),
+             ("Epics", ("no_epics", "empty_epic")),
+             ("Size", ("unsized",)),
+             ("QA Contact", ("no_qa_contact",)))
+
+
+def development_end(section):
+    """The last development sprint's number: pencils down, or branch cut when pencils down is not
+    known or comes after it (the one end for sprint counts, expected progress and capacity)."""
+    pd, bc = _window_number(section, "pencils_down_sprint"), _window_number(section, "branch_cut_sprint")
+    return pd if isinstance(pd, int) and not (isinstance(bc, int) and pd > bc) else bc
+
+
+def development_capacity_sprints(section, sprints):
+    """The sprints (``{"number", ...}``) that count toward the release's capacity: through
+    :func:`development_end`, the same end as the sprint counts and expected progress."""
+    end = development_end(section)
+    return [s for s in sprints or () if end is None or s["number"] <= end]
+
+
+def development_sprints(section, current):
+    """``(total, done, left)`` development sprints: the window's sprints through
+    :func:`development_end`; the current sprint is not done. Nones when the window or the
+    current sprint is not known."""
+    numbers = _window_sprint_numbers(section) or []
+    end = development_end(section)
+    ref = _window_number(section, "refinement_sprint")
+    if not numbers and isinstance(ref, int) and isinstance(end, int):  # as expected_pct: consecutive numbers
+        numbers = list(range(ref + 1, end + 1))
+    dev = [n for n in numbers if end is None or n <= end]
+    if not dev or not isinstance(current, int):
+        return None, None, None
+    done = sum(1 for n in dev if n < current)
+    return len(dev), done, len(dev) - done
+
+
+def _feature_entry(f, progress, findings, colour, label, dormant=(False, ""), checklist=()):
+    pct = (progress or {}).get("done_pct")
+    return {"key": f["key"], "summary": f.get("summary") or "", "status": f.get("status") or "",
+            "priority": f.get("priority") or "Undefined", "owner": rules.feature_owner(f),
+            "in_focus": rules.in_focus(f), "dormant": bool(dormant[0]), "dormant_reason": dormant[1] or "",
+            "colour": colour, "label": label, "done_pct": pct,
+            "issues": (progress or {}).get("issues", 0), "unpointed": (progress or {}).get("unpointed", 0),
+            "color_status": f.get("color_status") or "",
+            "findings": [dict(x, colour=rules.finding_colour(x)) for x in findings],
+            "epics": (progress or {}).get("epics", []), "excluded": (progress or {}).get("excluded", []),
+            "checklist": list(checklist)}
+
+
+def _sets_colour(entry):
+    """Whether a feature's findings set the release colour and raise risks: in focus, active and
+    not finished (a Release Pending feature's leftover findings stay owner actions only)."""
+    return entry["in_focus"] and not entry["dormant"] and entry.get("status") not in rules.FEATURE_DONE_STATUSES
+
+
+def _view(tag, phase, entries, release_checks, not_run, extra):
+    # A finished feature still counts among the features, with no gap.
+    # A refinement checklist item to do with no finding (a spike needed this week) still keeps the
+    # release from green: a yellow status for the roll-up, no owner action.
+    results = [{"key": e["key"], "in_focus": e["in_focus"] and not e["dormant"],
+                "findings": (e["findings"] + ([{"key": e["key"], "check": "checklist_todo"}]
+                                              if phase == REFINEMENT and e["colour"] == "yellow"
+                                              and not any(map(rules.is_gap, e["findings"])) else []))
+                if _sets_colour(e) else []} for e in entries]
+    other = "with refinement items to do" if phase == REFINEMENT else "with other items to fix"
+    colour, reason = rules.release_colour(results, release_checks, not_run, other)
+    why = release_why(colour, phase, results, release_checks, not_run)
+    return dict({"release": tag, "phase": phase, "colour": colour, "reason": reason, "why": why, "features": entries,
+                 "in_focus": sum(r["in_focus"] for r in results),
+                 "release_checks": [[c, label] for c, label in release_checks if c in ("red", "yellow")],
+                 "expected_pct": None, "dev_left": None, "dev_total": None, "capacity_line": "", "left_out": []},
+                **extra)
+
+
+def release_why(colour, phase, results, release_checks, not_run):
+    """One sentence on why the release has its colour (the top post and the page): red from the
+    open work against the time left or from many features with serious problems; yellow names
+    what keeps it from red and from green; green says what is on track."""
+    focus = [r for r in results if r["in_focus"]]
+    total, red = len(focus), rules.red_feature_count(focus)
+    need = rules.red_feature_threshold(total)
+    over = any(c == "red" and "capacity" in label for c, label in release_checks)
+    fits = any(c == "green" and "capacity" in label for c, label in release_checks)
+    unchecked = next((x for x in not_run if x.startswith("scope vs capacity")), None)
+    if colour == "red":
+        if over:
+            return "Red because the open story points are more than the team can finish in the development sprints left."
+        return (f"Red because {red} of {plural(total, 'feature')} in play have a serious problem (a third of them "
+                "or more makes the release red).")
+    work = ("the open work fits the development sprints left" if fits else
+            f"{unchecked} was not checked" if unchecked else "")
+    if colour == "yellow":
+        serious = (f"{plural(red, 'feature')} with a serious problem, fewer than the {need} that would make it red"
+                   if red else "no feature has a serious problem")
+        gaps = any(rules.is_gap(f) for r in focus for f in r.get("findings") or ())
+        if not gaps and not_run:  # yellow only for a check that did not run
+            return f"Yellow, not red: {serious}; not checked: {', '.join(not_run)}."
+        if phase == REFINEMENT:
+            return f"Yellow, not red: {serious}; features still have refinement work to finish."
+        return f"Yellow, not red: {serious}" + (f", and {work}." if work else ".")
+    if colour == "green":
+        return "Green: every feature in play is on track" + (f" and {work}." if fits else ".")
+    return ""
+
+
+def spike_keys(spike):
+    """A feature's own refinement and test plan spike keys (``transform-spikes`` spike map entry)."""
+    spike = spike or {}
+    return {k for k in [*(spike.get("spike_keys") or []), *(spike.get("test_plan_spike_keys") or []),
+                        spike.get("spike_key"), spike.get("test_plan_spike_key")] if k}
+
+
+def still_refining(feature, spike_map, pencils):
+    """Whether a feature in development still has its refinement spike open (before pencils down,
+    which says "not finished" for every unfinished feature)."""
+    spike = spike_map.get(feature.get("key")) or {}
+    return (not pencils and feature.get("status") not in rules.FEATURE_DONE_STATUSES and bool(spike.get("spike_key"))
+            and not spike.get("spike_missing") and spike.get("spike_status") not in (None, "Closed"))
+
+
+def refinement_finding(feature, spike, done):
+    """"Still in refinement": yellow in the first development sprint, red from the second (the
+    refinement sprint is over; the feature's development has not started). In the refinement
+    sprint itself, ``done`` 1 marks its final week (red: the spike should close this week)."""
+    late = isinstance(done, int) and done >= 1
+    return rules._finding(feature["key"], rules.feature_owner(feature),
+                          f"still in refinement ({spike['spike_key']} open)",
+                          "still_in_refinement_late" if late else "still_in_refinement")
+
+
+def development_view(out, section, features, epics, stories, spikes, exact, current, today=None, members=None):
+    """The HTML Features section and the release line for a release in development, pencils
+    down or before branch cut (OCPEDGE-3114 sections 2 and 3): per feature its progress and its
+    epics, the schedule tier, and every finding (``development_findings`` plus the checks shared
+    with the Claude Code skills in ``_scrum_rules``); the release colour from the in-focus
+    features. Never raises on missing data: a check without its input is not run. ``today``
+    (the report date) and the window from the refinement sprint through :func:`development_end`
+    give the dormancy rule run-checks' activity signals (a recent update, a sprint placement).
+    ``members`` (roster usernames) limits "no contributors" to roster people, as run-checks does."""
+    tag, phase = out["release"], out["phase"]
+    ref, end = _window_number(section, "refinement_sprint"), development_end(section)
+    window = (ref, end) if isinstance(ref, int) and isinstance(end, int) else None
+    pencils = phase in PENCILS_PHASES
+    total, done, left = development_sprints(section, current)
+    entries, progress_by_key, replaced, dropped = [], {}, {}, set()
+    spike_map = (spikes or {}).get("spike_map") or {} if isinstance(spikes, dict) else {}
+    for f in (features or {}).get("features") or []:
+        if f.get("type") and f["type"] not in FEATURE_TYPES:
+            continue
+        # Issue-based progress needs the issues: without them it would read 0% done.
+        progress = (rules.feature_progress(f["key"], epics, stories, release=tag)
+                    if epics is not None and stories is not None else None)
+        progress_by_key[f["key"]] = progress
+        have = [x for x in out["items"] if x["key"] == f["key"]]
+        # From the epic records, so an epic out of scope (done, or of another release) is left out
+        # without its issues: it sets no late-epic finding. The blocker of an epic of another release
+        # doesn't set this release's health either (a done epic of this release keeps its blocker).
+        scoped = rules.excluded_epics(f, epics, tag) if epics is not None else []
+        out_of_scope = ([e["key"] for e in progress.get("excluded") or []] if progress is not None
+                        else [x["key"] for x in scoped if x["excluded"]])
+        other_release = [e["key"] for e in rules._epics_of(f["key"], epics)[0]
+                         if rules.targets_other_release(e, tag)] if epics is not None else []
+        have = [x for x in have if not (x["check"] == "epic_blocked" and any(
+            x["label"].startswith(rules.epic_blocked_by(k, "")) for k in other_release))]
+        refining, gone = still_refining(f, spike_map, pencils), []
+        own = spike_keys(spike_map.get(f["key"]))
+        # The feature's own refinement and test plan spikes are its refinement, not blockers; while
+        # refinement is open, "still in refinement" replaces "refinement overdue" (2026-12-17).
+        gone = [x for x in have if (x["check"] == "blocked" and any(x["label"] == rules.blocked_by(k) for k in own))
+                or (refining and x["check"] == "refinement_overdue")]
+        dropped |= {(x["key"], x["check"], x["label"]) for x in gone}
+        have = [x for x in have if x not in gone]
+        new = []
+        # A finished feature adds no development findings; a feature with no SME only "no SME".
+        if f.get("status") not in rules.FEATURE_DONE_STATUSES and not any(x["check"] == "no_sme" for x in have):
+            if progress is not None and stories is not None and (exact is not None or pencils):
+                # One schedule result for the badge and the release reason: the tier's finding
+                # replaces the shared checks' "behind schedule" (kept when the tier is not computed).
+                have = [h for h in have if h["check"] != "behind_schedule"]
+                replaced[f["key"]] = rules.schedule_findings(f, progress, exact, left, total, done, pencils)
+                new += replaced[f["key"]]
+            if progress is not None and stories is not None:
+                new += rules.data_quality_findings(f, progress, stories)
+                new += rules.no_contributors(f, progress, stories, members)
+                if not pencils and isinstance(members, dict):  # roster usernames → sprint SP targets
+                    new += rules.may_not_fit(f, progress, stories, members, left, tag)
+            if epics is not None:
+                new += rules.epic_staffing(f, epics, progress)
+                if left is not None:
+                    new += (rules.late_large_epics(f, epics, left, out_of_scope)
+                            + rules.no_epics_in_development(f, epics, left))
+        if refining and f.get("status") not in rules.FEATURE_DONE_STATUSES and not any(
+                x["check"] == "no_sme" for x in have):
+            # No epics yet is what refinement still has to produce: said once, as "still in refinement".
+            new = [x for x in new if x["check"] != "no_epics_in_development"
+                   and not (x["check"] == "data_quality" and x["label"] == rules.LABEL_DQ_NO_EPICS)]
+            new.append(refinement_finding(f, spike_map[f["key"]], done))
+        if any(x["check"] == "no_epics_in_development" for x in new):  # says it already, in red
+            new = [x for x in new if not (x["check"] == "data_quality" and x["label"] == rules.LABEL_DQ_NO_EPICS)]
+        seen, findings = set(), []
+        for x in have + new:
+            if (x["check"], x["label"], x.get("epic")) not in seen:
+                seen.add((x["check"], x["label"], x.get("epic")))
+                findings.append(x)
+        if f.get("status") in rules.FEATURE_DONE_STATUSES:  # finished by its status: green
+            colour, label = rules.pencils_down_tier(f, progress)
+        elif progress is None:
+            colour, label = "grey", "epics not fetched" if epics is None else "epic issues not fetched"
+        elif pencils:
+            colour, label = rules.pencils_down_tier(f, progress)
+        else:
+            colour, label = rules.schedule_tier(rules.schedule_pct(progress), exact, left, total, done)
+        dormant = (rules.is_dormant(f, progress, stories, today=today, window=window)
+                   if progress is not None and not refining else (False, ""))  # refining is work started
+        entries.append(_feature_entry(f, progress, findings, colour, label, dormant))
+    items = [x for x in out["items"] if (x["key"], x["check"], x["label"]) not in dropped]
+    if replaced:  # the owner actions get the same schedule result as the badge, in its place
+        items, placed = [], set()
+        for x in [x for x in out["items"] if (x["key"], x["check"], x["label"]) not in dropped]:
+            if x["check"] != "behind_schedule" or x["key"] not in replaced:
+                items.append(x)
+            elif x["key"] not in placed:
+                placed.add(x["key"])
+                items += replaced[x["key"]]
+        items += [x for k, found in replaced.items() if k not in placed for x in found]
+    # The view's other findings (no contributors, data quality, epic staffing, late epics) are owner
+    # actions too: the release colour, the actions and the on-track count read the same findings.
+    # An epic's missing QA Contact is an owner action too; build_report drops it only where the Epic
+    # fields reply lists that epic's missing QA Contact (shown once).
+    items = list(items)
+    listed = {(x["key"], x["check"], x["label"], x.get("epic")) for x in items}
+    for e in entries:
+        for x in e["findings"]:
+            if (x["key"], x["check"], x["label"], x.get("epic")) not in listed:
+                listed.add((x["key"], x["check"], x["label"], x.get("epic")))
+                items.append({k: v for k, v in x.items() if k != "colour"})
+    checks = []
+    comparison = rules.scope_vs_capacity(out.get("scope_sp"), out.get("capacity_sp"))
+    if comparison[0] != "grey":
+        checks.append(comparison)
+    # Refinement coverage is the refinement report's (2026-12-18): development reports progress
+    # against the sprints left; a feature still refining says so on its own card.
+    scope = out.get("scope_sp")
+    if pencils and scope is not None:
+        capacity = f"{scope} story points still open at pencils down"
+    elif scope is not None and out.get("capacity_sp") is not None:
+        capacity = f"{scope} story points open; the team can do about {out['capacity_sp']} in the sprints left"
+    else:
+        capacity = ""
+    not_run = list(dict.fromkeys(out.get("not_checked") or []))
+    if comparison[0] == "grey":  # scope or capacity unknown: the release can't be green, and says why
+        why = (next((x["why"] for x in out.get("left_out") or [] if "capacity" in x.get("what", "")), None)
+               or ("open story points not known" if out.get("scope_sp") is None else "capacity not known"))
+        not_run.append(f"scope vs capacity ({why})")
+    blocks = out.get("blocks_unchecked")
+    if blocks:  # unread blocks keep the release from green (a confirmed red finding still wins)
+        not_run.append("blocks" if blocks == "all" else f"blocks of {plural(blocks, 'issue')}")
+    return _view(tag, phase, entries, checks, not_run,
+                 {"expected_pct": out.get("expected_pct"), "dev_left": left, "dev_total": total,
+                  "capacity_line": capacity, "owner_items": items,
+                  "left_out": ["Status Summary: its last update can't be read in chai-bot, so it is not shown"]})
+
+
+def refinement_view(out, features, spike_needed=(), unchecked=None, test_plan_skipped=()):
+    """The HTML Features section and the release line for a release in its refinement sprint: the
+    refinement checklist per feature, no progress bars (nothing is expected to be built yet).
+    ``spike_needed``: features whose refinement spike is expected this week (week 1): that item is
+    not done, without making the feature red. Findings no checklist item covers are one "Other" item.
+    ``unchecked`` maps a checklist item whose check was not run to why: with no finding it shows as
+    not checked (never done), and a feature with nothing else to do is not "ready".
+    ``test_plan_skipped``: features whose test plan check did not run (no QA Contact): that item
+    shows as not checked for those features only."""
+    unchecked = unchecked or {}
+    mapped = {c for _, bad in CHECKLIST for c in bad}
+    entries = []
+    for f in (features or {}).get("features") or []:
+        if f.get("type") and f["type"] not in FEATURE_TYPES:
+            continue
+        findings = [x for x in out["items"] if x["key"] == f["key"]]
+        checks = {x["check"] for x in findings}
+        checklist = [{"item": item, "ok": not (checks & set(bad)),
+                      "note": "; ".join(x["label"] for x in findings if x["check"] in bad)}
+                     for item, bad in CHECKLIST]
+        if f["key"] in spike_needed:
+            spike = next(c for c in checklist if c["item"] == "Refinement spike")
+            spike["ok"], spike["note"] = False, spike["note"] or "needed this sprint"
+        for c in checklist:
+            if c["ok"] and c["item"] in unchecked:
+                c["ok"], c["note"] = None, "not checked: " + unchecked[c["item"]]
+            elif c["ok"] and c["item"] != "SME" and "no_sme" in checks:  # a feature with no SME gets no other check
+                c["ok"], c["note"] = None, "not checked until the feature has an SME"
+            elif c["ok"] and c["item"] == "Test plan spike" and f["key"] in test_plan_skipped:
+                c["ok"], c["note"] = None, "not checked until the feature has a QA Contact"
+        other = [x for x in findings if x["check"] not in mapped and rules.is_gap(x)]  # info: on the card only
+        if other:
+            checklist.append({"item": "Other", "ok": False, "note": "; ".join(x["label"] for x in other)})
+        todo = sum(c["ok"] is False for c in checklist)
+        unknown = any(c["ok"] is None for c in checklist)
+        worst = ("red" if any(rules.finding_colour(x) == "red" for x in findings) else "yellow" if todo
+                 else "grey" if unknown else "green")
+        entries.append(_feature_entry(f, None, findings, worst, "refinement: " + (
+            f"{todo} item(s) to do" if todo else "not fully checked" if unknown else "ready"), checklist=checklist))
+    # A check that did not run keeps the release from green (a red finding still wins): a global one,
+    # or the test plan check skipped for features that set the colour.
+    not_run = [item.lower() for item in unchecked]
+    skipped = sum(e["key"] in test_plan_skipped and e["in_focus"] and not e["dormant"] for e in entries)
+    if skipped and "Test plan spike" not in unchecked:
+        not_run.append(f"test plan spike of {plural(skipped, 'feature')} (no QA Contact)")
+    return _view(out["release"], out["phase"], entries, [], not_run, {})
+
+
+def release_line(view):
+    """The top post's line for one release in progress: its colour and what is wrong, counted out
+    of the features in play, then how many target the release and how many of those are lower
+    priority or inactive (they don't set the colour), the development sprints left, and one
+    sentence on why it has that colour (:func:`release_why`). No feature keys: the HTML page names
+    them."""
+    left = view.get("dev_left")
+    when = (f" · {plural(left, 'development sprint')} left" if left is not None and view["phase"] == "development"
+            else "")
+    colour = view["colour"] if view["colour"] in ("red", "yellow", "green") else "yellow"
+    every = len(view.get("features") or [])
+    counted = view.get("in_focus", every)
+    scope = ""
+    if every > counted:
+        scope = (f" · {plural(every, 'feature')} target {view['release']}: {counted} "
+                 + ("in refinement" if view["phase"] == REFINEMENT else "in development")
+                 + f", {every - counted} lower priority or inactive (may be unplanned or move to a later release)")
+    why = f". {view['why']}" if view.get("why") else ""
+    return f"{DOTS.get(colour, YELLOW)} {view['release']} release is {colour}: {view['reason']}{scope}{when}{why}"
+
+
+def sprint_line(sprint):
+    """The top post's sprint health line: its colour from the sprint's risks (yellow also for a
+    check left out) and why, or its figures when nothing is wrong."""
+    risks = sprint.get("risks") or []
+    colour = ("red" if any(r["severity"] == RED for r in risks) else
+              "yellow" if risks or sprint.get("left_out") else "green")
+    why = "; ".join([r["text"] for r in sorted(risks, key=lambda r: r["severity"] != RED)]
+                    + [f"not checked: {x['what']}" for x in sprint.get("left_out") or []])
+    return f"{DOTS[colour]} Sprint health is {colour}: {why or _sprint_figures(sprint)}"
 
 
 def rank_order_available(features_fetch):
@@ -570,9 +968,18 @@ def rank_order_available(features_fetch):
             and status.get("pages") == 1)
 
 
+def planning_features(features):
+    """``transform-features.py`` output without the finished features (``FEATURE_DONE_STATUSES``):
+    run-checks' input, so a finished feature's open stories never count in the scope, the capacity
+    risk or the cut line (finished features never set the release colour). The Features view
+    keeps every feature."""
+    return dict(features, features=[f for f in features.get("features") or []
+                                    if f.get("status") not in rules.FEATURE_DONE_STATUSES])
+
+
 def release_health(checks, section, capacity=None, rank_available=True, velocity_reason=None,
                    features=None, epics=None, spikes=None, stories=None, links=None, current_sprint_number=None,
-                   links_unread=(), links_problems=()):
+                   links_unread=(), links_problems=(), today=None, members=None):
     """Team-level release health for development, pencils-down and pre-branch-cut.
 
     Scope vs capacity and the cut line come from ``run-checks.py`` output
@@ -638,8 +1045,12 @@ def release_health(checks, section, capacity=None, rank_available=True, velocity
                          "label": rules.LABEL_CUT_LINE, "check": "below_cut_line"}
                         for r in checks.get("cut_line", []) if r.get("feature_key") in out["below_cut_line"]]
     else:
-        exact = rules.expected_pct(_window_number(section, "refinement_sprint"),
-                                   _window_number(section, "branch_cut_sprint"), current_sprint_number,
+        # Development ends at pencils down (branch cut when it is unknown): expected progress is the
+        # share of development sprints finished before the current one, so it reaches 100% once the
+        # pencils-down sprint is over. During that sprint the features get the pencils-down tier
+        # (red unless finished), not the schedule tier, so being behind can't look on track.
+        end = development_end(section)
+        exact = rules.expected_pct(_window_number(section, "refinement_sprint"), end, current_sprint_number,
                                    _window_sprint_numbers(section), exact=True)
         out["expected_pct"] = None if exact is None else round(exact)  # for display; compared unrounded
         if exact is None:
@@ -670,10 +1081,76 @@ def release_health(checks, section, capacity=None, rank_available=True, velocity
                                             out["below_cut_line"], FEATURE_TYPES)
         out.update(items=result["findings"], checked=result["checked"], clean=result["clean"])
         out["left_out"] += [dict(x, what=f"{tag} {x['what']}") for x in result["left_out"]]
-    out["risks"] += _feature_risks(tag, [f for f in out["items"] if f["check"] != "below_cut_line"])
+        try:  # the page's Features section and the release line: never stops the report
+            view = development_view(out, section, features, epics, stories, spikes, exact, current_sprint_number,
+                                    today, members)
+            # Only once the view is built: its owner actions, and the on-track count from them (one
+            # definition of "on track": a checked feature with no owner action and no finding).
+            out["items"] = view.pop("owner_items")
+            acted = ({x["key"] for x in out["items"] if rules.is_gap(x)}
+                     | {e["key"] for e in view["features"] if any(map(rules.is_gap, e["findings"]))})
+            counted = [e for e in view["features"] if e["status"] != "Closed"]
+            out.update(view=view, checked=len(counted), clean=sum(e["key"] not in acted for e in counted))
+            focus = [e for e in counted if _sets_colour(e)]  # the cards count the features in play
+            out["focus"] = {"checked": len(focus), "clean": sum(e["key"] not in acted for e in focus)}
+        except Exception as exc:  # noqa: BLE001 — shown under Left out, the rest still posted
+            out["left_out"].append({"what": f"{tag} Features section", "why": f"{type(exc).__name__}: {exc}"})
+    out["risks"] += _feature_risks(tag, [f for f in _risk_findings(out) if f["check"] != "below_cut_line"])
     if out["below_cut_line"] and not any(r["severity"] == RED and "SP over" in r["text"] for r in out["risks"]):
         out["risks"].append({"severity": RED, "text": f"{tag}: {len(out['below_cut_line'])} feature(s) below the cut line"})
+    _view_risk(out)
     return out
+
+
+def _risk_findings(out):
+    """The findings that raise the release's risks: the view's when it was built (one schedule
+    result per feature, as its badge and the release line show), of the features that set the
+    release colour (:func:`_sets_colour`); the shared checks' findings otherwise."""
+    if not out.get("view"):
+        return out["items"]
+    return [x for e in out["view"]["features"] if _sets_colour(e) for x in e["findings"]]
+
+
+def _view_risk(out):
+    """The release line's colour as a risk when no risk of that release is as severe: the top
+    post never says "No risks this week" while a release line is red or yellow (its view has
+    checks, such as a late large epic, the risk list does not name)."""
+    view = out.get("view") or {}
+    if view.get("colour") not in ("red", "yellow"):
+        return
+    severity = RED if view["colour"] == "red" else YELLOW
+    if any(r["text"].startswith(f"{out['release']}") and (r["severity"] == RED or severity == YELLOW)
+           for r in out["risks"]):
+        return
+    out["risks"].append({"severity": severity, "text": f"{out['release']} release: {view['reason']}"})
+
+
+def _still_refining(items, features, spikes, section, week, sprint_closed):
+    """"Still in refinement (KEY open)" for each checked feature whose refinement spike is open, as
+    in development: from the refinement sprint's second week (nothing is expected to close in the
+    first), yellow, red in its final week. A spike planned outside the refinement sprint keeps its
+    own (yellow) finding, which then names it the same way."""
+    spike_map = (spikes.get("spike_map") or {}) if isinstance(spikes, dict) else {}
+    window = (section.get("window") or {}).get("refinement_sprint")
+    try:
+        final = isinstance(window, dict) and _num(week) is not None and _num(week) >= sprint_weeks(window)
+    except (KeyError, TypeError, ValueError):
+        final = False
+    no_sme = {x["key"] for x in items if x["check"] == "no_sme"}
+    by_key = {f.get("key"): f for f in (features or {}).get("features") or []
+              if not (f.get("type") and f["type"] not in FEATURE_TYPES)}
+    for x in items:
+        s = spike_map.get(x["key"]) or {}
+        if x["check"] == "spike_not_in_refinement_sprint" and s.get("spike_key"):
+            x["label"] = f"still in refinement ({s['spike_key']} open, not in the refinement sprint)"
+    if sprint_closed or (_num(week) or 0) < 2:  # "refinement overdue" says it; week 1 is too early
+        return
+    for key, f in by_key.items():
+        s = spike_map.get(key) or {}
+        if (key not in no_sme and f.get("status") not in rules.FEATURE_DONE_STATUSES and s.get("spike_key")
+                and not s.get("spike_missing") and s.get("spike_status") not in (None, "Closed")
+                and s.get("spike_in_ref_sprint")):
+            items.append(refinement_finding(f, s, 1 if final else 0))
 
 
 def refinement_gaps(features, spikes, section, refinement_sprint_closed=False, epics=None, epic_issue_counts=None,
@@ -694,20 +1171,48 @@ def refinement_gaps(features, spikes, section, refinement_sprint_closed=False, e
     tag = section["release"]
     result = rules.refinement_findings(features, epics, spikes, epic_issue_counts, refinement_sprint_closed,
                                        FEATURE_TYPES)
-    items, spike_needed = result["findings"], 0
+    items, spike_needed, spike_keys = result["findings"], 0, set()
+    _still_refining(items, features, spikes, section, week, refinement_sprint_closed)
     if week == 1:
-        spike_needed = len({f["key"] for f in items if f["check"] == "no_refinement_spike"})
+        spike_keys = {f["key"] for f in items if f["check"] == "no_refinement_spike"}
+        spike_needed = len(spike_keys)
         items = [f for f in items if f["check"] != "no_refinement_spike"]
     out = {"kind": REFINEMENT, "release": tag, "phase": section["phase"],
            "refinement_sprint": _window_number(section, "refinement_sprint"),
            "items": items, "spike_needed": spike_needed, "checked": result["checked"], "clean": result["clean"],
-           "risks": _feature_risks(tag, items),
+           "risks": [],
            "left_out": [dict(x, what=f"{tag} {x['what']}") for x in result["left_out"]]}
+    unchecked = {}
     if epics is None:
         out["left_out"].append({"what": f"{tag} epic checks", "why": "epics not fetched"})
+        unchecked["Epics"] = "epics not fetched"
     elif epic_issue_counts is None:
         out["left_out"].append({"what": f"{tag} empty-epic check",
                                 "why": epic_issue_counts_why or "epic issues not fetched"})
+        unchecked["Epics"] = "empty epics (" + (epic_issue_counts_why or "epic issues not fetched") + ")"
+    try:  # the page's Features section and the release line: never stops the report
+        spike_map = (spikes.get("spike_map") or {}) if isinstance(spikes, dict) else {}
+        skipped = {k for k, s in spike_map.items() if isinstance(s, dict) and s.get("test_plan_check_skipped")}
+        out["view"] = refinement_view(out, features, spike_keys, unchecked, skipped)
+        # "Ready" from the page's own checklist, so the reply and the cards agree with it (a spike
+        # still open is not ready, even before it becomes an owner action).
+        out["clean"] = sum(e["colour"] == "green" and e["status"] != "Closed" for e in out["view"]["features"])
+        # A spike still open before the final week shows on the page only: not an owner action yet.
+        out["items"] = [x for x in out["items"] if x["check"] != "still_in_refinement"]
+        # The cards count the features in play (in focus, active), as the release line does.
+        focus = [e for e in out["view"]["features"] if _sets_colour(e)]
+        refined = 0
+        for e in focus:
+            s = spike_map.get(e["key"]) or {}
+            pre = s.get("feature_pre_refined", e["status"] in ("New", "Refinement"))
+            refined += s.get("spike_status") == "Closed" or bool(
+                s.get("spike_missing") and not pre and (s.get("spike_on_epic") or s.get("epics_appear_refined")))
+        out["focus"] = {"checked": len(focus), "clean": sum(e["colour"] == "green" for e in focus),
+                        "refined": refined}
+    except Exception as exc:  # noqa: BLE001 — shown under Left out, the rest still posted
+        out["left_out"].append({"what": f"{tag} Features section", "why": f"{type(exc).__name__}: {exc}"})
+    out["risks"] = _feature_risks(tag, _risk_findings(out))  # in-focus features, as the release colour
+    _view_risk(out)
     return out
 
 # ---------------------------------------------------------------- epic Target Version and QA Contact
@@ -720,7 +1225,7 @@ PARENT_FLAGGED_STATUSES = ("Backlog", "Closed")
 # Planning are still being refined). Drift is flagged only before work is done.
 ACTIVE_EPIC_STATUSES = ("To Do", "In Progress", "Dev Complete", "Testing", "Release Pending")
 DRIFT_EPIC_STATUSES = ("To Do", "In Progress")
-NO_QA_CONTACT = ("unassigned_jira",)  # placeholder account used for "no QA Contact"
+NO_QA_CONTACT = ("unassigned_jira",)  # the account law 12 sets for "no QE needed" (deliberate, not missing)
 DRIFT_LABEL = "Target Version \u2260 feature"  # the epic's Target Version differs from its parent's
 DRIFT_QUESTION = "retarget, split or keep?"
 # (check id, label in the section header), in the order labels are listed for an epic.
@@ -733,6 +1238,7 @@ EPIC_CHECKS = (
 # Not a decision 0024 check, but listed with the epic; the epic goes on the Scrum Master's line.
 NO_ASSIGNEE = ("no_assignee", "no assignee")
 _EPIC_SECTION = "Epic Target Version and QA Contact checks"
+_EPIC_NO_QA = dict(EPIC_CHECKS)["no_qa_contact"]  # its label in the Epic fields reply
 
 
 def _text(value):
@@ -836,8 +1342,8 @@ def epic_field_gaps(epics, parent_batches=(), previous_flagged=None):
        parent's (a parent with several versions matches any of them). From Dev
        Complete on, finished work keeps its release.
     2. ``no_target_version`` — any active epic with no Target Version.
-    3. ``no_qa_contact`` — any active epic with no QA Contact
-       (``unassigned_jira`` counts as none): "no QA Contact" when the parent
+    3. ``no_qa_contact`` — any active epic whose QA Contact is blank (``unassigned_jira``
+       is law 12's "no QE needed", set on purpose, so it is not flagged): "no QA Contact" when the parent
        has one, "no QA Contact, feature has none", or "no QA Contact, feature
        could not be read" (decision 0024; never the parent's QA Contact name).
     4. ``parent_backlog_or_closed`` — any active epic whose parent is in Backlog
@@ -895,7 +1401,7 @@ def epic_field_gaps(epics, parent_batches=(), previous_flagged=None):
         if (parent and versions and p_versions and _status_is(epic, *DRIFT_EPIC_STATUSES)
                 and any(v not in p_versions for v in versions)):
             out["checks"]["target_version_differs"].append(dict(base, detail=DRIFT_LABEL))
-        if _qa_contact(epic) is None:
+        if _text(epic.get("customfield_10470")) is None:  # blank; unassigned_jira is "no QE needed" (law 12)
             # Decision 0024: note when the parent (feature) has none too. Never its QA Contact's name.
             note = ("" if parent and _qa_contact(parent) else ", feature has none" if parent
                     else ", feature could not be read")
@@ -1262,9 +1768,27 @@ def sprint_health_failure(sprint, missing=()):
     return f"{NOT_POSTED}: {SPRINT_HEALTH} incomplete: " + ("; ".join(whys) or "no sprint health result")
 
 
-def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, epic_gaps=None, attached=False):
-    """Assemble the Slack post: a 3-line top post and at most 3 thread replies, plus every
-    finding for the HTML report.
+def release_checks_not_run(left_out, where="the attached report"):
+    """The top post's warnings for release sections left out ("5.2 release checks didn't run
+    (reason in the attached report)"), so a missing release section is never silent (2026-12-14). A
+    release with no schedule yet, or no release in progress, is not a warning. ``where``: where the
+    reason is (the attached report, or the thread's Left out line when nothing is attached)."""
+    out = []
+    for x in left_out or []:
+        what, why = str(x.get("what") or ""), str(x.get("why") or "")
+        if what.endswith(" release section") and not why.startswith(NO_SCHEDULE_YET):
+            out.append(f"{what[:-len(' release section')]} release checks didn't run (reason in {where})")
+        elif what == "Release sections":
+            out.append(f"release checks didn't run (reason in {where})")
+        elif what.endswith(" Features section"):  # its view failed: its health is not shown
+            out.append(f"{what[:-len(' Features section')]} release health isn't available (reason in {where})")
+    return list(dict.fromkeys(out))
+
+
+def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, epic_gaps=None, attached=False,
+                 bug_lines=None):
+    """Assemble the Slack post: a short top post (title, sprint health, one line per release in
+    progress, the people count) and at most 3 thread replies, plus every finding for the HTML report.
 
     ``sprint`` is :func:`sprint_health` output (or None); ``sections`` are
     :func:`release_health` / :func:`refinement_gaps` outputs; ``missing`` lists
@@ -1274,8 +1798,8 @@ def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, e
     informational: it never changes the top post. ``attached``: the HTML report
     is attached in the thread (the top post says so).
 
-    Top post: status and where we are; the biggest risk (or "No risks this
-    week"); "N people have items" (no names). ``cc``: the CC line mentioning
+    Top post: status and where we are; the sprint health line (:func:`sprint_line`) and one
+    line per release in progress (:func:`release_line`); "N people have items" (no names). ``cc``: the CC line mentioning
     everyone with items, the weekly report's thread reply (:func:`cc_replies`:
     several replies when one would pass Slack's limit). Replies, in order:
     sprint health; release or refinement health (all sections in one reply;
@@ -1288,9 +1812,11 @@ def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, e
     every section's detail (:func:`weekly_report_files.weekly_post`); the
     replies are each section's Slack text. Returns ``{"top_post",
     "top_post_text", "replies", "action_count", "people", "cc", "findings",
-    "team_actions", "left_out"}``: ``findings`` (``{"section", "owner", "key",
+    "team_actions", "left_out", "status_lines"}``: ``findings`` (``{"section", "owner", "key",
     "labels"}``, everyone) and ``team_actions`` (``{"section", "text", "owner",
-    "keys"}``) feed the HTML report.
+    "keys"}``) feed the HTML report. ``status_lines``: the ``bug_lines``
+    (``_bug_rules.bug_lines``), the weekly post's first thread reply (OCPEDGE-3114: counts and who
+    acts, the page names the issues).
     """
     left_out_sprint = []
     if sprint and sprint.get("skipped"):
@@ -1315,7 +1841,7 @@ def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, e
                 if e["key"]:
                     findings.append({"section": section, "owner": owner, "key": e["key"], "labels": list(e["labels"])})
 
-    epic_no_owner = set()
+    epic_no_owner, epic_no_qa = set(), set()
     epic_lines, epic_left_out, epic_ok = [], [], None
     if epic_gaps is not None:
         try:
@@ -1323,7 +1849,7 @@ def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, e
                 raise TypeError("not an epic_field_gaps result")
             # Validate the whole section before it changes anything else in the report.
             omitted = [{"what": str(x["what"]), "why": str(x["why"])} for x in epic_gaps["left_out"]]
-            no_owner = set()
+            no_owner, no_qa = set(), set()
             lines, groups, ok = [], {}, None
             if not epic_gaps["flagged"]:
                 if epic_gaps.get("complete"):  # "all complete" only after a complete run
@@ -1335,12 +1861,16 @@ def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, e
                 groups = _entries(epic_findings, team_owner, new_keys=new_keys)
                 block, owners = _owner_block(groups, mentions)
                 # An epic's missing owner is shown here (any owner: everyone is in the HTML report).
-                no_owner = {e["key"] for o in owners for e in groups[o] if NO_ASSIGNEE[1] in e["labels"]}
+                # Every owner's epics, those in "+ N more people in the attached file" included: the
+                # reply points to the HTML report, which lists them all, so each shows once.
+                listed = [e for o in owners for e in groups[o]]
+                no_owner = {e["key"] for e in listed if NO_ASSIGNEE[1] in e["labels"]}
+                no_qa = {e["key"] for e in listed if any(str(x).startswith(_EPIC_NO_QA) for x in e["labels"])}
                 lines = _epic_lines(epic_gaps) + _group("Owners", block)
         except (AttributeError, KeyError, TypeError, ValueError):
             epic_left_out = [{"what": _EPIC_SECTION, "why": "result not readable"}]
         else:
-            epic_lines, epic_ok, epic_left_out, epic_no_owner = lines, ok, omitted, no_owner
+            epic_lines, epic_ok, epic_left_out, epic_no_owner, epic_no_qa = lines, ok, omitted, no_owner, no_qa
             count_people(groups)  # everyone tagged counts, epic fields included
             collect("Epic fields", groups)
 
@@ -1355,9 +1885,11 @@ def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, e
         team_actions += [{"section": SPRINT_HEALTH, "text": _cap(t), "owner": team_owner, "keys": []}
                          for t in sprint.get("team_items", ())]
     if sections:
-        # Not repeated across replies: an epic's missing owner is shown once, in epic fields.
+        # Not repeated across replies: an epic's missing owner or QA Contact is shown once, in epic
+        # fields, when that reply lists it (another project's epic, or an incomplete fetch, keeps it here).
         section_findings = [(sec, f) for sec in sections for f in sec["items"]
-                            if not (f["check"] == "epic_no_owner" and f.get("epic") in epic_no_owner)]
+                            if not (f["check"] == "epic_no_owner" and f.get("epic") in epic_no_owner)
+                            and not (f["check"] == "epic_no_qa_contact" and f.get("epic") in epic_no_qa)]
         no_sme = sorted({f["key"] for _, f in section_findings if f["check"] == "no_sme"}, key=_key_number)
         team = []
         if no_sme:  # one line for the leads, tagging the Scrum Master
@@ -1395,12 +1927,24 @@ def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, e
     if sprint:
         where.append(f"{sprint['sprint']}, {_sprint_when(sprint)}")
     where += [f"{s['release']} {s['phase']}" for s in sections]
-    top = [f"{status} *Edge weekly health · " + (" · ".join(where) or "sprint data not available") + "*"]
-    if risks:
-        biggest = next((r for r in risks if r["severity"] == RED), risks[0])
-        top.append(f"*Biggest risk:* {biggest['text']}")
-    else:
-        top.append("No risks this week" + (f": {_sprint_figures(sprint)}" if sprint else ""))
+    not_run = release_checks_not_run(all_left_out, "the attached report" if attached else "the thread")
+    top = [f"{status} *Edge weekly health · " + (" · ".join(where) or "sprint data not available") + "*"
+           + "".join(f" · ⚠️ {w}" for w in not_run)]
+    # Two parts under the title: sprint health, then each release in progress (OCPEDGE-3114).
+    if sprint:
+        top.append(sprint_line(sprint))
+    for sec in sections:
+        if sec.get("view"):
+            top.append(release_line(sec["view"]))
+        elif sec.get("risks"):  # its Features view failed: its own risks still explain the colour
+            colour = "red" if any(r["severity"] == RED for r in sec["risks"]) else "yellow"
+            tag = sec["release"]
+            top.append(f"{DOTS[colour]} {tag} release is {colour}: " + "; ".join(
+                r["text"].removeprefix(f"{tag}: ").removeprefix(f"{tag} release: ")
+                for r in sorted(sec["risks"], key=lambda r: r["severity"] != RED)))
+    if len(top) == 1:  # an all-clear only when every check ran (a skipped sprint health is not one)
+        skipped = any(isinstance(x, dict) and x.get("what") == SPRINT_HEALTH for x in all_left_out)
+        top.append("Health checks not available this week" if not_run or skipped else "No risks this week")
     ranked = sorted(people, key=lambda p: (-people[p], p.casefold()))
     third = f"{len(ranked)} {'person has' if len(ranked) == 1 else 'people have'} items"
     if attached and ranked:
@@ -1410,7 +1954,8 @@ def build_report(sprint, sections, missing=(), mentions=None, team_owner=None, e
     action_count = sum(len(p.get("items", [])) + len(p.get("team_items", [])) for p in parts)
     return {"top_post": top, "top_post_text": "\n".join(top), "replies": [_bounded("\n".join(r)) for r in replies],
             "action_count": action_count, "people": ranked, "cc": cc, "findings": findings,
-            "team_actions": team_actions, "left_out": all_left_out}
+            "team_actions": team_actions, "left_out": all_left_out,
+            "status_lines": list(bug_lines or [])}
 
 
 # ---------------------------------------------------------------- shared fetches (weekly report)

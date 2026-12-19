@@ -543,6 +543,42 @@ class SprintValueTest(unittest.TestCase):
             self.assertIn("TEST-250: sprint value was shortened", out["fetch"]["problems"][0])
             self.assertIn("result_page", out["issues"][0]["sprint_data_incomplete"])
 
+    def test_color_status_reaches_the_feature(self):
+        page = "Found 1 issues (showing 1):\n" + block("TEST-1", type_="Feature", extra=("customfield_10712: Green",))
+        self.assertEqual({"value": "Green"}, ad.adapt_fetch({"pages": [{"text": page}]})["issues"][0]["customfield_10712"])
+        self.assertNotIn("customfield_10712", ad.adapt_fetch({"pages": [{"text": "Found 1 issues (showing 1):\n"
+                                                                         + block("TEST-1")}]})["issues"][0])
+
+    def test_a_velocity_fetch_credits_a_shortened_sprint_value_by_resolution_date(self):
+        shortened = SPRINT_FULL.split("; ")[0] + " +1 more"
+        window = ["2024-03-01", "2024-03-25"]  # the closed sprint this velocity page is for
+        out = ad.adapt_fetch({"sprint_window": window,
+                              "pages": [{"text": SAMPLE_SPRINTS.replace(SPRINT_FULL, shortened)}]})
+        self.assertTrue(out["fetch"]["complete"])
+        self.assertEqual([], out["issues"][0]["customfield_10020"])
+        self.assertNotIn("sprint_data_incomplete", out["issues"][0])
+        unresolved = SAMPLE_SPRINTS.replace(SPRINT_FULL, shortened).replace(" | Resolved: 2024-03-18", "")
+        out = ad.adapt_fetch({"sprint_window": window, "pages": [{"text": unresolved}]})
+        self.assertFalse(out["fetch"]["complete"])  # no resolution date: its sprints are still needed
+        last_day = ad.adapt_fetch({"sprint_window": ["2024-02-26", "2024-03-18"],
+                                   "pages": [{"text": SAMPLE_SPRINTS.replace(SPRINT_FULL, shortened)}]})
+        self.assertFalse(last_day["fetch"]["complete"])  # resolved on the last day: maybe the next sprint's
+        whole = SAMPLE_SPRINTS.replace(" | Resolved: 2024-03-18", "")
+        for pages in ((whole, unresolved), (unresolved, whole)):  # two copies, either order, no resolution date
+            got = ad.adapt_fetch({"sprint_window": window,
+                                  "parts": [{"project": None, "pages": [{"text": t}]} for t in pages]})
+            self.assertIn("TEST-250: sprint value was shortened", got["fetch"]["problems"][0])
+        cut = SAMPLE_SPRINTS.replace(SPRINT_FULL, shortened)
+        for pages in ((SAMPLE_SPRINTS, cut), (cut, SAMPLE_SPRINTS)):  # resolved in the window: either order agrees
+            got = ad.adapt_fetch({"sprint_window": window,
+                                  "parts": [{"project": None, "pages": [{"text": t}]} for t in pages]})
+            self.assertTrue(got["fetch"]["complete"], pages[0] is cut)
+            self.assertEqual(2, len(got["issues"][0]["customfield_10020"]))  # the whole copy's sprints kept
+        other = SAMPLE_SPRINTS.replace(SPRINT_FULL, SPRINT_FULL.split("; ")[1])  # a different whole history
+        got = ad.adapt_fetch({"sprint_window": window,
+                              "parts": [{"project": None, "pages": [{"text": t}]} for t in (cut, SAMPLE_SPRINTS, other)]})
+        self.assertFalse(got["fetch"]["complete"])  # the two whole copies disagree
+
     def test_cut_off_entry_without_ellipsis_is_incomplete(self):
         sprints, problem = ad.parse_sprint_value("Sprint A (id 1, closed); Sprint B (id 2, closed")
         self.assertEqual([s["id"] for s in sprints], [1])

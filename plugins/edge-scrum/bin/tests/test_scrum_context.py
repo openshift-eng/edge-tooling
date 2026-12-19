@@ -470,6 +470,11 @@ class TestPhase(unittest.TestCase):
         self.assertEqual(self._phase(self.master + dt.timedelta(days=1)), sc.PHASE_FINISHED)
         self.assertEqual(self._phase(_end(18)), sc.PHASE_FINISHED)
 
+    def test_branch_cut_ends_the_release_even_before_a_later_pencils_down(self):
+        m = dict(self.m, milestones=dict(self.m["milestones"], master_branch_open=_start(13)))
+        self.assertEqual(sc.phase_on(m, _start(13)), sc.PHASE_FINISHED)  # pencils down (sprint 14) is later
+        self.assertEqual(sc.phase_on(m, _start(12)), sc.PHASE_DEVELOPMENT)  # before branch cut: unchanged
+
     def test_no_schedule(self):
         m = sc.map_release("9.7", SCHEDULES, SPRINTS)
         self.assertEqual(sc.phase_on(m, D(2030, 3, 1)), sc.NOT_SCHEDULED)

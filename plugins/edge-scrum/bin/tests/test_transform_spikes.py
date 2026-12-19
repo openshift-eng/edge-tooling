@@ -244,6 +244,17 @@ class TestTestPlanClassifiers(unittest.TestCase):
     def test_refinement_spike_default(self):
         assert is_test_plan_spike({"summary": "Refine X", "assignee": "Bob"}, "Alice") is False
 
+    def test_a_refinement_spike_owned_by_the_qa_contact_stays_a_refinement_spike(self):
+        # OCPSTRAT-3965: its QA Contact owns both spikes; "Refine" in the summary decides.
+        assert is_test_plan_spike({"summary": "Spike: Refine MicroShift release and rebase V5.2",
+                                   "assignee": "Evgeny Slutsky"}, "Evgeny Slutsky") is False
+        assert is_test_plan_spike({"summary": "Spike: Test plan for MicroShift release and rebase V5.2",
+                                   "assignee": "Evgeny Slutsky"}, "Evgeny Slutsky") is True
+
+    def test_a_word_that_only_starts_with_refine_is_no_refinement_spike(self):
+        assert is_test_plan_spike({"summary": "Spike: assess refinery integration", "assignee": "Alice"},
+                                  "Alice") is True
+
     def test_is_unassigned_qa(self):
         for v in ("unassigned_jira", "None", "", None, "  UNASSIGNED_JIRA  "):
             assert is_unassigned_qa(v) is True

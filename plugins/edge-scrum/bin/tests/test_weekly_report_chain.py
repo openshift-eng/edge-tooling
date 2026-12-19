@@ -660,7 +660,7 @@ class LegacyRun:
             issues = json.load(fh)
         return cr.sprint_health(issues, cur, self.today, mode, velocity, self.sprint_avail,
                                 adapted["skipped_signals"], links_complete, velocity_reason=reason,
-                                links_problems=links_problems)
+                                links_problems=links_problems, roster=self.roster)
 
     # -- release-health steps 3 and 4
     def _batched(self, name, keys, size, jql_of, items_of):
@@ -752,15 +752,19 @@ class LegacyRun:
         bugs_file = self.box.run("transform-bugs.py", "--input", self.box.issues("bugs", bugs), "--today", self.today,
                                  "--output", "bugs.json")
         bc = window["branch_cut_sprint"]["number"]
-        entries = [s for s in self.release_results[tag]["sprint_availability"] if s["number"] <= bc]
+        pd = window.get("pencils_down_sprint")
+        pd = pd.get("number") if isinstance(pd, dict) else None
+        end = pd if isinstance(pd, int) and pd <= bc else bc  # feature work ends at pencils down
+        entries = [s for s in self.release_results[tag]["sprint_availability"] if s["number"] <= end]
         capacity = cr.release_capacity(velocity, entries, self.today)
         features, spikes = self._spikes(features_fetch, window, True)  # step 8: the refinement sprint is closed
-        args = ["--features", os.path.join(self.box.path, "features.json"), "--epics", epics_file,
+        args = ["--features", self.box.write("planning_features.json", cr.planning_features(features)),
+                "--epics", epics_file,
                 "--stories", stories_file, "--bugs", bugs_file, "--roster", self.roster_file,
                 "--remaining-sprints", str(capacity["remaining_sprints"]),
                 "--availability", capacity["availability_csv"],
                 "--version", tag, "--today", self.today, "--first-sprint", str(window["refinement_sprint"]["number"]),
-                "--pencils-down", str(bc), "--focus-priorities", "Blocker,Critical,Major",
+                "--pencils-down", str(end), "--focus-priorities", "Blocker,Critical,Major",
                 "--include-lower-when", "Refinement", "--no-hidden-scope-estimate", "--output", "checks.json"]
         if velocity is not None:
             args += ["--velocity-file", self.box.write("release_velocity.json",
@@ -782,7 +786,8 @@ class LegacyRun:
                                  features=features, epics=epics, spikes=spikes,
                                  stories=self.box.read(os.path.basename(stories_file)), links=links,
                                  links_unread=unread, current_sprint_number=self.ctx["current_sprint"]["number"],
-                                 links_problems=problems)
+                                 links_problems=problems, today=self.today,
+                                 members=[m["username"] for m in self.roster["members"]])
 
     # -- owners, build and post (steps 5 and 6)
     def epic_fields(self):
@@ -1054,7 +1059,7 @@ class WeeklyRun(LegacyRun):
             issues = json.load(fh)
         return cr.sprint_health(issues, cur, self.today, mode, velocity, self.sprint_avail,
                                 adapted["skipped_signals"], links_complete, velocity_reason=reason,
-                                links_problems=links_problems)
+                                links_problems=links_problems, roster=self.roster)
 
     def spikes_from(self, tag, features_fetch, spikes_fetch, refinement_closed):
         self.complete("refinement-sprint spikes", spikes_fetch)
@@ -1116,16 +1121,20 @@ class WeeklyRun(LegacyRun):
         bugs_file = self.box.run("transform-bugs.py", "--input", self.box.issues(f"bugs_{tag}", bugs),
                                  "--today", self.today, "--output", f"bugs_{tag}.json")
         bc = window["branch_cut_sprint"]["number"]
-        entries = [s for s in self.release_results[tag]["sprint_availability"] if s["number"] <= bc]
+        pd = window.get("pencils_down_sprint")
+        pd = pd.get("number") if isinstance(pd, dict) else None
+        end = pd if isinstance(pd, int) and pd <= bc else bc  # feature work ends at pencils down
+        entries = [s for s in self.release_results[tag]["sprint_availability"] if s["number"] <= end]
         capacity = cr.release_capacity(velocity, entries, self.today)
         self.take_left(data["names"]["ref_spikes"][tag])
         features, spikes = self.spikes_from(tag, f, data["fetched"][data["names"]["ref_spikes"][tag]], True)
-        args = ["--features", os.path.join(self.box.path, f"features_{tag}.json"), "--epics", epics_file,
+        args = ["--features", self.box.write(f"planning_features_{tag}.json", cr.planning_features(features)),
+                "--epics", epics_file,
                 "--stories", stories_file, "--bugs", bugs_file, "--roster", self.roster_file,
                 "--remaining-sprints", str(capacity["remaining_sprints"]),
                 "--availability", capacity["availability_csv"],
                 "--version", tag, "--today", self.today, "--first-sprint", str(window["refinement_sprint"]["number"]),
-                "--pencils-down", str(bc), "--focus-priorities", "Blocker,Critical,Major",
+                "--pencils-down", str(end), "--focus-priorities", "Blocker,Critical,Major",
                 "--include-lower-when", "Refinement", "--no-hidden-scope-estimate", "--output", f"checks_{tag}.json"]
         if velocity is not None:
             args += ["--velocity-file", self.box.write("release_velocity.json",
@@ -1147,7 +1156,8 @@ class WeeklyRun(LegacyRun):
                                  features=features, epics=epics, spikes=spikes,
                                  stories=self.box.read(f"stories_{tag}.json"), links=links,
                                  links_unread=unread, current_sprint_number=self.ctx["current_sprint"]["number"],
-                                 links_problems=problems)
+                                 links_problems=problems, today=self.today,
+                                 members=[m["username"] for m in self.roster["members"]])
 
     def __call__(self, active):
         self.active = active
@@ -1382,7 +1392,10 @@ EPIC_REPLY = (
 NORMAL_WEEK_2 = (
     (
         '🔴 *Edge weekly health · Test Sprint 14, week 2 · 9.2 development*\n'
-        '*Biggest risk:* 1 sprint issue(s) blocked\n'
+        '🔴 Sprint health is red: 1 sprint issue(s) blocked\n'
+        '🔴 9.2 release is red: 1 of 3 features 0% done late in development, 1 feature blocked, 1 feature '
+        'still in refinement, 1 feature with no SME · 2 development sprints left. Red because 3 of 3 features in '
+        'play have a serious problem (a third of them or more makes the release red).\n'
         "2 people have items · everyone's items, filterable by name, in the thread"
     ),
     (
@@ -1396,7 +1409,7 @@ NORMAL_WEEK_2 = (
     ),
     (
         '*:rocket: 9.2 release health · development*\n'
-        '> Scope *8 SP* vs capacity *21 SP* · 25% of development expected done\n'
+        '> Scope *8 SP* vs capacity *13 SP* · 33% of development expected done\n'
         '> 0 of 3 features on track\n'
         '\n'
         '*Team action*\n'
@@ -1404,8 +1417,10 @@ NORMAL_WEEK_2 = (
         '\n'
         '*Owners*\n'
         '• <@U000TEST1>\n'
-        '    ◦ <https://redhat.atlassian.net/browse/FEAT-20|FEAT-20>: refinement overdue, behind schedule: 0% done vs 25% expected\n'
-        '    ◦ <https://redhat.atlassian.net/browse/FEAT-30|FEAT-30>: blocked by BUG-77'
+        '    ◦ <https://redhat.atlassian.net/browse/FEAT-20|FEAT-20>: 0% done with 2 development sprints left, '
+        'epic TEST-200 has no QA Contact, epic TEST-200 not sized, still in refinement (TEST-920 open)\n'
+        '    ◦ <https://redhat.atlassian.net/browse/FEAT-30|FEAT-30>: blocked by BUG-77, epic TEST-300 has no QA Contact, '
+        'epic TEST-300 not sized'
     ),
     (EPIC_REPLY +
         '\n'
@@ -1416,8 +1431,9 @@ NORMAL_WEEK_2 = (
 # The same week with the features fetch failed after its retry: posted without the release section.
 SECTION_FAILED_WEEK_2 = (
     (
-        '🔴 *Edge weekly health · Test Sprint 14, week 2*\n'
-        '*Biggest risk:* 1 sprint issue(s) blocked\n'
+        # A release section left out is said on line 1 (OCPEDGE-3114, never silent).
+        "🔴 *Edge weekly health · Test Sprint 14, week 2* · ⚠️ 9.2 release checks didn't run (reason in the attached report)\n"
+        '🔴 Sprint health is red: 1 sprint issue(s) blocked\n'
         "2 people have items · everyone's items, filterable by name, in the thread"
     ),
     NORMAL_WEEK_2[1],
@@ -1436,7 +1452,7 @@ class PayloadTest(unittest.TestCase):
         posted, report = weekly(day(14, 2), 14)
         self.assertEqual(posted[0], "\n".join(report["top_post"]))
         self.assertEqual(posted[1:], report["replies"])
-        self.assertEqual(len(posted[0].splitlines()), 3)
+        self.assertEqual(len(posted[0].splitlines()), 4)  # title, sprint health, 9.2 release, people
         self.assertEqual(budget_problems(report), [])
 
     def test_the_line_list_is_not_a_message(self):
@@ -1476,13 +1492,14 @@ class SprintWeekTest(unittest.TestCase):
 
     def test_final_week_stages_and_no_projection(self):
         final, _ = weekly(day(14, 3), 14, final_week_mix)
-        self.assertEqual(final[0].splitlines()[1], "*Biggest risk:* Burndown behind: 5 of 14 SP done, 10.2 expected")
+        self.assertTrue(final[0].splitlines()[1].startswith(
+            "🔴 Sprint health is red: Burndown behind: 5 of 14 SP done, 10.2 expected"), final[0])
         self.assertIn("6 still open (9 SP): 2 in review or testing (3 SP), 3 in progress or to do (5 SP), "
                       "1 other status (1 SP)", final[1])
         self.assertNotIn("projected", "\n".join(final))
         self.assertNotIn("re-scope", "\n".join(final))
         week2, _ = weekly((_start(14) + dt.timedelta(days=10)).isoformat(), 14, final_week_mix)  # week 2, behind
-        self.assertIn("*Biggest risk:* Burndown behind: 5 of 14 SP done, 7 expected; projected to finish 9 days after "
+        self.assertIn("Burndown behind: 5 of 14 SP done, 7 expected; projected to finish 9 days after "
                       "the sprint ends", week2[0])  # unchanged before the final week
         self.assertIn("Re-scope the sprint", week2[1])
         self.assertIn("Test Sprint 14, week 2", week2[0])
@@ -1492,10 +1509,11 @@ class ReleasePhaseTest(unittest.TestCase):
     def test_development_runs_every_feature_check(self):
         posted, _ = weekly(day(14, 2), 14)
         release = posted[2]
-        self.assertTrue(release.startswith("*:rocket: 9.2 release health · development*\n> Scope *8 SP* vs capacity *21 SP*"))
-        self.assertIn("25% of development expected done\n> 0 of 3 features on track", release)
+        self.assertTrue(release.startswith("*:rocket: 9.2 release health · development*\n> Scope *8 SP* vs capacity *13 SP*"))
+        self.assertIn("33% of development expected done\n> 0 of 3 features on track", release)
         self.assertIn("• Assign SMEs to 1 feature (<@U000TEST3>): <https://redhat.atlassian.net/browse/FEAT-10|FEAT-10>", release)
-        self.assertIn("|FEAT-20>: refinement overdue, behind schedule: 0% done vs 25% expected", release)
+        self.assertIn("|FEAT-20>: 0% done with 2 development sprints left", release)
+        self.assertIn("still in refinement (TEST-920 open)", release)
         self.assertIn("|FEAT-30>: blocked by BUG-77", release)
         self.assertNotIn("9.2", _left_out(posted))  # nothing of the release section left out
 
@@ -1540,7 +1558,8 @@ class ReleasePhaseTest(unittest.TestCase):
         self.assertNotIn("features_closed", run.calls)
         self.assertEqual(len(run.calls["feature_gate"]), 2)
         self.assertEqual(posted, weekly_run(day(14, 2), 14, change, legacy=True)[0].posted)  # the old key re-fetch
-        self.assertIn("60 of 60 features on track", posted[2])
+        # No feature has epics in development: each has an owner action, so none is on track.
+        self.assertIn("0 of 60 features on track", posted[2])
         self.assertNotIn("below the cut line", "\n".join(posted))
         self.assertIn("9.2 cut line: features did not fit on one rank-ordered page", _left_out(posted))
 
@@ -1820,7 +1839,7 @@ class ReleaseGateChainTest(unittest.TestCase):
             "🔴 *Edge weekly health · Test Sprint 14, week 2 · 9.2 development*"))
         self.assertTrue(run.posted[2].startswith("*:rocket: 9.2 release health · development*"))
         self.assertIn("|FEAT-30>: blocked by BUG-77", run.posted[2])  # read from the set issuelinks field
-        self.assertIn("refinement overdue", run.posted[2])  # spike links read from the set field
+        self.assertIn("still in refinement", run.posted[2])  # spike links read from the set field
         self.assertTrue(run.posted[3].startswith("*:books: Epic fields*"))
         self.assertEqual(budget_problems(report), [])
 

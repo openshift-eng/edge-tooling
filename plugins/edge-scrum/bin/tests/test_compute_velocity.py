@@ -183,6 +183,17 @@ class TestComputeSprintVelocity(unittest.TestCase):
             sprint_start="2026-06-01", sprint_end="2026-06-30")
         assert sp == 5 and count == 1 and skipped == 0
 
+    def test_a_boundary_day_resolution_counts_in_one_sprint(self):
+        roster = _roster("a@x.com")
+        issue = _issue("S-1", status="Closed", sp=3, assignee="a@x.com", sprints=[], resolved="2024-02-26")
+        ending = compute_sprint_velocity([issue], roster, sprint_id=249, sprint_start="2024-02-05",
+                                         sprint_end="2024-02-26")[0]
+        starting = compute_sprint_velocity([issue], roster, sprint_id=250, sprint_start="2024-02-26",
+                                           sprint_end="2024-03-18")[0]
+        assert (ending, starting) == (0, 3)
+        whole = _issue("S-2", status="Closed", sp=3, assignee="a@x.com", sprints=[249], resolved="2024-02-26")
+        assert compute_sprint_velocity([whole], roster, sprint_id=249)[0] == 3  # its sprint decides
+
     def test_skipped_when_no_sprint_data(self):
         roster = _roster("a@x.com")
         issue = _issue("S-1", status="Closed", sp=5, assignee="a@x.com",

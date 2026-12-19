@@ -178,13 +178,20 @@ def extract_display_name(field_value, fallback="None"):
         inner = field_value.get("value")
         if isinstance(inner, dict):
             field_value = inner
-        return (
-            field_value.get("displayName")
-            or field_value.get("display_name")
-            or field_value.get("name")
-            or fallback
-        )
-    return str(field_value) if field_value else fallback
+        name = field_value.get("displayName") or field_value.get("display_name") or field_value.get("name")
+        if not name:
+            return fallback
+        m = JIRA_MENTION_RE.match(str(name).strip())  # markup in a dictionary's name too
+        return m.group(1).strip() if m else name
+    if not field_value:
+        return fallback
+    # chai-bot's query_jira prints a user field as Jira mention markup: keep the name only, so it
+    # is never posted to Slack as markup or counted as a second person.
+    m = JIRA_MENTION_RE.match(str(field_value).strip())
+    return m.group(1).strip() if m else str(field_value)
+
+
+JIRA_MENTION_RE = re.compile(r"^\[@([^\]]*)\]\(mention:[^)]+\)$")  # [@Name](mention:<accountId>)
 
 
 # --- Roster matching ---

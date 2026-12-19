@@ -8,6 +8,7 @@ import datetime as dt
 import os
 import sys
 import unittest
+from unittest import mock
 from importlib import import_module
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -125,7 +126,65 @@ class ReleaseInputsTest(unittest.TestCase):
         known = cr.release_health(self.CHECKS, self.SECTION, features=self.FEATURES,
                                   epics={"feature_to_epics": {}, "epics": []}, spikes={"spike_map": {}},
                                   stories={"stories": []}, links={}, current_sprint_number=14)
-        self.assertIn("> 1 of 1 feature on track", cr.build_report(None, [known])["replies"][0])
+        # TEST-1 has no epics with 3 development sprints left: an owner action, so not on track.
+        self.assertIn("> 0 of 1 feature on track", cr.build_report(None, [known])["replies"][0])
+
+    def known(self, epics=None, stories=None):
+        return cr.release_health(self.CHECKS, self.SECTION, features=self.FEATURES,
+                                 epics=epics or {"feature_to_epics": {}, "epics": []}, spikes={"spike_map": {}},
+                                 stories=stories or {"stories": []}, links={}, current_sprint_number=14)
+
+    def test_the_on_track_count_agrees_with_the_owner_actions(self):
+        # First sprint of a two-sprint development window: 0% expected, so the shared checks pass the
+        # feature (its epic has an owner); the tier is red, 0% done with 2 sprints left.
+        section = {"release": "9.2", "phase": "development",
+                   "window": {"refinement_sprint": {"number": 12}, "branch_cut_sprint": {"number": 14}}}
+        epics = {"feature_to_epics": {"TEST-1": ["TEST-10"]},
+                 "epics": [{"key": "TEST-10", "status": "In Progress", "feature_key": "TEST-1",
+                            "assignee": "Erin Epic", "qa_contact": "Quinn Quality", "size": "M"}]}
+        stories = {"stories": [{"key": "TEST-11", "epic_key": "TEST-10", "status": "To Do", "sp": 3,
+                                "assignee": "alex@example.com", "assignee_display": "Alex Example"}]}
+        spikes = {"spike_map": {"TEST-1": {"spike_key": "TEST-5", "spike_status": "Closed", "spike_missing": False}}}
+        shared = cr.rules.development_findings(self.FEATURES, epics, spikes, stories, {}, 0.0, [], cr.FEATURE_TYPES)
+        self.assertEqual((1, 1, []), (shared["checked"], shared["clean"], shared["findings"]))
+        out = cr.release_health(self.CHECKS, section, features=self.FEATURES, epics=epics, spikes=spikes,
+                                stories=stories, links={}, current_sprint_number=13)
+        self.assertEqual(["zero_done_late"], [x["check"] for x in out["items"]])
+        self.assertEqual((1, 0), (out["checked"], out["clean"]))
+        self.assertIn("> 0 of 1 feature on track", cr.build_report(None, [out])["replies"][0])
+
+    def test_a_finished_features_leftover_findings_dont_set_the_release_colour(self):
+        # Release Pending with a stale Blocked label: an owner action, never a red release or a risk.
+        done = {"features": [dict(self.FEATURES["features"][0], status="Release Pending", labels=["Blocked"],
+                                  priority="Critical")]}
+        spikes = {"spike_map": {"TEST-1": {"spike_key": "TEST-5", "spike_status": "Closed", "spike_missing": False}}}
+        out = cr.release_health(self.CHECKS, self.SECTION, features=done, epics={"feature_to_epics": {}, "epics": []},
+                                spikes=spikes, stories={"stories": []}, links={}, current_sprint_number=14)
+        self.assertEqual(["blocked_label"], [x["check"] for x in out["items"]])
+        self.assertEqual(("green", "all 1 feature on track"), (out["view"]["colour"], out["view"]["reason"]))
+        self.assertEqual([], out["risks"])
+        # Nor the release-level refinement check: no spike and no epics on a finished feature.
+        out = cr.release_health(self.CHECKS, self.SECTION, features=done, epics={"feature_to_epics": {}, "epics": []},
+                                spikes={"spike_map": {}}, stories={"stories": []}, links={}, current_sprint_number=14)
+        self.assertEqual("green", out["view"]["colour"], out["view"]["reason"])
+        self.assertEqual([], out["risks"])
+        live = {"features": [dict(done["features"][0], status="In Progress")]}
+        out = cr.release_health(self.CHECKS, self.SECTION, features=live, epics={"feature_to_epics": {}, "epics": []},
+                                spikes=spikes, stories={"stories": []}, links={}, current_sprint_number=14)
+        self.assertEqual("red", out["view"]["colour"])
+
+    def test_owner_actions_change_only_once_the_features_view_is_built(self):
+        legacy = {"key": "TEST-1", "check": "behind_schedule", "label": "behind schedule", "owner": "Alex Example"}
+        epics = {"feature_to_epics": {"TEST-1": ["TEST-10"]},
+                 "epics": [{"key": "TEST-10", "status": "In Progress", "parent_key": "TEST-1"}]}
+        stories = {"stories": [{"key": "TEST-11", "epic_key": "TEST-10", "status": "To Do", "sp": 3}]}
+        shared = {"findings": [legacy], "checked": 1, "clean": 0, "left_out": []}
+        with mock.patch.object(cr.rules, "development_findings", return_value=shared), \
+                mock.patch.object(cr, "_view", side_effect=ValueError("boom")):
+            out = self.known(epics=epics, stories=stories)
+        self.assertNotIn("view", out)
+        self.assertEqual([legacy], out["items"])  # the shared checks' actions, untouched
+        self.assertIn("9.2 Features section", [x["what"] for x in out["left_out"]])
 
     def test_checks_whose_input_is_missing_are_named_not_counted_on_track(self):
         out = cr.release_health(self.CHECKS, self.SECTION, features=self.FEATURES, epics=None, spikes=None,
@@ -414,11 +473,13 @@ class TeamLevelOutputTest(unittest.TestCase):
     def test_top_post_is_three_lines_with_action_count(self):
         _, release, report = self._report()
         top = report["top_post"]
-        self.assertEqual(len(top), 3)
+        self.assertEqual(len(top), 4)  # title, sprint health, the release (from its risks: no Features view), people
+        self.assertEqual("🔴 9.1 release is red: scope 120 SP vs capacity 90 SP (PTO-adjusted (2.00 effective sprints)): "
+                         "30 SP over", top[2])
         self.assertTrue(top[0].startswith("🔴 *Edge weekly health · Test Sprint 11, week 1"))
         self.assertIn("9.1 pencils-down sprint", top[0])
-        self.assertTrue(top[1].startswith("*Biggest risk:* Sprint committed 30 SP vs capacity 21.6 SP"))
-        self.assertEqual(top[2], "2 people have items")  # names are on the CC line
+        self.assertTrue(top[1].startswith("🔴 Sprint health is red: Sprint committed 30 SP vs capacity 21.6 SP"))
+        self.assertEqual(top[3], "2 people have items")  # names are on the CC line
         self.assertEqual(report["cc"], ["CC: Alex Example, Quinn Quality"])
         self.assertEqual(release["below_cut_line"], ["FEAT-2", "FEAT-3"])
 
@@ -478,7 +539,7 @@ class TeamLevelOutputTest(unittest.TestCase):
         sprint = cr.sprint_health(clean, SPRINT, "2030-01-29", "capacity", velocity=24, availability=1.0)
         report = cr.build_report(sprint, [])
         self.assertEqual(report["top_post"][1],
-                         "No risks this week: committed 20 SP in 1 issue; capacity 24 SP "
+                         "🟢 Sprint health is green: committed 20 SP in 1 issue; capacity 24 SP "
                          "(velocity 24 × availability 1.00)")
         self.assertEqual(report["top_post"][2], "0 people have items")
         self.assertTrue(report["top_post"][0].startswith("🟢"))
@@ -512,10 +573,10 @@ class MidSprintTest(unittest.TestCase):
 
 class RefinementGapsTest(unittest.TestCase):
     def test_spike_gaps_and_owners(self):
-        features = {"features": [
-            {"key": "FEAT-1", "sme": "Alex Example", "qa_contact": "Quinn Quality"},
-            {"key": "FEAT-2", "sme": "None", "qa_contact": "unassigned_jira"},
-            {"key": "FEAT-3", "sme": "Alex Example", "qa_contact": "Quinn Quality"}]}
+        features = {"features": [  # in focus (Major): their gaps raise risks
+            {"key": "FEAT-1", "sme": "Alex Example", "qa_contact": "Quinn Quality", "priority": "Major"},
+            {"key": "FEAT-2", "sme": "None", "qa_contact": "unassigned_jira", "priority": "Major"},
+            {"key": "FEAT-3", "sme": "Alex Example", "qa_contact": "Quinn Quality", "priority": "Major"}]}
         base = {"spike_key": None, "spike_status": "Missing", "spike_missing": True, "spike_on_epic": False,
                 "epics_appear_refined": False, "spike_in_ref_sprint": False, "spike_overdue": False,
                 "test_plan_check_skipped": False, "test_plan_spike_missing": True,
@@ -532,10 +593,28 @@ class RefinementGapsTest(unittest.TestCase):
         self.assertEqual(found[("FEAT-1", "no refinement spike")], "Alex Example")
         self.assertEqual([k for k in found if k[0] == "FEAT-2"], [("FEAT-2", "no SME")])  # only "no SME"
         self.assertEqual(found[("FEAT-1", "test plan spike missing")], "Quinn Quality")  # the QE Lead
-        self.assertEqual(found[("FEAT-3", "spike not in the refinement sprint")], "Alex Example")
+        self.assertEqual(found[("FEAT-3", "still in refinement (TEST-60 open, not in the refinement sprint)")],
+                         "Alex Example")
+        # In the refinement sprint, an open spike is "still in refinement": yellow, red in its final week.
+        in_sprint = {"spike_map": dict(spikes["spike_map"], **{"FEAT-3": dict(spikes["spike_map"]["FEAT-3"],
+                                                                               spike_in_ref_sprint=True)})}
+        self.assertNotIn("still_in_refinement", [f["check"] for f in cr.refinement_gaps(
+            features, in_sprint, section, week=1)["items"]])  # week 1: too early to expect it closed
+        for week, check in ((2, "still_in_refinement"), (3, "still_in_refinement_late")):
+            got = cr.refinement_gaps(features, in_sprint, section, week=week)
+            shown = next(e for e in got["view"]["features"] if e["key"] == "FEAT-3")["findings"]
+            self.assertIn(("still in refinement (TEST-60 open)", check), [(f["label"], f["check"]) for f in shown])
+            # Week 2 is on the page only; the final week's red one is an owner action too.
+            self.assertEqual(week == 3, any(f["check"] == check for f in got["items"]))
         self.assertEqual(out["refinement_sprint"], 16)
         self.assertEqual([r["text"] for r in out["risks"]][:2],
                          ["9.2: 1 feature(s) have no SME", "9.2: 1 feature(s) with a missing or overdue refinement spike"])
+        # A lower-priority feature doesn't set the release colour, so its gaps raise no risk.
+        low = {"features": [dict(f, priority="Normal", status="New") for f in features["features"]]}
+        out = cr.refinement_gaps(low, spikes, section)
+        self.assertTrue(out["items"])  # the owner actions stay
+        self.assertFalse([r for r in out["risks"] if "no SME" in r["text"] or "refinement spike" in r["text"]],
+                         out["risks"])
 
 
 class NoEstimateTest(unittest.TestCase):
@@ -637,6 +716,23 @@ class BurndownWordingTest(unittest.TestCase):
         self.assertEqual(week2["team_items"], ["re-scope the sprint (26 SP left, burndown behind)"])  # unchanged
         self.assertIn("projected_finish", week2["burndown"])
 
+    def test_why_says_what_should_have_started_and_who_has_more_than_fits(self):
+        issues = {**ISSUES, "issues": [
+            dict(ISSUES["issues"][0], status="In Progress", assignee="alex@example.com"),
+            dict(ISSUES["issues"][1], status="To Do", assignee="alex@example.com", labels=["Parked"]),
+            dict(ISSUES["issues"][2], status="Review", assignee="quinn@example.com", sp=8)]}
+        roster = {"members": [{"username": "alex@example.com", "display_name": "Alex Example", "sp_target": 8},
+                              {"username": "quinn@example.com", "display_name": "Quinn Quality", "sp_target": 8}]}
+        out = cr.sprint_health(issues, dict(SPRINT, week=2), "2030-02-07", "mid-sprint", roster=roster)
+        self.assertEqual({"issues": 1, "sp": 13, "keys": ["TEST-2"]}, out["not_started"])
+        self.assertEqual((1, 1), (out["blocked"], out["parked"]))
+        # Alex: 26 SP to do or in progress, 8 SP x 11 of 22 days = 4 fit; Quinn's work is in review.
+        self.assertEqual(1, out["overloaded"])  # a count: no per-person load (decision 0018)
+        week1 = cr.sprint_health(issues, SPRINT, "2030-02-07", "mid-sprint", roster=roster)
+        self.assertNotIn("not_started", week1)  # the first week: nothing is late to start yet
+        self.assertIsNone(cr.sprint_health(issues, dict(SPRINT, week=3), "2030-02-18", "mid-sprint",
+                                           roster=roster)["overloaded"])  # the last day: the check-in has it
+
     def test_exact_biggest_risk_string(self):
         self.assertEqual(self._risk("2030-02-07", 4),
                          "Burndown behind: 4 of 30 SP done, 15 expected; "
@@ -733,7 +829,7 @@ class FinalWeekTest(unittest.TestCase):
         out = self._final([self._issue("TEST-1", "Closed", 8), self._issue("TEST-2", "Review", 1)])
         report = cr.build_report(out, [])
         self.assertEqual(report["top_post"][0], "🟢 *Edge weekly health · Test Sprint 11, final week*")
-        self.assertEqual(report["top_post"][1], "No risks this week: 8 of 9 SP done, 7.4 expected (On Track)")
+        self.assertEqual(report["top_post"][1], "🟢 Sprint health is green: 8 of 9 SP done, 7.4 expected (On Track)")
         self.assertNotIn("projected", report["top_post_text"] + "".join(report["replies"]))
 
 
