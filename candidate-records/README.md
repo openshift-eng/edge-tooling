@@ -69,10 +69,23 @@ Rules:
 - A missing record means "not yet validated" — report that; do not fall back
   to inferring status from Prow.
 
-## Update flow
+## Update flow — self-maintaining
 
-1. QE mints the record from the run's evidence when a candidate run
-   completes (scripts to automate this belong in `plugins/edge-ocp-rc`).
-2. Record changes land via pull request; `edge-approvers` review is the
-   approval mechanism that makes this "approved Edge-owned storage".
-3. Corrections are new PRs — records are never edited in place by automation.
+Record maintenance is automated; human input narrows to the judgment fields.
+
+**Machine-written (evidence).** The daily ci-monitor job reconciles records
+against Prow: for each candidate × topology, it looks for pinned-RC runs
+newer than the record's latest attempt and, when found, updates `attempts[]`
+and the evidence fields via a bot pull request. The credentials already
+exist — the step generates a GitHub token today, and chai-bot already holds
+merge rights in team repos. Evidence-only diffs can auto-merge once branch
+protection allowlists the bot; a landed attempt marks `triage` and
+`blocking` stale.
+
+**Human-approved (judgment).** Outcome classification, triage tickets, and
+blocking status are QE-owned. The monitor surfaces records with stale or
+`untracked` triage as "needs triage" rather than guessing.
+
+The loop: RC run completes → monitor reconciles → bot PR lands → the
+monitor's RC view reads the merged record. The only manual step is triage.
+
