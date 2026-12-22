@@ -9,6 +9,16 @@ reads these to report candidate status; it must not infer status from Prow
 `finished.json` alone, because job state does not distinguish infra failures
 from test failures and carries no triage.
 
+**Scope: EC/RC payloads only.** Nightly payload health is *not* recorded
+here — the monitor's existing dashboard flow already covers nightlies via
+Prow and Sippy aggregation, and nightlies need no per-payload verdict.
+Records exist because candidates are ship/no-ship decision points that
+require a curated, stable, addressable judgment; nightly streams are not.
+This keeps volume human-scale (a few dozen records per release cycle),
+which is what makes PR-reviewed storage viable. A missing record for a
+nightly payload means nothing; a missing record for a candidate means
+"not yet validated."
+
 ## Path convention
 
 ```text
