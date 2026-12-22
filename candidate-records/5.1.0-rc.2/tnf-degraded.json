@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "record_type": "rc-validation",
+  "candidate": {
+    "release": "5.1.0-rc.2",
+    "payload": "quay.io/openshift-release-dev/ocp-release:5.1.0-rc.2-x86_64",
+    "architecture": "x86_64"
+  },
+  "topology": "tnf",
+  "suite": "e2e-metal-ovn-two-node-fencing-degraded",
+  "outcome": "failed",
+  "outcome_detail": "TNF-specific steps passed (node-degradation, post-install validation); job failed on 2 sig-network-edge e2e tests",
+  "failures": [
+    "[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge Component_Route-Weight Alternate Backends and Weights for a route work well",
+    "[sig-network-edge][OTP][Level0] Network_Edge Component_DNS Check"
+  ],
+  "triage": {
+    "status": "untracked",
+    "tickets": []
+  },
+  "blocking": "unknown",
+  "attempts": [
+    {
+      "build_id": "2134446660216950784",
+      "launched_by": "gangway:chai-bot-cluster-reader",
+      "started": "2026-12-20T00:31:54Z",
+      "completed": "2026-12-20T07:36:51Z",
+      "prow": "https://prow.ci.openshift.org/view/gs/test-platform-results-public/logs/periodic-ci-openshift-release-main-nightly-5.1-e2e-metal-ovn-two-node-fencing-degraded/2134446660216950784"
+    }
+  ],
+  "related": {
+    "rc_verification_ticket": "CNF-31606",
+    "note": "Sibling suite (degraded-tn-suite, build 2134506827348447232) starved on the same equinix-edge-enablement quota slice during this run's lease hold; its rc.2 validation is still missing. RC job launches for the two suites should be serialized."
+  },
+  "recorded_by": "dhensel-rh",
+  "recorded_at": "2026-12-22T20:15:00Z"
+}

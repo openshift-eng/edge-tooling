@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "record_type": "rc-validation",
+  "candidate": {
+    "release": "5.1.0-rc.2",
+    "payload": "quay.io/openshift-release-dev/ocp-release:5.1.0-rc.2-x86_64",
+    "architecture": "x86_64"
+  },
+  "topology": "tnf",
+  "suite": "e2e-metal-ovn-two-node-fencing-degraded-tn-suite",
+  "outcome": "no_result",
+  "outcome_detail": "Infrastructure failure: could not acquire the equinix-edge-enablement quota lease for the full step timeout; zero tests executed. The payload imported successfully.",
+  "failures": [],
+  "triage": {
+    "status": "not_applicable",
+    "tickets": []
+  },
+  "blocking": "no",
+  "needs_rerun": true,
+  "attempts": [
+    {
+      "build_id": "2134506827348447232",
+      "launched_by": "gangway:chai-bot-cluster-reader",
+      "started": "2026-12-20T04:30:59Z",
+      "completed": "2026-12-20T06:33:17Z",
+      "prow": "https://prow.ci.openshift.org/view/gs/test-platform-results-public/logs/periodic-ci-openshift-release-main-nightly-5.1-e2e-metal-ovn-two-node-fencing-degraded-tn-suite/2134506827348447232"
+    }
+  ],
+  "related": {
+    "rc_verification_ticket": "CNF-31606",
+    "note": "The degraded suite (build 2134446660216950784) held the same quota slice 00:31-07:36 UTC the same night; this run's lease attempt (04:30-06:33) fell inside that window."
+  },
+  "recorded_by": "dhensel-rh",
+  "recorded_at": "2026-12-22T20:15:00Z"
+}

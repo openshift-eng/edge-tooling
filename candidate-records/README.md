@@ -1,0 +1,68 @@
+# Candidate Records
+
+Curated RC/EC validation records for OpenShift edge topologies, one JSON
+object per **release × topology × suite**. These are the team's *recorded
+judgment* of a candidate payload's validation state — distinct from Prow
+artifacts, which are raw job evidence. The Edge CI Monitor
+(`openshift/edge-tooling/ci-monitor` step, [OCPEDGE-3357](https://redhat.atlassian.net/browse/OCPEDGE-3357))
+reads these to report candidate status; it must not infer status from Prow
+`finished.json` alone, because job state does not distinguish infra failures
+from test failures and carries no triage.
+
+## Path convention
+
+```text
+candidate-records/<release>/<topology>-<suite>.json
+```
+
+Example: `candidate-records/5.1.0-rc.2/tnf-degraded.json`
+
+## Schema
+
+| Field | Meaning |
+|-------|---------|
+| `schema_version` | Always `1` |
+| `record_type` | `rc-validation` (EC types may follow) |
+| `candidate.release` | e.g. `5.1.0-rc.2` |
+| `candidate.payload` | The pinned release image the run tested |
+| `candidate.architecture` | e.g. `x86_64` |
+| `topology` | `sno`, `tna`, `tnf` |
+| `suite` | The ci-operator target (Prow job suffix) |
+| `outcome` | `passed`, `failed`, `no_result` (infra-only failure; zero tests executed) |
+| `outcome_detail` | One-line human summary |
+| `failures` | Failing test names, when `outcome` is `failed` |
+| `triage` | `{status, tickets}` — `untracked` until linked |
+| `blocking` | Whether this blocks the candidate: `yes`, `no`, `unknown` |
+| `attempts[]` | Per-run evidence: build ID, launcher, timestamps, Prow URL |
+| `related` | Cross-links (verification ticket, sibling runs) |
+| `recorded_by` / `recorded_at` | Minting provenance |
+
+A record that describes an *incomplete* validation (`failed` with untracked
+failures, or `no_result`) is a valid record. The record's job is to carry the
+honest state — including "not yet validated" — not to pretend completion.
+
+## Monitor read contract
+
+The `ci-monitor` step already generates a GitHub token
+(`gh-token generate`) with access to this repository. Read a record with:
+
+```bash
+gh api "repos/openshift-eng/edge-tooling/contents/candidate-records/<release>/<record>.json" \
+    --jq .content | base64 -d
+```
+
+Rules:
+
+- Report **pass/fail plus record identity only** (release, topology, suite,
+  outcome). Do not print or upload the record body to job logs or
+  `ARTIFACT_DIR` — Prow artifacts are public.
+- A missing record means "not yet validated" — report that; do not fall back
+  to inferring status from Prow.
+
+## Update flow
+
+1. QE mints the record from the run's evidence when a candidate run
+   completes (scripts to automate this belong in `plugins/edge-ocp-rc`).
+2. Record changes land via pull request; `edge-approvers` review is the
+   approval mechanism that makes this "approved Edge-owned storage".
+3. Corrections are new PRs — records are never edited in place by automation.

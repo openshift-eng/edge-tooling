@@ -14,6 +14,7 @@ Edge Tooling is a multi-tool deployment and development toolkit for OpenShift an
 | EC2 Watchman | `watchman/` | Automatic EC2 shutdown and weekly Slack reporting |
 | SNO Deploy | `sno-deploy/` | Single Node OpenShift with DU configuration |
 | Edge OCP CI Monitor | `edge-ocp-ci-monitor/` | Nightly payload health monitoring for SNO, TNA, and TNF with optional Chai Bot investigations |
+| Candidate Records | `candidate-records/` | Curated RC/EC validation records per release × topology; read by the Edge CI Monitor (pass/fail only) |
 | CI Tooling | `ci-tooling/` | Sippy Component Readiness and related CI helper CLIs |
 | LVM Operator Environment | `environments/lvm-operator/` | Development workspace template for LVMS |
 | Plugin Marketplace | `plugins/` | Claude Code plugin marketplace for OpenShift/edge workflows |
