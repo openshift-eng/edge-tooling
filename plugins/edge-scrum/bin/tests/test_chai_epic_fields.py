@@ -94,7 +94,6 @@ EPICS_MIX = """Found 12 issues (showing 12):
     Created: 2030-01-03 | Updated: 2030-02-03
     Components: Component A, Component B | Labels: synthetic-label | Parent: FEAT-2
     URL: https://example.invalid/browse/TEST-103
-    customfield_10470: unassigned_jira
   [TEST-102] Synthetic epic: matches one of two parent versions
     Type: Epic | Status: To Do | Priority: Minor | Assignee: Unassigned | Reporter: Pat Product
     Created: 2030-01-02 | Updated: 2030-02-02
@@ -248,8 +247,14 @@ class EpicChecksTest(unittest.TestCase):
         report = cr.build_report(None, [], epic_gaps=self.gaps)
         self.assertNotIn("Quinn Quality", "\n".join(report["top_post"] + report["replies"]))
 
-    def test_unassigned_jira_is_no_qa_contact(self):
-        self.assertIn("TEST-103", _keys(self.gaps, "no_qa_contact"))
+    def test_unassigned_jira_is_no_qe_needed_not_a_missing_qa_contact(self):
+        # Law 12: an epic that needs no QE sets QA Contact to unassigned_jira; only a blank one is flagged.
+        text = "Found 2 issues (showing 2):\n" + "\n".join(
+            [_epic_block(201, qa="unassigned_jira"), _epic_block(202)])
+        gaps = cr.epic_field_gaps(_adapt(text, EPICS_JQL, "epics"),
+                                  [{"keys": ["FEAT-1"], "result": _adapt(PARENTS, PARENTS_JQL, "p")}])
+        self.assertEqual(["TEST-202"], _keys(gaps, "no_qa_contact"))
+        self.assertIn("TEST-103", _keys(self.gaps, "no_qa_contact"))  # a blank QA Contact still is
 
     def test_missing_field_line_is_empty(self):
         self.assertIn("TEST-102", _keys(self.gaps, "no_qa_contact"))  # no customfield_10470 line
@@ -450,6 +455,9 @@ class InformationalTest(unittest.TestCase):
         self.assertTrue(report["top_post"][0].startswith("🟢"))
         self.assertEqual(report["top_post"][1:], ["No risks this week", "2 people have items"])
         self.assertTrue(any(r.startswith("*:books: Epic fields*") for r in report["replies"]))
+        # A release section left out is not an all-clear.
+        report = cr.build_report(None, [], [{"what": "5.2 release section", "why": "fetch failed"}], epic_gaps=gaps)
+        self.assertEqual("Health checks not available this week", report["top_post"][1])
 
     def test_malformed_epic_section_does_not_change_the_colour(self):
         report = cr.build_report(None, [], epic_gaps="garbage")
@@ -705,8 +713,8 @@ class EndToEndTest(unittest.TestCase):
         report = weekly_report(EPICS_CLEAN, parent_keys=("FEAT-1", "FEAT-2"),
                                sprint_issues=CLEAN_ISSUES, checks=CLEAN_CHECKS)
         self.assertEqual(report["top_post"], [
-            "🟢 *Edge weekly health · Test Sprint 11, week 1 · 9.1 development*",
-            "No risks this week: committed 20 SP in 1 issue; capacity 21.6 SP (velocity 24 × availability 0.90)",
+            "🟢 *Edge weekly health · Sprint 11, week 1 · 9.1 development*",
+            "🟢 Sprint 11: committed 20 SP in 1 issue; capacity 21.6 SP (velocity 24 × availability 0.90)",
             "0 people have items"])
         self.assertFalse(any("Epic" in r for r in report["replies"]))
         self.assertFalse(any("Left out" in r for r in report["replies"]))
@@ -739,7 +747,7 @@ class EndToEndTest(unittest.TestCase):
         heads = [r.splitlines()[0] for r in report["replies"]]
         self.assertEqual([h.split("*")[1] for h in heads],
                          [':dart: Sprint health · Test Sprint 11, week 1', ':rocket: 9.1 release health · development', ':books: Epic fields'])
-        self.assertEqual(len(report["top_post"]), 3)
+        self.assertEqual(len(report["top_post"]), 4)  # title, sprint health, 9.1 release, people
 
 
 if __name__ == "__main__":

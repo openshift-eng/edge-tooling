@@ -14,7 +14,12 @@ VALE_SHA256="${VALE_SHA256:-00356ae1bacd1160aa415664f3ed0d34ce9ef5319c61d31123a9
 VALE_RETRY_COUNT="${VALE_RETRY_COUNT:-3}"
 VALE_REDHAT_STYLES_COMMIT="${VALE_REDHAT_STYLES_COMMIT:-7ca85eb26dac3179a656cd4182ac010bd828f81a}"
 VALE_REDHAT_STYLES_SHA256="${VALE_REDHAT_STYLES_SHA256:-40fc62277a74414559155f1cb12f40e446831a3c9d3fecd6b0d001bfd6c60cef}"
-MARKDOWNLINT_CLI2_VERSION="${MARKDOWNLINT_CLI2_VERSION:-0.23.3}"
+MARKDOWNLINT_CLI2_VERSION="${MARKDOWNLINT_CLI2_VERSION:-0.24.2}"
+# Formatters pinned too: an unpinned formatter release can require a newer markdownlint-cli2
+# and break the install (ERESOLVE). Keep in sync with scripts/lint-markdown.sh.
+MARKDOWNLINT_FORMATTER_JSON_VERSION="${MARKDOWNLINT_FORMATTER_JSON_VERSION:-0.0.10}"
+MARKDOWNLINT_FORMATTER_PRETTY_VERSION="${MARKDOWNLINT_FORMATTER_PRETTY_VERSION:-0.0.10}"
+MARKDOWNLINT_FORMATTER_JUNIT_VERSION="${MARKDOWNLINT_FORMATTER_JUNIT_VERSION:-0.0.15}"
 OPENCODE_VERSION="${OPENCODE_VERSION:-2.4.3}"
 OPENCODE_SHA256="${OPENCODE_SHA256:-802cd5f4e1a974380b3cb2fa6c2f087374fd1f0ec971891ab694d45389ba7ae0}"
 OPENCODE_RETRY_COUNT="${OPENCODE_RETRY_COUNT:-3}"
@@ -109,9 +114,9 @@ install_markdown_tools() {
   npm install -g \
     "markdownlint@v${MARKDOWNLINT_VERSION}" \
     "markdownlint-cli2@v${MARKDOWNLINT_CLI2_VERSION}" \
-    markdownlint-cli2-formatter-json \
-    markdownlint-cli2-formatter-pretty \
-    markdownlint-cli2-formatter-junit
+    "markdownlint-cli2-formatter-json@${MARKDOWNLINT_FORMATTER_JSON_VERSION}" \
+    "markdownlint-cli2-formatter-pretty@${MARKDOWNLINT_FORMATTER_PRETTY_VERSION}" \
+    "markdownlint-cli2-formatter-junit@${MARKDOWNLINT_FORMATTER_JUNIT_VERSION}"
 }
 
 cleanup_install_artifacts() {

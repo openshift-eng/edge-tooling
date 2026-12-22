@@ -145,12 +145,14 @@ def _finishing_sprint_id(issue):
 
 
 def _resolved_in_window(resolved, sprint_start, sprint_end):
-    """True if the resolution date falls within [sprint_start, sprint_end]."""
+    """True if the resolution date falls within [sprint_start, sprint_end): a sprint ends the day
+    the next one starts, so a resolution on that day counts in the next sprint only, never in both
+    (resolution dates are whole days)."""
     if not resolved or not sprint_start or not sprint_end:
         return False
     try:
         r = parse_date(resolved)
-        return parse_date(sprint_start) <= r <= parse_date(sprint_end)
+        return parse_date(sprint_start) <= r < parse_date(sprint_end)
     except (ValueError, TypeError, AttributeError):
         return False
 

@@ -79,7 +79,8 @@ def _spikes(closed):
         "FEAT-2": dict(open_spike, test_plan_check_skipped=True),
         "FEAT-3": dict(_SPIKE, spike_key="SPK-3", spike_status="Closed", spike_missing=False),
         "FEAT-4": dict(_SPIKE, test_plan_check_skipped=True),
-        "FEAT-6": dict(open_spike, spike_key="SPK-6", spike_in_ref_sprint=True, spike_overdue=closed),
+        "FEAT-6": dict(open_spike, spike_key="SPK-6", spike_in_ref_sprint=True, spike_overdue=closed,
+                       test_plan_spike_key="TP-6", test_plan_spike_status="In Progress"),
     }}
 
 
@@ -88,7 +89,7 @@ STORIES = {"stories": (
      for n in range(1, 4)]
     + [{"key": f"ST-21{n}", "epic_key": "EPIC-21", "sp": 3, "status": "Closed"} for n in range(1, 3)]
     + [{"key": f"ST-31{n}", "epic_key": "EPIC-31", "sp": 2, "status": "New"} for n in range(1, 5)]
-    + [{"key": f"ST-61{n}", "epic_key": "EPIC-61", "sp": 5, "status": "Closed" if n == 1 else "Code Review"}
+    + [{"key": f"ST-61{n}", "epic_key": "EPIC-61", "type": "Story", "sp": 5, "status": "Closed" if n == 1 else "Code Review"}
        for n in range(1, 3)])}
 LINKS = {"FEAT-3": ["OCPBUGS-1"], "EPIC-61": ["TEST-900"]}
 CHECKS = {"meta": {"total_remaining_sp": 120, "total_capacity_sp": 90, "capacity_basis": "velocity",
@@ -198,13 +199,14 @@ def _adapt_parents():
 
 
 def budget_problems(report):
-    """Noise-budget violations of a rendered report (empty list = within budget): a 3-line top
-    post; at most 3 replies; in each, a title, quoted figures, group headings, team actions, at
+    """Noise-budget violations of a rendered report (empty list = within budget): a top post of
+    the title, the sprint health line, one line per release in progress and the people line (3
+    lines when one part is missing); at most 3 replies; in each, a title, quoted figures, group headings, team actions, at
     most ``OWNER_LINE_LIMIT`` owners with at most ``ISSUE_LINES`` issue lines each, one line
     naming the rest, and the "Left out" line only at the end of the last reply."""
     problems = []
-    if len(report["top_post"]) != 3:
-        problems.append("top post is not 3 lines")
+    if not 3 <= len(report["top_post"]) <= 5:  # at most two releases in progress at once
+        problems.append("top post is not title, sprint, releases and people lines")
     if len(report["replies"]) > 3:
         problems.append(f"{len(report['replies'])} replies")
     for n, reply in enumerate(report["replies"]):
@@ -249,7 +251,7 @@ class RefinementChecksTest(unittest.TestCase):
                                                     "no refinement spike", "test plan spike missing"])
         self.assertEqual(_labels(self.f, "FEAT-2"), ["no SME"])  # nothing else until an SME is set
         self.assertEqual(_labels(self.f, "FEAT-3"), [])  # Parked is not a refinement check; spike Closed
-        # unassigned_jira counts as no QA Contact (as in the epic section).
+        # On a feature, unassigned_jira counts as no QA Contact (an epic uses it for "no QE needed").
         self.assertEqual(_labels(self.f, "FEAT-4"), ["no QA Contact", "no epics", "no refinement spike"])
         self.assertEqual(_labels(self.f, "FEAT-6"), [])  # spike open in the refinement sprint: in progress
 
@@ -323,6 +325,8 @@ class DevelopmentChecksTest(unittest.TestCase):
         unpointed = [{"epic_key": "E", "sp": 0, "status": "Closed", "key": "A-1"},
                      {"epic_key": "E", "sp": 0, "status": "New", "key": "A-2"}]
         self.assertEqual(rules.done_pct(["E"], unpointed), 50)  # by issue count when nothing is pointed
+        mixed = [{"epic_key": "E", "sp": 3, "status": "Closed"}] * 3 + [{"epic_key": "E", "status": "To Do"}] * 5
+        self.assertEqual(rules.done_pct(["E"], mixed), 37.5)  # 5 open unpointed at the 3 SP average: not 100%
 
     def test_expected_pct_counts_board_sprints_not_numbers(self):
         # Board lists 12 (refinement), 14, 15 (branch cut): 14 is the first development sprint.
@@ -464,7 +468,7 @@ class PhaseSelectionTest(unittest.TestCase):
             with self.subTest(case=case):
                 r = self._report(case)
                 when = f"week {case[-1]}" if case[-1].isdigit() else "final week"
-                self.assertIn(f"Test Sprint 12, {when} · 9.2 refinement", r["top_post"][0])
+                self.assertIn(f"· Sprint 12, {when} · 9.2 refinement", r["top_post"][0])
                 self.assertTrue(r["replies"][1].startswith("*:clipboard: 9.2 refinement · refinement sprint 12*"))
         self.assertIn("> *8 of 23 SP* done, 16.7 expected (Behind)\n> 5 still open (12 SP): "
                       "0 in review or testing (0 SP), 5 in progress or to do (12 SP)",
@@ -473,13 +477,18 @@ class PhaseSelectionTest(unittest.TestCase):
     def test_after_refinement_and_development(self):
         r = self._report("after refinement (first development sprint)")
         self.assertIn("9.2 development", r["top_post"][0])
-        self.assertIn("refinement overdue", r["replies"][1])
+        self.assertIn("refined (stories in EPIC-61): close refinement spike SPK-6", r["replies"][1])  # its epic has stories: only the spike to close
+        self.assertIn("refined: finish test plan spike TP-6", r["replies"][1])  # its open test plan spike: a to-do
         self.assertNotIn("behind schedule", r["replies"][1])  # 0% expected in the first development sprint
         dev = self._report("development")
-        self.assertIn("behind schedule: 0% done vs 25% expected", dev["replies"][1])
+        # Development counts to pencils down (OCPEDGE-3114): 3 development sprints, 1 finished.
+        # The owner action is the Features section's schedule result (its badge), not the shared check.
+        self.assertIn("2 development sprints left, 0% done: late", dev["replies"][1])
+        self.assertNotIn("behind schedule: 0% done vs 33% expected", dev["replies"][1])
         pd = self._report("pencils down")
         self.assertIn("9.2 pencils-down sprint", pd["top_post"][0])
-        self.assertIn("behind schedule: 33% done vs 50% expected", pd["replies"][1])
+        self.assertIn("not finished at pencils down: finish it this sprint", pd["replies"][1])
+        self.assertNotIn("behind schedule: 33% done vs 67% expected", pd["replies"][1])
 
     def test_between_releases(self):
         r = self._report("between releases")
@@ -495,16 +504,21 @@ class FormatTest(unittest.TestCase):
                       "    ◦ <https://redhat.atlassian.net/browse/FEAT-1|FEAT-1>: epic EPIC-12 has no owner, empty epic EPIC-12, no refinement spike\n"
                       "    ◦ <https://redhat.atlassian.net/browse/FEAT-4|FEAT-4>: no QA Contact, no epics, no refinement spike", release)
         self.assertIn("• Quinn Quality\n    ◦ <https://redhat.atlassian.net/browse/FEAT-1|FEAT-1>: test plan spike missing", release)
-        self.assertNotIn("FEAT-6", release)  # fine: only counted as ready
+        self.assertIn("|FEAT-6>: refined (stories in EPIC-61): close refinement spike SPK-6", release)  # refined in practice: a to-do, and ready
         self.assertIn("> 5 features checked · 2 ready", release)
 
     def test_no_sme_is_one_leads_line_tagging_the_scrum_master(self):
-        release = render_case(*CASES["refinement, week 2"])["replies"][1].splitlines()
+        major = {"features": [dict(f, priority="Major") if f["key"] == "FEAT-2" else f for f in FEATURES["features"]]}
+        release = render_case(*CASES["refinement, week 2"], features=major)["replies"][1].splitlines()
         sme = release.index("*Team action*") + 1
         self.assertEqual(release[sme], "• Assign SMEs to 1 feature (Sam Scrum): <https://redhat.atlassian.net/browse/FEAT-2|FEAT-2>")
         self.assertFalse(any("FEAT-2" in ln for ln in release[sme + 1:]))  # its other problems wait for an SME
-        features = {"features": [dict(FEATURES["features"][1], key=f"FEAT-{n}") for n in range(200, 260)]}
+        # Active features only (2026-12-21): a Normal one, lower priority, is not asked for an SME.
+        features = {"features": [dict(FEATURES["features"][1], key=f"FEAT-{n}", priority="Critical",
+                                      status="In Progress") for n in range(200, 260)]
+                    + [dict(FEATURES["features"][1], key="FEAT-999", priority="Normal")]}
         reply = render_case(*CASES["development"], features=features)["replies"][1].splitlines()
+        self.assertFalse(any("FEAT-999" in ln for ln in reply))
         line = next(ln for ln in reply if ln.startswith("• Assign SMEs"))
         self.assertTrue(line.startswith("• Assign SMEs to 60 features (Sam Scrum): <https://redhat.atlassian.net/browse/FEAT-200|FEAT-200>, "))
         self.assertEqual(line.count("<https://redhat.atlassian.net/browse/"), cr.SME_KEYS)
@@ -527,7 +541,8 @@ class FormatTest(unittest.TestCase):
         alone = cr.build_report(None, [week1])
         self.assertNotIn("refinement spike", alone["top_post"][1])
         week2 = cr.refinement_gaps(FEATURES, _spikes(False), sec, epics=EPICS, epic_issue_counts=COUNTS, week=2)
-        self.assertIn("9.2: 2 feature(s) with a missing or overdue refinement spike", [x["text"] for x in week2["risks"]])
+        # Of the 2, only the feature in Refinement is in focus (the other is New with no priority).
+        self.assertIn("9.2: 1 feature(s) with a missing or overdue refinement spike", [x["text"] for x in week2["risks"]])
         self.assertEqual(week2["spike_needed"], 0)
 
     def test_people_line_counts_everyone_tagged_including_epic_fields(self):
@@ -548,10 +563,10 @@ class FormatTest(unittest.TestCase):
 
     def test_people_line(self):
         r = render_case(*CASES["development"])
-        self.assertEqual(r["top_post"][2], f"{len(r['people'])} people have items")  # no names in the top post
+        self.assertEqual(r["top_post"][-1], f"{len(r['people'])} people have items")  # no names in the top post
         self.assertEqual(r["cc"], ["CC: " + ", ".join(cr.mention(p, MENTIONS) for p in r["people"])])
         worst = render_worst(*CASES["development"])
-        self.assertRegex(worst["top_post"][2], r"^2\d people have items$")
+        self.assertRegex(worst["top_post"][-1], r"^2\d people have items$")
         self.assertEqual(worst["cc"][0].count(", ") + 1, len(worst["people"]))  # the CC line names everyone
 
     def test_issues_with_the_same_problems_share_a_line(self):
@@ -691,7 +706,8 @@ class FormatTest(unittest.TestCase):
         clean = {"features": [FEATURES["features"][5]]}
         r = render_case(*CASES["refinement, week 2"], features=clean, epic_gaps=None,
                         sprint_issues={"issues": [], "total_sp": 0, "total_done_sp": 0, "total_remaining_sp": 0})
-        self.assertEqual(r["replies"][1], "*:clipboard: 9.2 refinement · refinement sprint 12*\n> 1 feature checked · 1 ready")
+        self.assertTrue(r["replies"][1].startswith("*:clipboard: 9.2 refinement · refinement sprint 12*\n> 1 feature checked · 1 ready\n"))
+        self.assertTrue(r["replies"][1].endswith("|FEAT-6>: refined (stories in EPIC-61): close refinement spike SPK-6"))  # its only item: close the spike
 
 
 class NoiseBudgetTest(unittest.TestCase):

@@ -76,7 +76,16 @@ def transform_feature(raw, rank=None):
         "target_versions": extract_version_names(raw.get("customfield_10855")),
         "fix_versions": extract_version_names(raw.get("fixVersions") or raw.get("fix_versions")),
         "priority": get_nested(raw, "priority", "name") or "Undefined",
+        "color_status": color_status(raw.get("customfield_10712")),
     }
+
+
+def color_status(value):
+    """Color Status (customfield_10712): an option (``{"value": "Green"}``) or its text; "" unset."""
+    if isinstance(value, dict):
+        value = value.get("value") or value.get("name")
+    text = str(value or "").strip()
+    return "" if text.casefold() in ("", "none", "null") else text
 
 
 def main():

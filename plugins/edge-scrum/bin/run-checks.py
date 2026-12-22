@@ -8,7 +8,6 @@ references/release-planning-method.md for the rationale behind thresholds.
 """
 
 import argparse
-import re
 import statistics
 import sys
 import os
@@ -17,30 +16,31 @@ sys.path.insert(0, os.path.dirname(__file__))
 from _jira_transforms import (
     load_json,
     write_output,
-    parse_date,
-    extract_sprint_number,
     build_roster_index,
     roster_match,
+)
+# Rules shared with the chai-bot weekly report (one definition each): epic done
+# states, priority focus (only these feature priorities are assessed by default;
+# lower priorities only when their status is in the include set), the dormant
+# classification and the data-quality thresholds.
+from _scrum_rules import (  # noqa: E402
+    DEFAULT_ACTIVITY_DAYS,
+    DONE_STATUSES_EPICS,
+    FOCUS_PRIORITIES,
+    IMPORTANT_PRIORITIES,
+    LOWER_PRIORITY_INCLUDE_STATUSES,
+    SMALL_UNPOINTED_REMAINDER,
+    classify_activity,
+    issue_activity,
+    version_matches as _version_matches,
 )
 
 DONE_STATUSES_STORIES = {"Closed"}
 DONE_STATUSES_OCPBUGS = {"Closed", "Verified", "Release Pending"}
-DONE_STATUSES_EPICS = {"Closed", "Dev Complete", "Testing", "Release Pending"}
-ACTIVE_STORY_STATUSES = {"In Progress", "Review"}
-NEW_FEATURE_STATUSES = {"New"}
-
-# Priority focus: only these feature priorities are assessed by default; lower
-# priorities are assessed only when their status is in the include set (the team
-# works priority-first, so not-yet-started lower-priority work is by design, not risk).
-FOCUS_PRIORITIES = {"Blocker", "Critical", "Major"}
-LOWER_PRIORITY_INCLUDE_STATUSES = {"Refinement"}
 
 # Law 05: XS ~2 dev sprints, S ~2-3, M ~3-4, L ~4+, XL ~5 (entire release).
 SIZE_TO_MAX_SPRINTS = {"XS": 2, "S": 3, "M": 4, "L": 5, "XL": 5}
 DEFAULT_SP_TARGET = 8
-IMPORTANT_PRIORITIES = {"Blocker", "Critical"}
-SMALL_UNPOINTED_REMAINDER = 2   # low-priority unpointed leftovers tolerated on active work
-DEFAULT_ACTIVITY_DAYS = 30
 FALLBACK_SP_RANGE = (2, 3, 5)  # low / typical / high when no closed pointed stories exist
 
 COMPONENT_SHORT_NAMES = {
@@ -56,20 +56,6 @@ COMPONENT_SHORT_NAMES = {
 def is_microshift_component(comp):
     """Match MicroShift and any subcomponent (MicroShift / Networking, etc.)."""
     return comp == "MicroShift" or comp.startswith("MicroShift / ")
-
-
-def _version_matches(names, version):
-    """True if any version name refers to `version`.
-
-    Accepts 5.1, 5.1.0, 5.1.z, openshift-5.1, openshift-5.1.0 and any name in
-    which the version appears as a whole token ("MicroShift 5.1"). A 5.10
-    name does not match 5.1.
-    """
-    if not version:
-        return True
-    v = re.escape(str(version).removesuffix(".0"))
-    pattern = re.compile(rf"(?<![\d.]){v}(?:\.0|\.z)?(?![\d.])", re.IGNORECASE)
-    return any(pattern.search(str(n)) for n in names)
 
 
 # --- Hierarchy ---
@@ -208,53 +194,17 @@ def canonicalize_assignees(features, roster_index):
 # --- Active / dormant classification ---
 
 
-def _recently_updated(story, today, activity_days):
-    upd = story.get("updated")
-    if not upd or not today:
-        return False
-    try:
-        return (parse_date(today) - parse_date(upd)).days <= activity_days
-    except (ValueError, TypeError):
-        return False
-
-
-def _in_window_sprint(story, window):
-    if not window:
-        return False
-    lo, hi = window
-    for sp in story.get("sprints") or []:
-        num = extract_sprint_number(sp.get("name", ""))
-        if num is not None and lo <= num <= hi:
-            return True
-    return False
-
-
 def feature_activity(f, today=None, activity_days=DEFAULT_ACTIVITY_DAYS, window=None):
     """Return (has_activity, evidence string). Evidence is the first signal found.
 
     A feature shows activity if any non-bug story is in progress/review, already
     done, was updated within `activity_days`, or sits in a sprint inside the
     release window. Assignment alone is not evidence — an assignee set at
-    creation and never touched does not mean work is happening.
+    creation and never touched does not mean work is happening. Bugs are never
+    evidence (decision 0003 points bugs, but that is a scope/capacity concern).
+    The rule lives in ``_scrum_rules.issue_activity`` (shared with chai-bot).
     """
-    # Bugs are deliberately excluded here regardless of their points: bug activity
-    # does not prove *feature delivery* is underway (edge-context decision 0003
-    # points bugs, but that is a scope/capacity concern, not activity evidence).
-    for s in f["all_stories"]:
-        if s["type"] == "Bug":
-            continue
-        if s["status"] in ACTIVE_STORY_STATUSES:
-            return True, f"{s['key']} is {s['status']}"
-        if is_story_done(s):
-            return True, f"{s['key']} is done"
-    for s in f["all_stories"]:
-        if s["type"] == "Bug":
-            continue
-        if _in_window_sprint(s, window):
-            return True, f"{s['key']} is in a release sprint"
-        if _recently_updated(s, today, activity_days):
-            return True, f"{s['key']} updated within {activity_days} days"
-    return False, "no story in progress, done, in a release sprint, or updated recently"
+    return issue_activity(f["all_stories"], today, activity_days, window)
 
 
 def classify_feature(f, today=None, activity_days=DEFAULT_ACTIVITY_DAYS, window=None):
@@ -262,25 +212,12 @@ def classify_feature(f, today=None, activity_days=DEFAULT_ACTIVITY_DAYS, window=
 
     Dormant means: status New (law 05: not a commitment) AND no evidence of work.
     Anything past New is active regardless of evidence — the workflow state is
-    authoritative (law 12).
+    authoritative (law 12). The rule lives in ``_scrum_rules.classify_activity``
+    (shared with chai-bot).
     """
-    if f["status"] not in NEW_FEATURE_STATUSES:
-        return "active", f"status {f['status'] or 'unknown'}"
-    if not f["epics"]:
-        excluded = f.get("excluded_epics") or []
-        if excluded:
-            return "dormant", f"New, all {len(excluded)} epics excluded ({excluded[0]['reason']})"
-        return "dormant", "New, no epics"
-    # Bugs under a New feature are not evidence that the feature is being delivered
-    # (same rationale as feature_activity); decision 0003 points bugs but that is a
-    # scope/capacity concern, not a dormant-vs-active signal.
-    non_bug = [s for s in f["all_stories"] if s["type"] != "Bug"]
-    if not non_bug:
-        return "dormant", "New, epics have no stories"
-    has_activity, evidence = feature_activity(f, today, activity_days, window)
-    if has_activity:
-        return "active", f"New, but {evidence}"
-    return "dormant", f"New, {evidence}"
+    return classify_activity(f["status"], len(f["epics"]),
+                             [x["reason"] for x in f.get("excluded_epics") or []],
+                             f["all_stories"], today, activity_days, window)
 
 
 def split_features(features, today=None, activity_days=DEFAULT_ACTIVITY_DAYS, window=None):
