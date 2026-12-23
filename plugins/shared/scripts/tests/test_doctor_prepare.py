@@ -160,10 +160,14 @@ STUB_GSUTIL = textwrap.dedent("""\
             anonymous401)
                 echo "ServiceException: 401 Anonymous caller does not have storage.objects.list access." >&2
                 exit 1 ;;
+            bare401)
+                echo "ServiceException: 401" >&2
+                exit 1 ;;
             missing) echo "No URLs matched" >&2; exit 1 ;;
         esac
     elif [[ "${GSUTIL_PROBE:-ok}" == denied || "${GSUTIL_PROBE:-ok}" == rejected ||
-             ( ( "${GSUTIL_PROBE:-ok}" == partial || "${GSUTIL_PROBE:-ok}" == anonymous401 ) &&
+             ( ( "${GSUTIL_PROBE:-ok}" == partial || "${GSUTIL_PROBE:-ok}" == anonymous401 ||
+                 "${GSUTIL_PROBE:-ok}" == bare401 ) &&
                 "$*" == *"-3/"* ) ]]; then
         echo "AccessDeniedException: 403 Anonymous caller does not have storage.objects.get access." >&2
         exit 1
@@ -310,11 +314,11 @@ class PreparePeriodicSelectionTests(unittest.TestCase):
                     self.assertFalse(calls.exists())
 
     def test_object_access_denial_does_not_abort_partial_batch(self):
-        for probe in ("partial", "anonymous401"):
+        for probe in ("partial", "anonymous401", "bare401"):
             with self.subTest(probe=probe):
                 _, workdir, _, _ = self.run_prepare("microshift", gsutil_probe=probe)
                 log = (workdir / "logs" / "prepare.log").read_text()
-                self.assertIn("continuing with artifact downloads", log)
+                self.assertIn("Done: 2 downloaded/cached, 1 failed.", log)
                 self.assertNotIn("FATAL: gsutil authentication failed", log)
                 for release in self.releases:
                     jobs = self.jobs_file(workdir, release, "jobs")

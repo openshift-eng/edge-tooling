@@ -67,8 +67,8 @@ download_job() {
 
 # Exercise the same gsutil credentials and list permission as the recursive copy,
 # without transferring artifacts. A wildcard forces a listing; stat can hide 401s.
-# A missing prefix or transient error isn't evidence of a broken login; let the
-# regular per-job download handle those cases.
+# A missing prefix or access denial isn't evidence of a broken login; let the
+# regular per-job download handle anything other than explicit credential errors.
 check_artifact_auth() {
     local url="$1" gcs_path error debug_log
     gcs_path=$(url_to_gcs "${url}")
@@ -79,11 +79,7 @@ check_artifact_auth() {
     if error=$(gsutil ls "${gcs_path%/}/*" 2>&1 >/dev/null); then
         return 0
     fi
-    # GCS can also return 401 for anonymous access to a private prefix. That
-    # doesn't establish that credentials were rejected or other jobs are private.
-    if grep -Eiq 'reauthenticat|invalid_grant|invalid (authentication )?credentials|login required' <<< "${error}" ||
-        { ! grep -Eiq 'anonymous caller' <<< "${error}" &&
-            grep -Eiq 'no credentials|^[[:space:]]*([[:alnum:]_]+:[[:space:]]*)?(HTTP[[:space:]]+)?401([[:space:]]|$)' <<< "${error}"; }; then
+    if grep -Eiq 'reauthentication required|login required|invalid_grant|invalid (authentication )?credentials' <<< "${error}"; then
         echo "FATAL: gsutil authentication failed before downloading Prow artifacts." >&2
         echo "Refresh the credentials used by gsutil (for example, run gcloud auth login interactively), then rerun." >&2
         if mkdir -p "${WORKDIR}/logs" &&
@@ -92,9 +88,6 @@ check_artifact_auth() {
             echo "Full gsutil diagnostics: ${debug_log}" >&2
         fi
         return 1
-    fi
-    if grep -Eiq 'anonymous caller|access[[:space:]_-]*denied|permission[[:space:]_-]*denied|^[[:space:]]*([[:alnum:]_]+:[[:space:]]*)?(HTTP[[:space:]]+)?403([[:space:]]|$)' <<< "${error}"; then
-        echo "WARNING: gsutil could not list ${gcs_path%/}/; continuing with artifact downloads." >&2
     fi
     return 0
 }
