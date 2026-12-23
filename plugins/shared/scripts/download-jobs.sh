@@ -65,8 +65,9 @@ download_job() {
     fi
 }
 
-# Exercise the same gsutil credentials as the copy without downloading artifacts.
-# A missing object or transient error isn't evidence of a broken login; let the
+# Exercise the same gsutil credentials and list permission as the recursive copy,
+# without transferring artifacts. A wildcard forces a listing; stat can hide 401s.
+# A missing prefix or transient error isn't evidence of a broken login; let the
 # regular per-job download handle those cases.
 check_artifact_auth() {
     local url="$1" gcs_path error debug_log
@@ -75,7 +76,7 @@ check_artifact_auth() {
         echo "FATAL: gsutil is required to download Prow artifacts." >&2
         return 1
     fi
-    if error=$(gsutil -q stat "${gcs_path%/}/finished.json" 2>&1); then
+    if error=$(gsutil ls "${gcs_path%/}/*" 2>&1 >/dev/null); then
         return 0
     fi
     if grep -Eiq 'reauthenticat|invalid_grant|invalid (authentication )?credentials|no credentials|^[[:space:]]*([[:alnum:]_]+:[[:space:]]*)?(HTTP[[:space:]]+)?401([[:space:]]|$)' <<< "${error}"; then
@@ -89,7 +90,7 @@ check_artifact_auth() {
         return 1
     fi
     if grep -Eiq 'anonymous caller|access[[:space:]_-]*denied|permission[[:space:]_-]*denied|^[[:space:]]*([[:alnum:]_]+:[[:space:]]*)?(HTTP[[:space:]]+)?403([[:space:]]|$)' <<< "${error}"; then
-        echo "WARNING: gsutil could not read metadata for ${gcs_path%/}/finished.json; continuing with artifact downloads." >&2
+        echo "WARNING: gsutil could not list ${gcs_path%/}/; continuing with artifact downloads." >&2
     fi
     return 0
 }

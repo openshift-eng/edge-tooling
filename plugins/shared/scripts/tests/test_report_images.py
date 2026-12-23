@@ -44,6 +44,7 @@ def images_data():
     return {
         MICROSHIFT: {"catalog_id": "abc123", "releases": {
             "4.20": [image(["v4.20.5"], "A"), image(["v4.20.5"], "B", "arm64"),
+                     {**image(["v4.20.5"], "F"), "_id": "worse-amd64"},
                      image(["v4.20.4"], "C", "arm64")],
             "main": [image(["4.19.0-main"], "F")],
         }},
@@ -62,6 +63,8 @@ class ImageHealthSummaryTests(unittest.TestCase):
     def test_latest_grades_matrix(self):
         releases = ["4.19", "4.20", "main"]
         tab_data = REPORT.build_images_tab_data(images_data(), releases)
+        latest = tab_data["releases"]["4.20"]["repos"][0]["versions"][0]
+        self.assertEqual(latest["freshness_grade"], "F")
 
         with tempfile.TemporaryDirectory() as temporary:
             renderer = Path(temporary) / "renderer.js"

@@ -141,19 +141,25 @@ STUB_GSUTIL = textwrap.dedent("""\
     #!/usr/bin/env bash
     set -euo pipefail
     echo "$*" >> "${STUB_DIR}/gsutil-args.txt"
-    if [[ "$*" == *"stat "* ]]; then
+    if [[ "$*" == *"stat "* || "$1" == ls ]]; then
         case "${GSUTIL_PROBE:-ok}" in
             auth)
                 echo "Reauthentication required." >&2
                 echo "Traceback (most recent call last):" >&2
                 echo "  gsutil authentication details" >&2
                 exit 1 ;;
+            rejected)
+                # gsutil's quiet stat can fail without printing the 401.
+                if [[ "$1" == ls ]]; then
+                    echo "AccessDeniedException: 401 Login Required" >&2
+                fi
+                exit 1 ;;
             partial|denied)
                 echo "AccessDeniedException: 403 Anonymous caller does not have storage.objects.get access." >&2
                 exit 1 ;;
             missing) echo "No URLs matched" >&2; exit 1 ;;
         esac
-    elif [[ "${GSUTIL_PROBE:-ok}" == denied ||
+    elif [[ "${GSUTIL_PROBE:-ok}" == denied || "${GSUTIL_PROBE:-ok}" == rejected ||
              ( "${GSUTIL_PROBE:-ok}" == partial && "$*" == *"-3/"* ) ]]; then
         echo "AccessDeniedException: 403 Anonymous caller does not have storage.objects.get access." >&2
         exit 1
@@ -180,7 +186,8 @@ class PreparePeriodicSelectionTests(unittest.TestCase):
     releases = ("4.19", "4.22")
 
     def run_prepare(self, component, fixture=fixture_jobs, pull_requests=False,
-                    gsutil_probe=None, cache_periodics=False, previous_jobs=None):
+                    gsutil_probe=None, cache_periodics=False, previous_jobs=None,
+                    cached_build_ids=()):
         tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(tmpdir.cleanup)
         tmp = Path(tmpdir.name)
@@ -214,13 +221,13 @@ class PreparePeriodicSelectionTests(unittest.TestCase):
             jobs_dir.mkdir(parents=True)
             (jobs_dir / f"release-{self.releases[0]}-jobs.json").write_text(json.dumps(previous_jobs))
         if cache_periodics:
-            for release in self.releases:
-                for job in fixture(release):
-                    cached = workdir / "artifacts" / job["build_id"]
-                    cached.mkdir(parents=True, exist_ok=True)
-                    (cached / "finished.json").touch()
+            cached_build_ids = [job["build_id"] for release in self.releases for job in fixture(release)]
+        for build_id in cached_build_ids:
+            cached = workdir / "artifacts" / build_id
+            cached.mkdir(parents=True, exist_ok=True)
+            (cached / "finished.json").touch()
         pipeline = self.invoke_prepare(component, plugin_dir, stub_dir, workdir, pull_requests,
-                                       extra_env, expect_success=gsutil_probe not in ("auth", "denied"))
+                                       extra_env, expect_success=gsutil_probe not in ("auth", "denied", "rejected"))
         downloads_path = stub_dir / "download-input.jsonl"
         downloads = ([json.loads(line) for line in downloads_path.read_text().splitlines()]
                      if downloads_path.exists() else [])
@@ -250,7 +257,7 @@ class PreparePeriodicSelectionTests(unittest.TestCase):
                 _, _, stub_dir, _ = self.run_prepare(
                     "microshift", pull_requests=True, gsutil_probe=probe)
                 calls = (stub_dir / "gsutil-args.txt").read_text().splitlines()
-                self.assertIn(" stat ", calls[0])
+                self.assertTrue(calls[0].startswith("ls "), calls)
                 self.assertGreater(len(calls), 2)
                 self.assertTrue(all(" cp " in call for call in calls[1:]), calls)
                 self.assertTrue(any("42-1" in call for call in calls[1:]), calls)
@@ -261,7 +268,7 @@ class PreparePeriodicSelectionTests(unittest.TestCase):
             "microshift", gsutil_probe="auth", previous_jobs=previous_jobs)
         calls = (stub_dir / "gsutil-args.txt").read_text().splitlines()
         self.assertEqual(len(calls), 1)
-        self.assertIn(" stat ", calls[0])
+        self.assertTrue(calls[0].startswith("ls "), calls)
         log = (workdir / "logs" / "prepare.log").read_text()
         self.assertIn("FATAL: gsutil authentication failed", log)
         self.assertIn("gcloud auth login interactively", log)
@@ -273,6 +280,19 @@ class PreparePeriodicSelectionTests(unittest.TestCase):
         self.assertEqual(self.jobs_file(workdir, self.releases[0], "jobs"), previous_jobs)
         self.assertFalse(list((workdir / "jobs").glob("release-*-jobs.json.*")))
 
+    def test_rejected_credentials_abort_even_with_cached_jobs(self):
+        previous_jobs = [{"build_id": "previous"}]
+        _, workdir, stub_dir, _ = self.run_prepare(
+            "microshift", gsutil_probe="rejected", previous_jobs=previous_jobs,
+            cached_build_ids=("4.19-3",))
+        [probe] = (stub_dir / "gsutil-args.txt").read_text().splitlines()
+        self.assertTrue(probe.startswith("ls "))
+        self.assertTrue(probe.endswith("4.19-5/*"))
+        self.assertIn("FATAL: gsutil authentication failed", (workdir / "logs" / "prepare.log").read_text())
+        [debug_log] = (workdir / "logs").glob("artifact-auth.*.log")
+        self.assertIn("401 Login Required", debug_log.read_text())
+        self.assertEqual(self.jobs_file(workdir, self.releases[0], "jobs"), previous_jobs)
+
     def test_cached_periodics_defer_auth_probe_until_first_uncached_batch(self):
         for pull_requests in (False, True):
             with self.subTest(pull_requests=pull_requests):
@@ -281,7 +301,7 @@ class PreparePeriodicSelectionTests(unittest.TestCase):
                     cache_periodics=True)
                 calls = stub_dir / "gsutil-args.txt"
                 if pull_requests:
-                    self.assertIn("42-1/finished.json", calls.read_text().splitlines()[0])
+                    self.assertIn("42-1/*", calls.read_text().splitlines()[0])
                 else:
                     self.assertFalse(calls.exists())
 

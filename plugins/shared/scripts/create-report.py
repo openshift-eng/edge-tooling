@@ -215,6 +215,8 @@ CSS = """\
         .summary-table td.num { text-align: left; font-variant-numeric: tabular-nums; white-space: nowrap; }
         .summary-grades { display: flex; flex-wrap: wrap; gap: 4px 14px; }
         .summary-arch-grade { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+        .grade-matrix th { cursor: default; }
+        .grade-matrix th:after { content: none; }
         .summary-zero { color: var(--muted); font-weight: 400; }
         .summary-na { color: var(--muted); }
         .summary-hot { color: var(--error); font-weight: 700; }
@@ -1502,13 +1504,12 @@ function renderImages(parent) {
     tocHdr.appendChild(latestLabel);
     toc.appendChild(tocHdr);
     var summaryTable = h('table', 'data-table summary-table grade-matrix');
-    summaryTable.setAttribute('data-default-sort', 'keep');
     var sumThead = document.createElement('thead');
     var sumThRow = document.createElement('tr');
     sumThRow.appendChild(setAttr(h('th', '', 'Release'), {scope: 'col'}));
     repoCols.forEach(function(paths, name) {
         sumThRow.appendChild(setAttr(h('th', 'grade-cell', name),
-            {scope: 'col', 'data-sort-type': 'number', title: Array.from(paths).join(', ')}));
+            {scope: 'col', title: Array.from(paths).join(', ')}));
     });
     sumThead.appendChild(sumThRow); summaryTable.appendChild(sumThead);
     var sumTbody = document.createElement('tbody');
@@ -1527,7 +1528,6 @@ function renderImages(parent) {
                 td.className = 'grade-cell summary-na';
                 td.setAttribute('title', 'no images for this release');
             } else {
-                var rank = null;
                 repos.forEach(function(repo) {
                     if (repos.length > 1) td.appendChild(h('div', '', repo.name));
                     var archs = repo.versions.length ? repo.versions[0].archs : [];
@@ -1536,11 +1536,7 @@ function renderImages(parent) {
                             return h('span', 'summary-arch-grade', [arch.arch, ' ', imageGradeBadge(arch)]);
                         })));
                     } else td.appendChild(imageGradeBadge({}));
-                    if (repo.latest_grade_rank != null && (rank === null || repo.latest_grade_rank > rank)) {
-                        rank = repo.latest_grade_rank;
-                    }
                 });
-                setAttr(td, {'data-sort-value': rank});
             }
             tr.appendChild(td);
         });
@@ -1725,6 +1721,7 @@ function numericSortValue(cell) {
     return Number.isFinite(number) ? number : null;
 }
 document.querySelectorAll('.data-table').forEach(function(table) {
+    if (table.classList.contains('grade-matrix')) return;
     var headers = table.querySelectorAll('th');
     function sortBy(colIdx, asc) {
         headers.forEach(function(h2) { h2.classList.remove('sort-asc', 'sort-desc'); });
@@ -2411,31 +2408,31 @@ def _group_repo_images(images, release):
         if tag not in groups:
             groups[tag] = {
                 "tag": tag,
-                "archs": [],
-                "_seen_archs": set(),
+                "_archs": {},
                 "creation_date": (img.get("creation_date") or "")[:10],
                 "last_update_date": (img.get("last_update_date") or "")[:10],
-                "_grades": [],
             }
         arch = img.get("architecture", "")
         image_id = img.get("_id", "")
         grade = img.get("freshness_grade")
-        if arch not in groups[tag]["_seen_archs"]:
-            groups[tag]["archs"].append({
+        archs = groups[tag]["_archs"]
+        grade_rank = _GRADE_ORDER.get(grade, -1)
+        # One badge per architecture: keep the worst known grade and its image link.
+        if arch not in archs or grade_rank > _GRADE_ORDER.get(archs[arch]["grade"], -1):
+            archs[arch] = {
                 "arch": arch,
                 "image_id": image_id,
-                "grade": grade or "N/A",
+                "grade": grade if grade_rank >= 0 else "N/A",
                 "grade_css": _GRADE_CSS.get(grade, "grade-na"),
-            })
-            groups[tag]["_seen_archs"].add(arch)
-        groups[tag]["_grades"].append(grade)
+            }
 
     versions = []
     for g in groups.values():
-        worst = _worst_grade(g["_grades"])
+        archs = sorted(g["_archs"].values(), key=lambda a: a["arch"])
+        worst = _worst_grade(a["grade"] for a in archs)
         versions.append({
             "tag": g["tag"],
-            "archs": sorted(g["archs"], key=lambda a: a["arch"]),
+            "archs": archs,
             "freshness_grade": worst or "N/A",
             "creation_date": g["creation_date"],
             "last_update_date": g["last_update_date"],
@@ -2472,7 +2469,6 @@ def build_images_tab_data(images_data, releases):
                 "catalog_id": catalog_id,
                 "versions": versions,
                 "latest_grade": latest_grade,
-                "latest_grade_rank": _GRADE_ORDER.get(latest_grade),
             })
         if repos:
             all_grades = [r["latest_grade"] for r in repos if r["latest_grade"]]
