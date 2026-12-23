@@ -31,10 +31,14 @@ module.exports = function(data, reportHTML) {
         }
         function summary(version) {
             const section = document.getElementById('release-' + version);
+            const row = document.querySelector(`#tab-periodics .summary-row[data-release="${version}"]`);
+            const cells = {};
+            ['passed', 'rate', 'running', 'failures', 'jobs', 'build', 'test', 'infra'].forEach(key => {
+                cells[key] = row.querySelector('.sum-' + key).textContent;
+            });
             return {
                 badge: section.querySelector('.release-badge').textContent,
-                toc: document.querySelector(`.toc-counts[data-release="${version}"]`).textContent,
-                status: document.querySelector(`.toc-status[data-release="${version}"]`).textContent,
+                cells,
                 overview: document.querySelector(`.overview-count[data-release="${version}"]`).textContent,
                 breakdown: ['.bd-build', '.bd-test', '.bd-infra'].map(selector => section.querySelector(selector).textContent).join('/'),
                 passRate: section.querySelector('.jobs-pass-rate').textContent,
@@ -84,8 +88,8 @@ module.exports = function(data, reportHTML) {
         const unfiltered = 'Jobs: 14/14, Failures: 11/11';
         const unfilteredSummary = {
             badge: '9 failures in 10 identified jobs (+1 associations without run URLs)',
-            toc: '9 failures in 10 identified jobs (+1 associations without run URLs) (1 build, 7 test, 1 infrastructure)',
-            status: ' — 6/12 passed (50%) — 1 running', overview: '9', breakdown: '1/7/1', passRate: '6/12 passed (50%)',
+            cells: {passed: '6/12', rate: '50%', running: '1', failures: '9', jobs: '10 +1', build: '1', test: '7', infra: '1'},
+            overview: '9', breakdown: '1/7/1', passRate: '6/12 passed (50%)',
         };
         function assertUnfiltered() {
             assert.equal(counts(), unfiltered);
@@ -106,12 +110,14 @@ module.exports = function(data, reportHTML) {
             assert.deepEqual(jobs(), day);
             assert.deepEqual(failures(), dayFailures);
             assert.deepEqual(summary('4.20'), {
-                badge: '4 failures in 5 jobs', toc: '4 failures in 5 jobs (0 build, 3 test, 1 infrastructure)',
-                status: ' — 3/6 passed (50%)', overview: '4', breakdown: '0/3/1', passRate: '3/6 passed (50%)',
+                badge: '4 failures in 5 jobs',
+                cells: {passed: '3/6', rate: '50%', running: '0', failures: '4', jobs: '5', build: '0', test: '3', infra: '1'},
+                overview: '4', breakdown: '0/3/1', passRate: '3/6 passed (50%)',
             });
             assert.deepEqual(summary('4.21'), {
-                badge: '1 failure in 1 job', toc: '1 failure in 1 job (0 build, 1 test, 0 infrastructure)',
-                status: ' — 1/1 passed (100%)', overview: '1', breakdown: '0/1/0', passRate: '1/1 passed (100%)',
+                badge: '1 failure in 1 job',
+                cells: {passed: '1/1', rate: '100%', running: '0', failures: '1', jobs: '1', build: '0', test: '1', infra: '0'},
+                overview: '1', breakdown: '0/1/0', passRate: '1/1 passed (100%)',
             });
             assert.deepEqual(affectedItems('mixed failure'), [['just-before', true], ['old', false]]);
             assert.deepEqual(affectedItems('midnight failure'), [['before-midnight', true], ['after-midnight', true]]);
@@ -132,7 +138,9 @@ module.exports = function(data, reportHTML) {
         assert.deepEqual(jobs(), ['at-generation', 'just-before', 'offset-zone']);
         assert.deepEqual(failures(), ['mixed failure', 'own timestamp failure']);
         assert.equal(summary('4.21').badge, '0 failures in 0 jobs');
-        assert.equal(summary('4.21').status, ' — no job data');
+        const oneHour = summary('4.21').cells;
+        assert.deepEqual([oneHour.passed, oneHour.rate, oneHour.running], ['\u2014', '\u2014', '\u2014']);
+        assert.equal(oneHour.failures, '0');
         assert.equal(summary('4.21').passRate, '0/0 passed');
 
         // Invalid or empty hours: flagged, and the last valid count stays in effect.

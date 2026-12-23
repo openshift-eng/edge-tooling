@@ -136,12 +136,11 @@ CSS = """\
         .create-bug-btn { background: #198754; color: #fff; border: 1px solid #157347; }
         .decision-skip { background: #e2e3e5; color: #383d41; border: 1px solid #d6d8db; }
         .no-bugs { color: var(--muted); font-style: italic; font-size: 0.85em; }
-        .toc { background: var(--surface); border-radius: 8px; padding: 15px; margin: 15px 0; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
-        .toc ul { list-style: none; padding-left: 0; }
-        .toc li { padding: 5px 0; }
+        .toc { background: var(--surface); border-radius: 8px; padding: 15px; margin: 15px 0; box-shadow: 0 2px 4px rgba(0,0,0,0.1); overflow-x: auto; }
         .toc a { color: var(--link); text-decoration: none; }
         .toc a:hover { text-decoration: underline; }
-        .toc-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+        .toc-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+        .toc-header h3 { margin: 0; }
         .filter-toggle { cursor: pointer; user-select: none; font-size: 0.9em; color: var(--muted); font-weight: 400; }
         .filter-toggle input[type="checkbox"] { margin-right: 5px; vertical-align: middle; }
         .hidden-job-count { margin-left: 6px; font-size: 0.9em; color: var(--muted); }
@@ -212,6 +211,22 @@ CSS = """\
         .data-table th.sort-desc:after { content: ' \\25BC'; font-size: 0.8em; opacity: 1; color: var(--link); letter-spacing: normal; }
         .data-table td { padding: 6px; border-bottom: 1px solid var(--divider); font-size: 0.9em; vertical-align: middle; }
         .data-table tr:hover { background: var(--subtle); }
+        /* Summary tables (Periodics, Pull Requests, Image Health) */
+        .summary-table td.num { text-align: left; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .summary-grades { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+        .summary-arch-grade { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+        .grade-matrix th { cursor: default; }
+        .grade-matrix th:after { content: none; }
+        .summary-zero { color: var(--muted); font-weight: 400; }
+        .summary-na { color: var(--muted); }
+        .summary-hot { color: var(--error); font-weight: 700; }
+        .summary-error { color: var(--error); font-weight: 600; }
+        .summary-note { color: var(--muted); font-size: 0.85em; }
+        .rate-bar { display: inline-block; width: 64px; height: 8px; border-radius: 4px; background: var(--subtle); vertical-align: middle; overflow: hidden; }
+        .rate-fill { display: block; height: 100%; border-radius: 4px; }
+        .rate-good { background: var(--success); }
+        .rate-warn { background: #ffc107; }
+        .rate-bad { background: var(--error); }
         .link-badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 0.75em; font-weight: 700; text-transform: uppercase; }
         .link-badge-unlinked { background: #fff3cd; color: #856404; }
         .grade-badge { display: inline-block; padding: 2px 10px; border-radius: 4px; font-size: 0.85em; font-weight: 700; min-width: 24px; text-align: center; }
@@ -515,43 +530,68 @@ function failureGroupSummary(counts) {
     return groups + ' in ' + runs + (counts.unidentified ?
         ' (+' + counts.unidentified + ' associations without run URLs)' : '');
 }
-function failureGroupBreakdown(counts) {
-    return ['build', 'test', 'infrastructure'].map(function(type) {
-        return counts[type] + ' ' + type;
-    }).join(', ');
-}
-function tocAnalysisSummary(analysis, counts, status) {
-    if (analysis && Array.isArray(analysis.issues)) {
-        return failureGroupSummary(counts) + ' (' + failureGroupBreakdown(counts) + ')';
+// === Summary table cells (Periodics and Pull Requests tabs) ===
+// Job execution status (Passed, Pass rate, Running) and failure analysis
+// (Failures, Affected jobs, Build/Test/Infra) are separate metrics: a job can
+// fail without an analyzed failure group and vice versa. Unavailable metrics
+// show an em dash with a title explaining why, never a misleading zero.
+var SUMMARY_NA = '\\u2014';
+var SUMMARY_JOB_COLS = ['passed', 'rate', 'running'];
+var SUMMARY_ANALYSIS_COLS = ['failures', 'jobs', 'build', 'test', 'infra'];
+function setSummaryCell(row, key, value, title) {
+    var td = row.querySelector('.sum-' + key);
+    td.className = 'num sum-' + key;
+    if (value == null) {
+        td.textContent = SUMMARY_NA;
+        td.classList.add('summary-na');
+        td.removeAttribute('data-sort-value');
+        td.setAttribute('title', title);
+    } else {
+        td.textContent = String(value);
+        td.setAttribute('data-sort-value', value);
+        td.removeAttribute('title');
+        if (!value) td.classList.add('summary-zero');
+        else if (key === 'failures') td.classList.add('summary-hot');
     }
-    if (status && status.total > 0 && status.passed === status.total) {
-        var empty = failureGroupCounts([]);
-        return failureGroupSummary(empty) + ' (' + failureGroupBreakdown(empty) + ')';
-    }
-    return 'failure analysis unavailable';
+    return td;
 }
-function tocStatusSummary(status) {
-    var text = !status || !status.total ? 'no job data' :
-        status.passed + '/' + status.total + ' passed (' + Math.round(status.passed / status.total * 100) + '%)';
-    if (status && status.pending) text += ' \\u2014 ' + status.pending + ' running';
-    return text;
+function setSummaryJobCells(row, stats) {
+    // Partial PR records may have a total but no passed or pending count.
+    function count(key) {
+        return stats && Number.isInteger(stats.total) && stats.total > 0 &&
+            Number.isInteger(stats[key]) && stats[key] >= 0 && stats[key] <= stats.total ? stats[key] : null;
+    }
+    var passed = count('passed');
+    var rate = passed === null ? null : Math.round(passed / stats.total * 100);
+    var passedTd = setSummaryCell(row, 'passed', passed, 'no job data');
+    var rateTd = setSummaryCell(row, 'rate', rate, 'no job data');
+    setSummaryCell(row, 'running', count('pending'), 'no job data');
+    if (passed === null) return;
+    passedTd.textContent = passed + '/' + stats.total;
+    var color = rate >= 90 ? 'rate-good' : (rate < 70 ? 'rate-bad' : 'rate-warn');
+    var fill = h('span', 'rate-fill ' + color);
+    fill.style.width = rate + '%';
+    rateTd.textContent = '';
+    rateTd.appendChild(h('span', 'rate-bar', fill));
+    rateTd.appendChild(document.createTextNode(rate + '%'));
+    rateTd.setAttribute('title', passedTd.textContent + ' passed');
+}
+function setSummaryAnalysisCells(row, counts) {
+    var values = counts && {failures: counts.groups, jobs: counts.runs,
+        build: counts.build, test: counts.test, infra: counts.infrastructure};
+    SUMMARY_ANALYSIS_COLS.forEach(function(key) {
+        setSummaryCell(row, key, values && values[key], 'failure analysis unavailable');
+    });
+    if (counts && counts.unidentified) {
+        var note = h('span', 'summary-note', ' +' + counts.unidentified);
+        note.title = counts.unidentified + ' association' + (counts.unidentified === 1 ? '' : 's') + ' without run URLs';
+        row.querySelector('.sum-jobs').appendChild(note);
+    }
 }
 function confirmedPRZeroStatus(status) {
     return status && ['passed', 'failed', 'pending', 'total'].every(function(field) {
         return Number.isInteger(status[field]) && status[field] >= 0;
     }) && status.failed === 0 && status.pending === 0 && status.passed === status.total;
-}
-function prAnalysisSummary(pr, counts) {
-    if ((pr.analysis && Array.isArray(pr.analysis.issues) && !pr.analysis.issues.length) ||
-        (!pr.analysis && confirmedPRZeroStatus(pr.status))) {
-        return '0 failures (0 build, 0 test, 0 infrastructure)';
-    }
-    return tocAnalysisSummary(pr.analysis, counts);
-}
-function prStatusSummary(pr) {
-    return confirmedPRZeroStatus(pr.status) && pr.status.total === 0 &&
-        (!pr.analysis || (Array.isArray(pr.analysis.issues) && !pr.analysis.issues.length)) ? '' :
-        ' \\u2014 All PR jobs: ' + tocStatusSummary(pr.status);
 }
 function periodicTocStatus(version, query, recent) {
     var jobs = (D.status_data || {})[version];
@@ -994,16 +1034,73 @@ function renderRecentFilter() {
     return {group: group, toggle: toggle, hours: hours};
 }
 
+// === Summary tables (Periodics and Pull Requests tabs) ===
+// Shared metric table: job execution status (Passed, Pass rate, Running) plus
+// failure analysis (Failures, Affected jobs, Build/Test/Infra). Rows keep the
+// report's order until a column is sorted (data-default-sort="keep").
+function buildSummaryTable(nameLabel) {
+    var table = h('table', 'data-table summary-table');
+    table.setAttribute('data-default-sort', 'keep');
+    var thead = document.createElement('thead');
+    var tr = document.createElement('tr');
+    var nameTh = setAttr(h('th', '', nameLabel), {scope: 'col'});
+    tr.appendChild(nameTh);
+    ['Passed', 'Pass rate', 'Running', 'Failures', 'Affected jobs', 'Build', 'Test', 'Infra'].forEach(function(label) {
+        var th = setAttr(h('th', 'num', label), {scope: 'col', 'data-sort-type': 'number'});
+        tr.appendChild(th);
+    });
+    thead.appendChild(tr);
+    table.appendChild(thead);
+    table.appendChild(document.createElement('tbody'));
+    return table;
+}
+function buildSummaryRow(anchor, nameText) {
+    var tr = h('tr', 'summary-row');
+    var nameTd = document.createElement('td');
+    nameTd.appendChild(makeLink(anchor, nameText));
+    tr.appendChild(nameTd);
+    SUMMARY_JOB_COLS.concat(SUMMARY_ANALYSIS_COLS).forEach(function(key) {
+        tr.appendChild(h('td', 'num sum-' + key + ' summary-na', SUMMARY_NA));
+    });
+    return tr;
+}
+// Fills one periodic summary row. counts comes from the currently visible
+// failure rows; stats from the filtered periodic job status. The initial fill
+// passes the unfiltered counts, an empty query and no recent window.
+function updatePeriodicSummaryRow(row, id, counts, recent, query) {
+    var rdata = (D.releases_data || {})[id];
+    if (rdata && rdata.collection_error) {
+        SUMMARY_JOB_COLS.concat(SUMMARY_ANALYSIS_COLS).forEach(function(key) {
+            setSummaryCell(row, key, null, 'Data collection failed: ' + rdata.collection_error);
+        });
+        var error = row.querySelector('.sum-failures');
+        error.textContent = 'Collection error';
+        error.className = 'num sum-failures summary-error';
+        return;
+    }
+    var stats = periodicTocStatus(id, query === undefined ? appliedFilter.query : query, recent);
+    setSummaryJobCells(row, stats);
+    if (rdata && Array.isArray(rdata.issues)) {
+        setSummaryAnalysisCells(row, counts);
+    } else if (stats && stats.total > 0 && stats.passed === stats.total) {
+        // Every collected job passed, so there are no failures even though
+        // the analysis itself is unavailable.
+        setSummaryAnalysisCells(row, failureGroupCounts([]));
+    } else {
+        setSummaryAnalysisCells(row, null);
+    }
+}
+
 // === Periodics tab ===
 function renderPeriodics(parent) {
     var rd = D.releases_data || {};
     var sd = D.status_data || {};
     var versions = Object.keys(rd);
     var jim = buildJobIssueMap();
-    // TOC
+    // Release Summary
     var toc = h('div', 'toc');
     var tocHeader = h('div', 'toc-header');
-    tocHeader.appendChild(h('h3', '', 'Table of Contents'));
+    tocHeader.appendChild(h('h3', '', 'Release Summary'));
     var recentControl = renderRecentFilter();
     tocHeader.appendChild(recentControl.group);
     var sbsLabel = document.createElement('label'); sbsLabel.className = 'filter-toggle';
@@ -1011,27 +1108,17 @@ function renderPeriodics(parent) {
     sbsLabel.appendChild(sbsCb); sbsLabel.appendChild(document.createTextNode(' Side by side'));
     tocHeader.appendChild(sbsLabel);
     toc.appendChild(tocHeader);
-    var tocUl = document.createElement('ul');
+    var summaryTable = buildSummaryTable('Release');
+    var summaryTbody = summaryTable.querySelector('tbody');
     versions.forEach(function(ver) {
-        var rdata = rd[ver]; var status = sd[ver];
-        var li = document.createElement('li');
-        li.appendChild(makeLink('#release-' + ver, 'Release ' + ver));
-        if (rdata && rdata.collection_error) {
-            li.appendChild(document.createTextNode(' \\u2014 collection error'));
-        } else {
-            var counts = failureGroupCounts((rdata || {}).issues || []);
-            var stats = periodicTocStatus(ver, '', null);
-            var countsSpan = h('span', '', tocAnalysisSummary(rdata, counts, stats));
-            countsSpan.className = 'toc-counts';
-            countsSpan.setAttribute('data-release', ver);
-            li.appendChild(document.createTextNode(' \\u2014 ')); li.appendChild(countsSpan);
-            var statusSpan = h('span', 'toc-status', ' \\u2014 ' + tocStatusSummary(stats));
-            statusSpan.setAttribute('data-release', ver);
-            li.appendChild(statusSpan);
-        }
-        tocUl.appendChild(li);
+        var rdata = rd[ver];
+        var tr = buildSummaryRow('#release-' + ver, ver);
+        tr.setAttribute('data-release', ver);
+        summaryTbody.appendChild(tr);
+        var counts = rdata && Array.isArray(rdata.issues) ? failureGroupCounts(rdata.issues) : null;
+        updatePeriodicSummaryRow(tr, ver, counts, null, '');
     });
-    toc.appendChild(tocUl);
+    toc.appendChild(summaryTable);
     parent.appendChild(toc);
     // Release sections
     versions.forEach(function(ver) {
@@ -1259,21 +1346,23 @@ function renderPRs(parent) {
         sec2.appendChild(h('p', '', 'No open pull requests found.'));
         parent.appendChild(sec2); return;
     }
-    // TOC
+    // PR Summary
     var toc = h('div', 'toc');
-    toc.appendChild(h('h3', '', 'Table of Contents'));
-    var ul = document.createElement('ul');
+    var tocHeader = h('div', 'toc-header');
+    tocHeader.appendChild(h('h3', '', 'PR Summary'));
+    toc.appendChild(tocHeader);
+    var summaryTable = buildSummaryTable('Pull request');
+    summaryTable.querySelector('th').setAttribute('data-sort-type', 'number');
+    var summaryTbody = summaryTable.querySelector('tbody');
     allPrs.forEach(function(pr) {
-        var li = document.createElement('li');
-        li.appendChild(makeLink('#pr-' + pr.number, 'PR# ' + pr.number));
-        var counts = failureGroupCounts((pr.analysis || {}).issues || []);
-        var info = h('span', 'toc-pr-counts', prAnalysisSummary(pr, counts));
-        info.reportPR = pr;
-        li.appendChild(document.createTextNode(' \\u2014 ')); li.appendChild(info);
-        li.appendChild(h('span', 'toc-status', prStatusSummary(pr)));
-        ul.appendChild(li);
+        var tr = buildSummaryRow('#pr-' + pr.number, '#' + pr.number);
+        tr.cells[0].setAttribute('data-sort-value', pr.number);
+        tr.setAttribute('data-pr', String(pr.number));
+        tr.reportPR = pr;
+        summaryTbody.appendChild(tr);
+        updatePRSummaryRow(tr, pr);
     });
-    toc.appendChild(ul); parent.appendChild(toc);
+    toc.appendChild(summaryTable); parent.appendChild(toc);
     // PR sections
     allPrs.forEach(function(pr) {
         var sec3 = h('div', 'release-section');
@@ -1395,29 +1484,66 @@ function renderImages(parent) {
         parent.appendChild(sec); return;
     }
     var releases = Object.keys(id.releases).sort().reverse();
-    // TOC
+    // Image Health Summary: one row per release, one column per repository,
+    // showing the latest version's grade for each architecture, as in the
+    // per-release tables below.
+    var repoCols = new Map();
+    releases.forEach(function(rel) {
+        id.releases[rel].repos.forEach(function(repo) {
+            // A repository can move namespaces between release streams.
+            if (!repoCols.has(repo.display_name)) repoCols.set(repo.display_name, new Set());
+            repoCols.get(repo.display_name).add(repo.name);
+        });
+    });
     var toc = h('div', 'toc');
     var tocHdr = h('div', 'toc-header');
-    tocHdr.appendChild(h('h3', '', 'Table of Contents'));
+    tocHdr.appendChild(h('h3', '', 'Image Health Summary'));
     var latestLabel = document.createElement('label'); latestLabel.className = 'filter-toggle';
     var latestCb = document.createElement('input'); latestCb.type = 'checkbox'; latestCb.id = 'filter-latest-images';
     latestLabel.appendChild(latestCb); latestLabel.appendChild(document.createTextNode(' Latest only'));
     tocHdr.appendChild(latestLabel);
     toc.appendChild(tocHdr);
-    var tocUl = document.createElement('ul');
+    var summaryTable = h('table', 'data-table summary-table grade-matrix');
+    var sumThead = document.createElement('thead');
+    var sumThRow = document.createElement('tr');
+    sumThRow.appendChild(setAttr(h('th', '', 'Release'), {scope: 'col'}));
+    repoCols.forEach(function(paths, name) {
+        sumThRow.appendChild(setAttr(h('th', 'grade-cell', name),
+            {scope: 'col', title: Array.from(paths).join(', ')}));
+    });
+    sumThead.appendChild(sumThRow); summaryTable.appendChild(sumThead);
+    var sumTbody = document.createElement('tbody');
     releases.forEach(function(rel) {
         var relData = id.releases[rel];
-        var li = document.createElement('li');
-        li.appendChild(makeLink('#images-' + rel, 'Release ' + rel));
-        var repoInfo = relData.repos.map(function(r) {
-            var name = r.display_name;
-            if (r.latest_grade) return name + ' [' + r.latest_grade + ']';
-            return name;
-        }).join(', ');
-        li.appendChild(document.createTextNode(' (' + repoInfo + ')'));
-        tocUl.appendChild(li);
+        var tr = h('tr', 'summary-row');
+        tr.setAttribute('data-release', rel);
+        var nameTd = document.createElement('td');
+        nameTd.appendChild(makeLink('#images-' + rel, rel));
+        tr.appendChild(nameTd);
+        repoCols.forEach(function(paths, name) {
+            var td = h('td', 'grade-cell');
+            var repos = relData.repos.filter(function(repo) { return repo.display_name === name; });
+            if (!repos.length) {
+                td.textContent = SUMMARY_NA;
+                td.className = 'grade-cell summary-na';
+                td.setAttribute('title', 'no images for this release');
+            } else {
+                repos.forEach(function(repo) {
+                    if (repos.length > 1) td.appendChild(h('div', '', repo.name));
+                    var archs = repo.versions.length ? repo.versions[0].archs : [];
+                    if (archs.length) {
+                        td.appendChild(h('div', 'summary-grades', archs.map(function(arch) {
+                            return h('span', 'summary-arch-grade', [arch.arch, ' ', imageGradeBadge(arch)]);
+                        })));
+                    } else td.appendChild(imageGradeBadge({}));
+                });
+            }
+            tr.appendChild(td);
+        });
+        sumTbody.appendChild(tr);
     });
-    toc.appendChild(tocUl); parent.appendChild(toc);
+    summaryTable.appendChild(sumTbody);
+    toc.appendChild(summaryTable); parent.appendChild(toc);
     // Sections
     releases.forEach(function(rel) {
         var relData = id.releases[rel];
@@ -1434,7 +1560,7 @@ function renderImages(parent) {
             var headingUrl = latestArch ? repoUrl + '?image=' + latestArch.image_id : repoUrl;
             if (repoUrl) { sec2.appendChild(h('h3', '', makeLink(headingUrl, repo.display_name, '', '_blank'))); }
             else { sec2.appendChild(h('h3', '', repo.display_name)); }
-            var table = h('table', 'data-table');
+            var table = h('table', 'data-table versions-table');
             var thead = document.createElement('thead'); var thRow = document.createElement('tr');
             ['Version','Architectures','Image Created','Grade Updated'].forEach(function(t) { var th2 = document.createElement('th'); th2.textContent = t; thRow.appendChild(th2); });
             thead.appendChild(thRow); table.appendChild(thead);
@@ -1450,7 +1576,7 @@ function renderImages(parent) {
                         archTd.appendChild(makeLink(repoUrl + '?image=' + a.image_id + '&architecture=' + a.arch, a.arch, '', '_blank'));
                     } else { archTd.appendChild(document.createTextNode(a.arch)); }
                     archTd.appendChild(document.createTextNode('\\u00A0'));
-                    archTd.appendChild(h('span', 'grade-badge ' + (a.grade_css || 'grade-na'), a.grade || 'N/A'));
+                    archTd.appendChild(imageGradeBadge(a));
                 });
                 tr.appendChild(archTd);
                 tr.appendChild(h('td', '', ver.creation_date || ''));
@@ -1463,10 +1589,14 @@ function renderImages(parent) {
     });
     latestCb.addEventListener('change', function() {
         var on = this.checked;
-        document.querySelectorAll('#tab-images .data-table tbody tr').forEach(function(row) {
+        document.querySelectorAll('#tab-images .versions-table tbody tr').forEach(function(row) {
             row.style.display = (!on || row.hasAttribute('data-latest')) ? '' : 'none';
         });
     });
+}
+
+function imageGradeBadge(arch) {
+    return h('span', 'grade-badge ' + (arch.grade_css || 'grade-na'), arch.grade || 'N/A');
 }
 
 // === Tab switching ===
@@ -1490,11 +1620,8 @@ function updatePeriodicSummaries(recent) {
             .map(function(row) { return row.reportIssue; });
         var counts = failureGroupCounts(issues, recent);
         var summary = failureGroupSummary(counts);
-        var tocEl = document.querySelector('.toc-counts[data-release="' + id + '"]');
-        var stats = periodicTocStatus(id, appliedFilter.query, recent);
-        if (tocEl) tocEl.textContent = tocAnalysisSummary((D.releases_data || {})[id], counts, stats);
-        var statusEl = document.querySelector('.toc-status[data-release="' + id + '"]');
-        if (statusEl) statusEl.textContent = ' \\u2014 ' + tocStatusSummary(stats);
+        var summaryRow = document.querySelector('#tab-periodics .summary-row[data-release="' + id + '"]');
+        if (summaryRow) updatePeriodicSummaryRow(summaryRow, id, counts, recent);
         var passRate = sec.querySelector('.jobs-pass-rate');
         if (passRate) {
             showJobPassRate(passRate, Array.from(sec.querySelectorAll('.job-row')).filter(function(row) {
@@ -1518,14 +1645,21 @@ function updatePeriodicSummaries(recent) {
         if (bdi) bdi.textContent = counts.infrastructure;
     });
 }
+// Fills one PR summary row. PR job status is collected data, never filtered;
+// only the failure analysis follows the visible issue rows.
+function updatePRSummaryRow(row, pr) {
+    setSummaryJobCells(row, pr.status);
+    var section = document.getElementById('pr-' + pr.number);
+    var issues = section ? Array.from(section.querySelectorAll('.issue-row')).filter(function(r) {
+        return r.style.display !== 'none';
+    }).map(function(r) { return r.reportIssue; }) : (pr.analysis && pr.analysis.issues) || [];
+    if (pr.analysis && Array.isArray(pr.analysis.issues)) setSummaryAnalysisCells(row, failureGroupCounts(issues));
+    else if (confirmedPRZeroStatus(pr.status)) setSummaryAnalysisCells(row, failureGroupCounts([]));
+    else setSummaryAnalysisCells(row, null);
+}
 function updatePRSummaries() {
-    document.querySelectorAll('.toc-pr-counts').forEach(function(toc) {
-        var pr = toc.reportPR;
-        var section = document.getElementById('pr-' + pr.number);
-        var issues = Array.from(section.querySelectorAll('.issue-row')).filter(function(row) {
-            return row.style.display !== 'none';
-        }).map(function(row) { return row.reportIssue; });
-        toc.textContent = prAnalysisSummary(pr, failureGroupCounts(issues));
+    document.querySelectorAll('#tab-pull-requests .summary-row[data-pr]').forEach(function(row) {
+        if (row.reportPR) updatePRSummaryRow(row, row.reportPR);
     });
 }
 
@@ -1587,6 +1721,7 @@ function numericSortValue(cell) {
     return Number.isFinite(number) ? number : null;
 }
 document.querySelectorAll('.data-table').forEach(function(table) {
+    if (table.classList.contains('grade-matrix')) return;
     var headers = table.querySelectorAll('th');
     function sortBy(colIdx, asc) {
         headers.forEach(function(h2) { h2.classList.remove('sort-asc', 'sort-desc'); });
@@ -1603,15 +1738,23 @@ document.querySelectorAll('.data-table').forEach(function(table) {
             }
             var av = (a.cells[colIdx].getAttribute('data-sort-value') || a.cells[colIdx].textContent).trim().toLowerCase();
             var bv = (b.cells[colIdx].getAttribute('data-sort-value') || b.cells[colIdx].textContent).trim().toLowerCase();
-            return asc ? av.localeCompare(bv) : bv.localeCompare(av);
+            var options = table.classList.contains('summary-table') ? {numeric: true} : undefined;
+            return (asc ? 1 : -1) * av.localeCompare(bv, undefined, options);
         });
         rows.forEach(function(r) { tbody.appendChild(r); });
     }
     headers.forEach(function(th, colIdx) {
         if (!th.textContent.trim()) return;
-        th.addEventListener('click', function() { sortBy(colIdx, !th.classList.contains('sort-asc')); });
+        th.addEventListener('click', function() {
+            var asc = !th.classList.contains('sort-asc');
+            sortBy(colIdx, asc);
+            if (table.classList.contains('summary-table')) {
+                table.refreshSort = function() { sortBy(colIdx, asc); };
+            }
+        });
     });
     var ds = table.getAttribute('data-default-sort');
+    if (ds === 'keep') return;
     if (ds) { var parts = ds.split(','); sortBy(parseInt(parts[0], 10), parts[1] === 'asc'); }
     else if (headers.length >= 2) { sortBy(headers.length - 2, false); }
 });
@@ -1778,6 +1921,9 @@ function renderAppliedFilter() {
     });
     updatePeriodicSummaries(recent);
     updatePRSummaries();
+    document.querySelectorAll('#tab-periodics .summary-table, #tab-pull-requests .summary-table').forEach(function(table) {
+        if (table.refreshSort) table.refreshSort();
+    });
     var active = document.querySelector('.tab-content.active');
     countEl.textContent = '';
     if (!active || ['tab-periodics', 'tab-pull-requests'].indexOf(active.id) === -1) return;
@@ -2262,31 +2408,31 @@ def _group_repo_images(images, release):
         if tag not in groups:
             groups[tag] = {
                 "tag": tag,
-                "archs": [],
-                "_seen_archs": set(),
+                "_archs": {},
                 "creation_date": (img.get("creation_date") or "")[:10],
                 "last_update_date": (img.get("last_update_date") or "")[:10],
-                "_grades": [],
             }
         arch = img.get("architecture", "")
         image_id = img.get("_id", "")
         grade = img.get("freshness_grade")
-        if arch not in groups[tag]["_seen_archs"]:
-            groups[tag]["archs"].append({
+        archs = groups[tag]["_archs"]
+        grade_rank = _GRADE_ORDER.get(grade, -1)
+        # One badge per architecture: keep the worst known grade and its image link.
+        if arch not in archs or grade_rank > _GRADE_ORDER.get(archs[arch]["grade"], -1):
+            archs[arch] = {
                 "arch": arch,
                 "image_id": image_id,
-                "grade": grade or "N/A",
+                "grade": grade if grade_rank >= 0 else "N/A",
                 "grade_css": _GRADE_CSS.get(grade, "grade-na"),
-            })
-            groups[tag]["_seen_archs"].add(arch)
-        groups[tag]["_grades"].append(grade)
+            }
 
     versions = []
     for g in groups.values():
-        worst = _worst_grade(g["_grades"])
+        archs = sorted(g["_archs"].values(), key=lambda a: a["arch"])
+        worst = _worst_grade(a["grade"] for a in archs)
         versions.append({
             "tag": g["tag"],
-            "archs": sorted(g["archs"], key=lambda a: a["arch"]),
+            "archs": archs,
             "freshness_grade": worst or "N/A",
             "creation_date": g["creation_date"],
             "last_update_date": g["last_update_date"],

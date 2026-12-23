@@ -72,6 +72,7 @@ class Element {
     setAttribute(name, value) { this.attributes[name] = String(value); }
     getAttribute(name) { return this.attributes[name] ?? this[name] ?? null; }
     hasAttribute(name) { return this.getAttribute(name) !== null; }
+    removeAttribute(name) { delete this.attributes[name]; }
     addEventListener(name, handler) { (this.listeners[name] ||= []).push(handler); }
     dispatch(name) { (this.listeners[name] || []).forEach(handler => handler.call(this, {target: this, currentTarget: this})); }
     click() { this.dispatch('click'); }
@@ -168,7 +169,10 @@ const data = {
     component_title: 'Probe', timestamp: reportDay + ' 18:00:00', generated_at: generatedAt, date: reportDay, commit_version: 'probe', commit_subject: '<subject>', commit_date: reportDay,
     releases_data: {'4.20': release(issues), '4.21': release([crossIssue])},
     status_data: {'4.20': periodicJobs, '4.21': crossIssue.affected_jobs.map(status)},
-    pr_data: {has_content: true, prs: [{number: 7, title: 'PR', failed: 1, issues: [issue(1, 'add PR capability', [affected('pr-only-job', 'pr', oldDay)])]}]},
+    pr_data: {has_content: true, prs: [
+        {number: 7, title: 'PR', failed: 1, issues: [issue(1, 'add PR capability', [affected('pr-only-job', 'pr', oldDay)])]},
+        {number: 100, title: 'Clean PR', failed: 0, issues: []},
+    ]},
     bugs_tab_data: {linked: [{key: 'BUG_ONLY', summary: 'add hidden bug', status: 'New'}], unlinked: [], jira_query_available: false},
 };
 const originalFilterData = JSON.parse(JSON.stringify(data));
@@ -195,6 +199,7 @@ const reportHTML = fs.readFileSync(process.argv[5], 'utf8');
 const jobsTableTests = process.argv[6] === '--jobs-table-tests' ? require('./test_report_jobs_table.js')(data, reportHTML, process.argv[7]) : null;
 const recentTests = process.argv[6] === '--recent-tests' ? require('./test_report_recent.js')(data, reportHTML) : null;
 const hiddenJobsTests = process.argv[6] === '--hidden-jobs-tests' ? require('./test_report_hidden_jobs.js')(data, reportHTML, process.argv[7]) : null;
+const imagesTests = process.argv[6] === '--images-tests' ? require('./test_report_images.js')(data, reportHTML) : null;
 assert(!reportHTML.includes('id="filter-regex"'));
 assert.equal(document.getElementById('filter-regex'), null);
 ['periodics', 'pull-requests', 'bugs', 'images'].forEach((tab, index) => {
@@ -223,7 +228,7 @@ const context = vm.createContext({
 let alerts = 0;
 const renderer = fs.readFileSync(process.argv[2], 'utf8');
 const rendererEnd = renderer.lastIndexOf('} catch (error)');
-const testExports = 'window.reportTest = {data: D, renderOverview, renderPeriodics, renderPRs, renderBugLinks, applyReportFilter, get appliedFilter() { return appliedFilter; }, get pendingRegex() { return pendingRegex; }};\n';
+const testExports = 'window.reportTest = {data: D, renderOverview, renderPeriodics, renderPRs, renderImages, renderBugLinks, applyReportFilter, get appliedFilter() { return appliedFilter; }, get pendingRegex() { return pendingRegex; }};\n';
 vm.runInContext(renderer.slice(0, rendererEnd) + testExports + renderer.slice(rendererEnd), context);
 const reportTest = context.window.reportTest;
 function assertFailureHeaders(parent) {
@@ -273,6 +278,10 @@ if (hiddenJobsTests) {
     await hiddenJobsTests({document, reportTest});
     return;
 }
+if (imagesTests) {
+    await imagesTests({document, reportTest});
+    return;
+}
 assert(document.querySelector('#tab-periodics .issues-table'));
 assert(document.querySelector('#tab-pull-requests .issues-table'));
 console.log('PASS failure headers: periodic and PR semantic columns, aligned cells, detail spans, expansion and no added sorting');
@@ -296,6 +305,31 @@ assert(crossBadge.classList.contains('badge-critical'));
 const jobTotal = periodicJobs.length + 1;
 const failureTotal = issues.length + 1;
 assert.equal(counts(), `Jobs: ${jobTotal}/${jobTotal}, Failures: ${failureTotal}/${failureTotal}`);
+// Summary table: report order until sorted, then numeric sorting on the metric columns.
+const periodicsTable = document.querySelector('#tab-periodics .summary-table');
+const summaryNames = () => Array.from(periodicsTable.querySelectorAll('tbody .summary-row'))
+    .map(row => row.querySelector('td a').textContent);
+assert.equal(periodicsTable.getAttribute('data-default-sort'), 'keep');
+assert.equal(document.querySelector('#tab-periodics .toc-header h3').textContent, 'Release Summary');
+assert.deepEqual(summaryNames(), ['4.20', '4.21']);
+const failuresHeader = periodicsTable.querySelectorAll('th')[4];
+assert.equal(failuresHeader.textContent, 'Failures');
+failuresHeader.click();
+assert.deepEqual(summaryNames(), ['4.21', '4.20']);
+failuresHeader.click();
+assert.deepEqual(summaryNames(), ['4.20', '4.21']);
+await filterQuery('crossneedle');
+assert.deepEqual(summaryNames(), ['4.21', '4.20']);
+await filterQuery('');
+assert.deepEqual(summaryNames(), ['4.20', '4.21']);
+const prTable = document.querySelector('#tab-pull-requests .summary-table');
+const prNumbers = () => prTable.querySelectorAll('tbody a').map(link => link.textContent);
+prTable.querySelector('th').click();
+assert.deepEqual(prNumbers(), ['#7', '#100']);
+prTable.querySelector('th').click();
+assert.deepEqual(prNumbers(), ['#100', '#7']);
+periodicsTable.querySelectorAll('th')[0].click();
+assert.deepEqual(summaryNames(), ['4.20', '4.21']);
 await filterQuery('add');
 assert.equal(counts(), `Jobs: ${addIssue.affected_jobs.length}/${jobTotal}, Failures: 1/${failureTotal}`);
 assert.equal(visible('#tab-periodics .issue-row').length, 1);
@@ -404,10 +438,14 @@ function assertGroupSummary(version, groupCount, runCount, breakdown, suffix = '
     const heading = section.querySelector('.failure-analysis-summary');
     assert.equal(Boolean(heading), Boolean(reportTest.data.releases_data[version].issues.length));
     if (heading) assert.equal(heading.textContent, 'Failure Analysis — ' + expected);
-    const toc = document.querySelector(`.toc-counts[data-release="${version}"]`);
-    const types = ['build', 'test', 'infrastructure'];
-    const categories = breakdown.map((count, index) => `${count} ${types[index]}`).join(', ');
-    assert.equal(toc.textContent, `${expected} (${categories})`);
+    const row = document.querySelector(`#tab-periodics .summary-row[data-release="${version}"]`);
+    assert.equal(row.querySelector('.sum-failures').textContent, String(groupCount));
+    assert.equal(row.querySelector('.sum-failures').getAttribute('data-sort-value'), String(groupCount));
+    const unidentified = suffix ? Number(suffix.match(/\d+/)[0]) : 0;
+    assert.equal(row.querySelector('.sum-jobs').textContent, unidentified ? `${runCount} +${unidentified}` : String(runCount));
+    assert.equal(row.querySelector('.sum-build').textContent, String(breakdown[0]));
+    assert.equal(row.querySelector('.sum-test').textContent, String(breakdown[1]));
+    assert.equal(row.querySelector('.sum-infra').textContent, String(breakdown[2]));
     assert(!/\bgroup(?:s)?\b/i.test(section.querySelector('.breakdown').textContent));
     assert.equal(section.querySelector('.bd-build').textContent, String(breakdown[0]));
     assert.equal(section.querySelector('.bd-test').textContent, String(breakdown[1]));
@@ -437,7 +475,11 @@ assertGroupSummary('empty', 0, 0, [0, 0, 0]);
 assert.equal(document.getElementById('release-5.0').querySelector('.release-badge').textContent, '6 failures in 5 jobs');
 assert.equal(document.getElementById('release-other').querySelector('.release-badge').textContent, '1 failure in 1 job');
 assert.equal(document.getElementById('release-empty').querySelector('.release-badge').textContent, '0 failures in 0 jobs');
-assert(document.querySelector('#tab-periodics .toc').textContent.includes('no job data'));
+const noJobsRow = document.querySelector('#tab-periodics .summary-row[data-release="empty"]');
+['passed', 'rate', 'running'].forEach(key => {
+    assert.equal(noJobsRow.querySelector('.sum-' + key).textContent, '\u2014');
+    assert.equal(noJobsRow.querySelector('.sum-' + key).getAttribute('title'), 'no job data');
+});
 reportTest.applyReportFilter();
 assertGroupSummary('5.0', 6, 5, [1, 4, 1]);
 await filterQuery('shared');
@@ -488,81 +530,158 @@ const tocIssues = [issue(1, 'build failure', [tocJobs[0]], {failure_type: 'build
     issue(2, 'infra shared', [tocJobs[1], tocJobs[2]], {failure_type: 'infrastructure'}),
     issue(3, 'infra last', [tocJobs[3]], {failure_type: 'infrastructure'})];
 const tocStatuses = [...tocJobs.map(status), ...[1, 2, 3].map(number => ({...status(affected('passing-' + number, 'toc-pass-' + number)), status: 'success'}))];
-renderGroupFixture({'main': release(tocIssues), 'unavailable': null, 'zero': null, 'clean': null, 'confirmed': release([]), 'pending': null}, {
+renderGroupFixture({'main': release(tocIssues), 'unavailable': null, 'zero': null, 'clean': null,
+    'confirmed': release([]), 'pending': null, 'error': {collection_error: 'timeout'}}, {
+    error: [tocStatuses[4]],
     main: tocStatuses, unavailable: [tocStatuses[0], tocStatuses[4]], zero: [],
     clean: [tocStatuses[4]], confirmed: [], pending: [{...tocStatuses[4], status: 'pending'}],
 });
 reportTest.data.pr_data = {has_content: true, prs: [{number: 99, issues: tocIssues}, {number: 100, issues: []}, {number: 105, issues: groupedIssues}]};
 reportTest.data.pr_status = [
-    {pr_number: 99, passed: 3, failed: 4, total: 7},
+    {pr_number: 99, passed: 3, failed: 4, pending: 0, total: 7},
     {pr_number: 100, passed: 1, failed: 0, pending: 0, total: 1},
     {pr_number: 101, passed: 1, failed: 1, total: 2},
     {pr_number: 102, passed: 0, failed: 0, total: 0},
     {pr_number: 103, passed: 1, failed: 0, pending: 0, total: 1},
     {pr_number: 104, passed: 1, failed: 0, pending: 1, total: 2},
-    {pr_number: 105, passed: 4, failed: 5, total: 9},
+    {pr_number: 105, passed: 4, failed: 5, pending: 0, total: 9},
     {pr_number: 106, passed: 0, failed: 0, pending: 2, total: 2},
     {pr_number: 107, passed: 1, failed: 1, other: 1, total: 3},
+    {pr_number: 108, total: 2},
 ];
 const prTab = document.getElementById('tab-pull-requests');
 prTab.textContent = '';
 reportTest.renderPRs(prTab);
-function periodicTOC(version) {
-    return document.querySelector(`.toc-counts[data-release="${version}"]`).parent.textContent;
+const SUMMARY_CELL_KEYS = ['passed', 'rate', 'running', 'failures', 'jobs', 'build', 'test', 'infra'];
+function summaryCells(row) {
+    const cells = {link: row.querySelector('td a')};
+    SUMMARY_CELL_KEYS.forEach(key => { cells[key] = row.querySelector('.sum-' + key); });
+    return cells;
 }
-function prTOC(number) {
-    return document.querySelectorAll('.toc-pr-counts').find(entry => entry.reportPR.number === number).parent.textContent;
+function periodicSummary(version) {
+    const row = document.querySelector(`#tab-periodics .summary-row[data-release="${version}"]`);
+    return row && summaryCells(row);
 }
-const alignedSummary = '3 failures in 4 jobs (1 build, 0 test, 2 infrastructure) — 3/7 passed (43%)';
-const alignedPRSummary = alignedSummary.replace(' — ', ' — All PR jobs: ');
-assert.equal(periodicTOC('main'), 'Release main — ' + alignedSummary);
-assert.equal(prTOC(99), 'PR# 99 — ' + alignedPRSummary);
-assert.equal(periodicTOC('unavailable'), 'Release unavailable — failure analysis unavailable — 1/2 passed (50%)');
-assert.equal(prTOC(101), 'PR# 101 — failure analysis unavailable — All PR jobs: 1/2 passed (50%)');
-assert.equal(periodicTOC('zero'), 'Release zero — failure analysis unavailable — no job data');
-assert.equal(prTOC(102), 'PR# 102 — failure analysis unavailable — All PR jobs: no job data');
-assert(periodicTOC('confirmed').includes('0 failures in 0 jobs (0 build, 0 test, 0 infrastructure) — no job data'));
-assert(periodicTOC('clean').includes('0 failures in 0 jobs (0 build, 0 test, 0 infrastructure) — 1/1 passed (100%)'));
-assert(prTOC(100).includes('0 failures (0 build, 0 test, 0 infrastructure) — All PR jobs: 1/1 passed (100%)'));
-assert(prTOC(103).includes('0 failures (0 build, 0 test, 0 infrastructure) — All PR jobs: 1/1 passed (100%)'));
-assert(periodicTOC('pending').includes('failure analysis unavailable — 0/1 passed (0%) — 1 running'));
-assert(prTOC(104).includes('failure analysis unavailable — All PR jobs: 1/2 passed (50%) — 1 running'));
-assert(prTOC(105).includes('6 failures in 5 jobs (1 build, 4 test, 1 infrastructure) — All PR jobs: 4/9 passed (44%)'));
-assert.equal(prTOC(106), 'PR# 106 — failure analysis unavailable — All PR jobs: 0/2 passed (0%) — 2 running');
-assert.equal(prTOC(107), 'PR# 107 — failure analysis unavailable — All PR jobs: 1/3 passed (33%)');
+function prSummary(number) {
+    const row = document.querySelector(`#tab-pull-requests .summary-row[data-pr="${number}"]`);
+    return row && summaryCells(row);
+}
+function assertSummaryJobs(cells, passed, rate, running) {
+    assert.equal(cells.passed.textContent, passed);
+    assert.equal(cells.rate.textContent, rate);
+    assert.equal(cells.running.textContent, String(running));
+}
+function assertSummaryAnalysis(cells, failures, jobs, build, test, infra) {
+    assert.deepEqual(SUMMARY_CELL_KEYS.slice(3).map(key => cells[key].textContent),
+        [failures, jobs, build, test, infra].map(String));
+}
+function assertAnalysisUnavailable(cells) {
+    ['failures', 'jobs', 'build', 'test', 'infra'].forEach(key => {
+        assert.equal(cells[key].textContent, '\u2014', key);
+        assert.equal(cells[key].getAttribute('title'), 'failure analysis unavailable', key);
+    });
+}
+function assertNoJobData(cells) {
+    ['passed', 'rate', 'running'].forEach(key => {
+        assert.equal(cells[key].textContent, '\u2014', key);
+        assert.equal(cells[key].getAttribute('title'), 'no job data', key);
+    });
+}
+// A release with analyzed failures and mixed job results.
+const main = periodicSummary('main');
+assert.equal(main.link.textContent, 'main');
+assert.equal(main.link.getAttribute('href'), '#release-main');
+assert(main.failures.classList.contains('summary-hot'));
+assert.equal(main.rate.querySelector('.rate-fill').className, 'rate-fill rate-bad');
+assert.equal(main.rate.querySelector('.rate-fill').style.width, '43%');
+assert(!main.passed.classList.contains('summary-hot'));
+assert.equal(main.passed.getAttribute('data-sort-value'), '3');
+const pr99 = prSummary(99);
+assert.equal(pr99.link.textContent, '#99');
+assert.equal(pr99.link.getAttribute('href'), '#pr-99');
+function assertUnfilteredSummary(cells) {
+    assertSummaryJobs(cells, '3/7', '43%', 0);
+    assertSummaryAnalysis(cells, 3, 4, 1, 0, 2);
+}
+[main, pr99].forEach(assertUnfilteredSummary);
+// Analysis missing: dashes with an explanatory tooltip, job status still shown.
+const unavailable = periodicSummary('unavailable');
+assertSummaryJobs(unavailable, '1/2', '50%', 0);
+assertAnalysisUnavailable(unavailable);
+assertSummaryJobs(prSummary(101), '1/2', '50%', '—');
+assertAnalysisUnavailable(prSummary(101));
+// No job data: dashes, never a misleading 0%.
+[periodicSummary('zero'), prSummary(102), prSummary(108)].forEach(cells => {
+    assertNoJobData(cells);
+    assertAnalysisUnavailable(cells);
+    assert.equal(cells.rate.getAttribute('data-sort-value'), null);
+});
+// Confirmed zeros: a real analyzed zero and a status-only zero.
+const confirmed = periodicSummary('confirmed');
+assertNoJobData(confirmed);
+assertSummaryAnalysis(confirmed, 0, 0, 0, 0, 0);
+[periodicSummary('clean'), prSummary(100), prSummary(103)].forEach(cells => {
+    assertSummaryJobs(cells, '1/1', '100%', 0);
+    assertSummaryAnalysis(cells, 0, 0, 0, 0, 0);
+});
+// Running jobs are their own metric.
+const pending = periodicSummary('pending');
+assertSummaryJobs(pending, '0/1', '0%', 1);
+assertAnalysisUnavailable(pending);
+const pr104 = prSummary(104);
+assertSummaryJobs(pr104, '1/2', '50%', 1);
+assertAnalysisUnavailable(pr104);
+const pr105 = prSummary(105);
+assertSummaryJobs(pr105, '4/9', '44%', 0);
+assertSummaryAnalysis(pr105, 6, 5, 1, 4, 1);
+const pr106 = prSummary(106);
+assertSummaryJobs(pr106, '0/2', '0%', 2);
+assertAnalysisUnavailable(pr106);
+const pr107 = prSummary(107);
+assertSummaryJobs(pr107, '1/3', '33%', '—');
+assertAnalysisUnavailable(pr107);
 reportTest.applyReportFilter();
-assert.equal(periodicTOC('main'), 'Release main — ' + alignedSummary);
-assert.equal(prTOC(99), 'PR# 99 — ' + alignedPRSummary);
+[main, pr99].forEach(assertUnfilteredSummary);
+const errorRow = periodicSummary('error');
+assertSummaryJobs(errorRow, '—', '—', '—');
+assertSummaryAnalysis(errorRow, 'Collection error', '—', '—', '—', '—');
+assert.match(errorRow.failures.getAttribute('title'), /timeout/);
 await filterQuery('build failure');
-assert(periodicTOC('main').includes('1 failure in 1 job (1 build, 0 test, 0 infrastructure) — 0/1 passed (0%)'));
-assert(prTOC(99).includes('1 failure in 1 job (1 build, 0 test, 0 infrastructure) — All PR jobs: 3/7 passed (43%)'));
-assert(prTOC(105).includes('0 failures in 0 jobs (0 build, 0 test, 0 infrastructure) — All PR jobs: 4/9 passed (44%)'));
+assertSummaryJobs(main, '0/1', '0%', 0);
+assertSummaryAnalysis(main, 1, 1, 1, 0, 0);
+assertSummaryJobs(pr99, '3/7', '43%', 0);
+assertSummaryAnalysis(pr99, 1, 1, 1, 0, 0);
+assertSummaryJobs(pr105, '4/9', '44%', 0);
+assertSummaryAnalysis(pr105, 0, 0, 0, 0, 0);
 document.getElementById('button-pull-requests').click();
 assert.equal(counts(), 'Failures: 1/9');
 const tocRecent = document.getElementById('filter-recent');
 tocRecent.checked = true;
 tocRecent.dispatch('change');
-assert(periodicTOC('main').includes('0 failures in 0 jobs (0 build, 0 test, 0 infrastructure) — no job data'));
-assert(prTOC(99).includes('1 failure in 1 job'));
-assert(prTOC(99).includes('All PR jobs: 3/7 passed (43%)'));
+assertNoJobData(main);
+assertSummaryAnalysis(main, 0, 0, 0, 0, 0);
+// PR status ignores the Last N hours window.
+assertSummaryJobs(pr99, '3/7', '43%', 0);
+assertSummaryAnalysis(pr99, 1, 1, 1, 0, 0);
 await filterQuery('');
-assert(periodicTOC('main').includes('2 failures in 3 jobs (0 build, 0 test, 2 infrastructure) — 3/6 passed (50%)'));
-assert.equal(prTOC(99), 'PR# 99 — ' + alignedPRSummary);
+assertSummaryJobs(main, '3/6', '50%', 0);
+assertSummaryAnalysis(main, 2, 3, 0, 0, 2);
+assertUnfilteredSummary(pr99);
 document.getElementById('button-periodics').click();
-assert(periodicTOC('main').includes('3/6 passed (50%)'));
+assertSummaryJobs(main, '3/6', '50%', 0);
 tocRecent.checked = false;
 tocRecent.dispatch('change');
-assert.equal(periodicTOC('main'), 'Release main — ' + alignedSummary);
+assertUnfilteredSummary(main);
 await filterQuery('no matches');
-assert(periodicTOC('main').includes('0 failures in 0 jobs'));
-assert(prTOC(99).includes('0 failures in 0 jobs'));
+assertNoJobData(main);
+assertSummaryAnalysis(main, 0, 0, 0, 0, 0);
+assertSummaryJobs(pr99, '3/7', '43%', 0);
+assertSummaryAnalysis(pr99, 0, 0, 0, 0, 0);
 await filterQuery('');
-assert.equal(periodicTOC('main'), 'Release main — ' + alignedSummary);
-assert.equal(prTOC(99), 'PR# 99 — ' + alignedPRSummary);
-console.log('PASS aligned TOCs: ' + alignedSummary + '; unavailable analysis, no job data, confirmed zero, pending, search/Last N hours/tab/reset');
+[main, pr99].forEach(assertUnfilteredSummary);
+console.log('PASS aligned summaries: 3 failures in 4 jobs (1 build, 0 test, 2 infrastructure) with 3/7 passed (43%); unavailable analysis, no job data, confirmed zero, pending, search/Last N hours/tab/reset');
 const savedPRData = reportTest.data.pr_data;
 const savedPRStatus = reportTest.data.pr_status;
-const compactZero = '0 failures (0 build, 0 test, 0 infrastructure)';
 const collectedZeroPRs = [3873, 3823, 3813, 3802, 3730].map(pr_number =>
     ({pr_number, passed: 0, failed: 0, pending: 0, total: 0}));
 reportTest.data.pr_data = null;
@@ -580,13 +699,19 @@ reportTest.data.pr_status = collectedZeroPRs.concat([
 ]);
 prTab.textContent = ''; reportTest.renderPRs(prTab);
 function assertCollectedZeros() {
-    collectedZeroPRs.forEach(entry => assert.equal(prTOC(entry.pr_number), `PR# ${entry.pr_number} — ${compactZero}`));
+    collectedZeroPRs.forEach(entry => {
+        const cells = prSummary(entry.pr_number);
+        assertNoJobData(cells);
+        assertSummaryAnalysis(cells, 0, 0, 0, 0, 0);
+    });
     for (const number of [200, 201, 202, 203, 204, 206, 207, 208, 209, 210]) {
-        assert(prTOC(number).includes('failure analysis unavailable'));
+        assertAnalysisUnavailable(prSummary(number));
     }
-    for (const number of [208, 209, 210]) assert(!prTOC(number).includes('passed ('));
+    for (const number of [208, 209, 210]) assert.equal(prSummary(number).passed.textContent, '\u2014');
+    assertSummaryJobs(prSummary(202), '0/1', '0%', 0);
+    assertSummaryJobs(prSummary(203), '0/1', '0%', 1);
+    assertSummaryJobs(prSummary(204), '1/2', '50%', 0);
     assert(document.getElementById('pr-207').querySelector('.badge').textContent.includes('1 failure'));
-    assert(prTOC(203).includes('1 running'));
 }
 assertCollectedZeros();
 await filterQuery('no matches'); assertCollectedZeros();
@@ -597,17 +722,19 @@ tocRecent.checked = false; tocRecent.dispatch('change');
 reportTest.data.pr_data = {prs: [{number: 205, issues: []}]};
 reportTest.data.pr_status = null;
 prTab.textContent = ''; reportTest.renderPRs(prTab);
-assert.equal(prTOC(205), `PR# 205 — ${compactZero} — All PR jobs: no job data`);
+assertNoJobData(prSummary(205));
+assertSummaryAnalysis(prSummary(205), 0, 0, 0, 0, 0);
 reportTest.data.pr_status = [{pr_number: 205, passed: 0, failed: 0, pending: 0, total: 0}];
 prTab.textContent = ''; reportTest.renderPRs(prTab);
-assert.equal(prTOC(205), `PR# 205 — ${compactZero}`);
+assertNoJobData(prSummary(205));
+assertSummaryAnalysis(prSummary(205), 0, 0, 0, 0, 0);
 reportTest.data.pr_data = null; reportTest.data.pr_status = null;
 prTab.textContent = ''; reportTest.renderPRs(prTab);
-assert(!prTab.textContent.includes(compactZero));
+assert.equal(prSummary(205), null);
 reportTest.data.pr_error = 'collection failed';
 prTab.textContent = ''; reportTest.renderPRs(prTab);
 assert(prTab.textContent.includes('collection error'));
-assert(!prTab.textContent.includes(compactZero));
+assert.equal(prSummary(205), null);
 reportTest.data.pr_error = null;
 reportTest.data.pr_data = savedPRData; reportTest.data.pr_status = savedPRStatus;
 prTab.textContent = ''; reportTest.renderPRs(prTab);
@@ -626,19 +753,19 @@ if (process.argv[3]) {
     prTab.textContent = '';
     reportTest.renderPRs(prTab);
     (supplied.pr_status || []).forEach(entry => {
-        const text = prTOC(entry.pr_number);
-        if (entry.total > 0) {
-            assert(text.includes('All PR jobs: '));
-            assert(text.includes(`${entry.passed}/${entry.total} passed (${Math.round(entry.passed / entry.total * 100)}%)`));
+        const cells = prSummary(entry.pr_number);
+        if (entry.total > 0 && Number.isInteger(entry.passed)) {
+            assertSummaryJobs(cells, `${entry.passed}/${entry.total}`,
+                `${Math.round(entry.passed / entry.total * 100)}%`, entry.pending ?? '—');
         } else {
-            assert(!text.includes('passed ('));
+            assert.equal(cells.passed.textContent, '\u2014');
             const analysis = (supplied.pr_data?.prs || []).find(pr => pr.number === entry.pr_number);
             if ((!analysis || (Array.isArray(analysis.issues) && !analysis.issues.length)) &&
                 ['passed', 'failed', 'pending', 'total'].every(field => entry[field] === 0)) {
-                assert.equal(text, `PR# ${entry.pr_number} — ${compactZero}`);
-            } else assert(text.includes('no job data'));
+                assertSummaryAnalysis(cells, 0, 0, 0, 0, 0);
+            } else if (!analysis) assertAnalysisUnavailable(cells);
         }
-        console.log('SUPPLIED TOC ' + text);
+        console.log(`SUPPLIED SUMMARY PR#${entry.pr_number}: ` + SUMMARY_CELL_KEYS.map(key => cells[key].textContent).join(' | '));
     });
     Object.entries(supplied.releases_data).forEach(([version, releaseData]) => {
         if (!releaseData || releaseData.collection_error) return;
@@ -653,7 +780,7 @@ if (process.argv[3]) {
         reportTest.applyReportFilter();
         assertGroupSummary(version, groups.length, runs.size, types, suffix);
         console.log(`SUPPLIED release ${version}: ${document.getElementById('release-' + version).querySelector('.release-badge').textContent}; ${jobs.length} associations; producer total_failed=${releaseData.total_failed}`);
-        console.log('SUPPLIED TOC ' + periodicTOC(version));
+        console.log('SUPPLIED SUMMARY ' + version + ': ' + SUMMARY_CELL_KEYS.map(key => periodicSummary(version)[key].textContent).join(' | '));
     });
 }
 console.log('PASS failure summaries: initial and dynamic 6 groups/5 distinct runs/7 associations, shared runs, multi-run groups, release scope, zero/empty, missing URLs and Last N hours/search/tab reset');
