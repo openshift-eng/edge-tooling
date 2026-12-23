@@ -42,7 +42,7 @@ _component_repos() {
 # prepare
 # ---------------------------------------------------------------------------
 
-cmd_prepare() {
+cmd_prepare() (
     local releases_arg=""
     local do_prs=false
     local repo=""
@@ -73,6 +73,24 @@ cmd_prepare() {
     fi
 
     mkdir -p "${WORKDIR}/jobs"
+
+    # Share the preflight result across release and PR batches, but never across runs.
+    local auth_check_file
+    auth_check_file=$(mktemp)
+    trap 'rm -f "${auth_check_file}"' EXIT
+
+    download_artifacts() {
+        local jobs_file="$1" pending_file
+        pending_file=$(mktemp "${jobs_file}.XXXXXX") || return 1
+        # Keep stderr visible even when the download fails and prepare exits early.
+        if bash "${SCRIPT_DIR}/download-jobs.sh" --workdir "${WORKDIR}" \
+            --auth-check-file "${auth_check_file}" > "${pending_file}" &&
+            mv -f -- "${pending_file}" "${jobs_file}"; then
+            return 0
+        fi
+        rm -f -- "${pending_file}"
+        return 1
+    }
 
     IFS=',' read -ra RELEASES <<< "${releases_arg}"
     local total_jobs=0
@@ -135,13 +153,7 @@ cmd_prepare() {
         fi
 
         echo "  Found ${count} failed periodic jobs, downloading artifacts..." >&2
-        local dl_err
-        dl_err=$(mktemp)
-        echo "${filtered_json}" | \
-            bash "${SCRIPT_DIR}/download-jobs.sh" --workdir "${WORKDIR}" 2>"${dl_err}" \
-            > "${jobs_file}"
-        [[ -s "${dl_err}" ]] && cat "${dl_err}" >&2
-        rm -f "${dl_err}"
+        echo "${filtered_json}" | download_artifacts "${jobs_file}" || return 1
 
         total_jobs=$((total_jobs + count))
         echo "  Done: ${jobs_file}" >&2
@@ -208,13 +220,7 @@ cmd_prepare() {
                     job_count=$(echo "${failed_prs}" | jq '[.[].jobs[] | select(.status == "FAILURE")] | length')
 
                     echo "  Downloading artifacts for ${job_count} failed jobs across ${failed_pr_count} PRs..." >&2
-                    local dl_err
-                    dl_err=$(mktemp)
-                    echo "${failed_prs}" | \
-                        bash "${SCRIPT_DIR}/download-jobs.sh" --workdir "${WORKDIR}" 2>"${dl_err}" \
-                        > "${prs_file}"
-                    [[ -s "${dl_err}" ]] && cat "${dl_err}" >&2
-                    rm -f "${dl_err}"
+                    echo "${failed_prs}" | download_artifacts "${prs_file}" || return 1
 
                     total_jobs=$((total_jobs + job_count))
                     echo "  Done: ${prs_file}" >&2
@@ -336,7 +342,7 @@ cmd_prepare() {
     fi
 
     echo "${result}"
-}
+)
 
 # ---------------------------------------------------------------------------
 # finalize

@@ -85,8 +85,10 @@ module.exports = function(data, reportDay, release) {
             [yesterday + 'T22:30:00Z', reportDay + 'T00:00:01Z', reportDay + 'T00:00:02Z', reportDay + 'T01:30:00Z']);
         const visible = () => rows().filter(row => row.style.display !== 'none');
         assert.deepEqual(visible().map(row => row.reportJob.job).sort(), expectedRecent.map(job => job.job).sort());
-        const toc = document.querySelector('.toc-status[data-release="timestamps"]');
-        assert(toc.textContent.includes(`${expectedRecent.length}/${expectedRecent.length} passed (100%)`));
+        const summaryRow = document.querySelector('#tab-periodics .summary-row[data-release="timestamps"]');
+        const passedCell = summaryRow.querySelector('.sum-passed');
+        assert.equal(passedCell.textContent, `${expectedRecent.length}/${expectedRecent.length}`);
+        assert.equal(summaryRow.querySelector('.sum-rate').textContent, '100%');
         const input = document.getElementById('report-filter');
         input.value = '^timestamp-18$'; input.dispatch('input');
         const deadline = Date.now() + 5000;
@@ -100,6 +102,6 @@ module.exports = function(data, reportDay, release) {
         assert.equal(visible().length, expectedRecent.length);
         recentToggle.checked = false; recentToggle.dispatch('change');
         assert.equal(visible().length, fixtures.length);
-        console.log('PASS Finished regressions: ISO/epoch seconds/zero/invalid, UTC boundaries, full-precision initial/click sorting, Last N hours across midnight/regex/reset and TOC counts');
+        console.log('PASS Finished regressions: ISO/epoch seconds/zero/invalid, UTC boundaries, full-precision initial/click sorting, Last N hours across midnight/regex/reset and summary counts');
     };
 };

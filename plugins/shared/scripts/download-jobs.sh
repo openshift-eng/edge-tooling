@@ -33,7 +33,7 @@ url_to_gcs() {
 #
 # gsutil cp -r gs://bucket/.../BUILD_ID/ dest/ creates dest/BUILD_ID/...
 # so the final layout is: ${WORKDIR}/artifacts/${BUILD_ID}/finished.json etc.
-# Uses gsutil anonymous access since the bucket is public.
+# Public buckets may be accessible anonymously; gsutil can also use configured credentials.
 download_job() {
     local build_id="$1"
     local url="$2"
@@ -65,6 +65,35 @@ download_job() {
     fi
 }
 
+# Exercise the same gsutil credentials as the copy without downloading artifacts.
+# A missing object or transient error isn't evidence of a broken login; let the
+# regular per-job download handle those cases.
+check_artifact_auth() {
+    local url="$1" gcs_path error debug_log
+    gcs_path=$(url_to_gcs "${url}")
+    if ! command -v gsutil >/dev/null; then
+        echo "FATAL: gsutil is required to download Prow artifacts." >&2
+        return 1
+    fi
+    if error=$(gsutil -q stat "${gcs_path%/}/finished.json" 2>&1); then
+        return 0
+    fi
+    if grep -Eiq 'reauthenticat|invalid_grant|invalid (authentication )?credentials|no credentials|^[[:space:]]*([[:alnum:]_]+:[[:space:]]*)?(HTTP[[:space:]]+)?401([[:space:]]|$)' <<< "${error}"; then
+        echo "FATAL: gsutil authentication failed before downloading Prow artifacts." >&2
+        echo "Refresh the credentials used by gsutil (for example, run gcloud auth login interactively), then rerun." >&2
+        if mkdir -p "${WORKDIR}/logs" &&
+            debug_log=$(mktemp "${WORKDIR}/logs/artifact-auth.XXXXXX.log") &&
+            printf '%s\n' "${error}" > "${debug_log}"; then
+            echo "Full gsutil diagnostics: ${debug_log}" >&2
+        fi
+        return 1
+    fi
+    if grep -Eiq 'anonymous caller|access[[:space:]_-]*denied|permission[[:space:]_-]*denied|^[[:space:]]*([[:alnum:]_]+:[[:space:]]*)?(HTTP[[:space:]]+)?403([[:space:]]|$)' <<< "${error}"; then
+        echo "WARNING: gsutil could not read metadata for ${gcs_path%/}/finished.json; continuing with artifact downloads." >&2
+    fi
+    return 0
+}
+
 usage() {
     echo "Usage: <jobs-json> | ${0} --workdir DIR [--parallel N]" >&2
     echo "       ${0} --workdir DIR --url <prow-url>" >&2
@@ -81,6 +110,7 @@ usage() {
 main() {
     local parallel=6
     local url=""
+    local auth_check_file="" # Optional per-prepare marker shared across batches.
 
     while [[ ${#} -gt 0 ]]; do
         case "${1}" in
@@ -93,6 +123,9 @@ main() {
             --parallel)
                 [[ ${#} -lt 2 ]] && { echo "Error: --parallel requires a number" >&2; usage; }
                 parallel="${2}"; shift 2 ;;
+            --auth-check-file)
+                [[ ${#} -lt 2 ]] && { echo "Error: --auth-check-file requires a file" >&2; usage; }
+                auth_check_file="${2}"; shift 2 ;;
             -h|--help) usage ;;
             -*) echo "Unknown option: ${1}" >&2; usage ;;
             *) echo "Unknown argument: ${1}" >&2; usage ;;
@@ -114,6 +147,9 @@ main() {
         fi
         local build_id
         build_id=$(basename "${gcs_path}")
+        if [[ ! -f "${WORKDIR}/artifacts/${build_id}/finished.json" ]]; then
+            check_artifact_auth "${url}" || return 1
+        fi
         download_job "${build_id}" "${url}"
         return $?
     fi
@@ -143,6 +179,18 @@ main() {
         echo "No jobs to download." >&2
         echo "[]"
         return 0
+    fi
+
+    if [[ ! -s "${auth_check_file}" ]]; then
+        local build_id url
+        while IFS=$'\t' read -r build_id url; do
+            [[ -f "${WORKDIR}/artifacts/${build_id}/finished.json" ]] && continue
+            check_artifact_auth "${url}" || return 1
+            if [[ -n "${auth_check_file}" ]]; then
+                echo checked > "${auth_check_file}"
+            fi
+            break
+        done < <(echo "${jobs_json}" | jq -r '.[] | [.build_id, .url] | @tsv')
     fi
 
     echo "Downloading artifacts for ${total} jobs (${parallel} parallel)..." >&2
@@ -181,6 +229,10 @@ main() {
     rm -f "${status_file}"
 
     echo "Done: ${ok} downloaded/cached, ${fail} failed." >&2
+    if [[ "${ok}" -eq 0 ]]; then
+        echo "FATAL: No requested job artifacts were downloaded or cached. See the download errors above (logs/prepare.log when run through CI Doctor)." >&2
+        return 1
+    fi
 
     # Exclude failed downloads, then add artifacts_dir
     local output_json="${jobs_json}"

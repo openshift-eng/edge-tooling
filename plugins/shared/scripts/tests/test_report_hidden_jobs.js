@@ -15,7 +15,11 @@ module.exports = function(data, reportHTML, searchQuery) {
             return {
                 overview: document.getElementById('overview-slot').querySelectorAll('.overview-card')
                     .map(card => [card.textContent, card.querySelector('.number').className]),
-                toc: periodics.querySelectorAll('.toc li').map(item => item.textContent),
+                summary: periodics.querySelectorAll('.summary-row').map(row => ({
+                    release: row.getAttribute('data-release'),
+                    cells: ['passed', 'rate', 'running', 'failures', 'jobs', 'build', 'test', 'infra']
+                        .map(key => row.querySelector('.sum-' + key).textContent),
+                })),
                 passRates: periodics.querySelectorAll('.jobs-pass-rate').map(el => [el.parent.textContent, el.className]),
                 badges: periodics.querySelectorAll('.release-badge').map(el => [el.textContent, el.className]),
                 breakdowns: periodics.querySelectorAll('.breakdown').map(el => el.textContent),

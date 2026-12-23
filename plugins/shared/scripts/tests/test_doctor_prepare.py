@@ -137,6 +137,29 @@ STUB_DOWNLOAD_JOBS = textwrap.dedent("""\
         | [.[] | . + {artifacts_dir: ("/artifacts/" + .build_id)}]'
 """)
 
+STUB_GSUTIL = textwrap.dedent("""\
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "$*" >> "${STUB_DIR}/gsutil-args.txt"
+    if [[ "$*" == *"stat "* ]]; then
+        case "${GSUTIL_PROBE:-ok}" in
+            auth)
+                echo "Reauthentication required." >&2
+                echo "Traceback (most recent call last):" >&2
+                echo "  gsutil authentication details" >&2
+                exit 1 ;;
+            partial|denied)
+                echo "AccessDeniedException: 403 Anonymous caller does not have storage.objects.get access." >&2
+                exit 1 ;;
+            missing) echo "No URLs matched" >&2; exit 1 ;;
+        esac
+    elif [[ "${GSUTIL_PROBE:-ok}" == denied ||
+             ( "${GSUTIL_PROBE:-ok}" == partial && "$*" == *"-3/"* ) ]]; then
+        echo "AccessDeniedException: 403 Anonymous caller does not have storage.objects.get access." >&2
+        exit 1
+    fi
+""")
+
 # A rebase PR whose failed job happens to carry the OLM prefix: PR jobs are
 # never hidden.
 PR_OLM_JOB = f"{OLM_PREFIX}-pull-e2e-microshift"
@@ -156,7 +179,8 @@ PRS = [{
 class PreparePeriodicSelectionTests(unittest.TestCase):
     releases = ("4.19", "4.22")
 
-    def run_prepare(self, component, fixture=fixture_jobs, pull_requests=False):
+    def run_prepare(self, component, fixture=fixture_jobs, pull_requests=False,
+                    gsutil_probe=None, cache_periodics=False, previous_jobs=None):
         tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(tmpdir.cleanup)
         tmp = Path(tmpdir.name)
@@ -174,17 +198,36 @@ class PreparePeriodicSelectionTests(unittest.TestCase):
         (scripts / "doctor-helper.sh").symlink_to(SCRIPTS / "doctor-helper.sh")
         (scripts / "prow-jobs-for-release.sh").write_text(STUB_PROW_JOBS)
         (scripts / "prow-jobs-for-pull-requests.sh").write_text(STUB_PR_JOBS)
-        (scripts / "download-jobs.sh").write_text(STUB_DOWNLOAD_JOBS)
+        extra_env = None
+        if gsutil_probe is None:
+            (scripts / "download-jobs.sh").write_text(STUB_DOWNLOAD_JOBS)
+        else:
+            (scripts / "download-jobs.sh").symlink_to(SCRIPTS / "download-jobs.sh")
+            gsutil = stub_dir / "gsutil"
+            gsutil.write_text(STUB_GSUTIL)
+            gsutil.chmod(0o755)
+            extra_env = {"PATH": f"{stub_dir}:{os.environ['PATH']}", "GSUTIL_PROBE": gsutil_probe}
 
         workdir = tmp / "workdir"
-        pipeline = self.invoke_prepare(component, plugin_dir, stub_dir, workdir, pull_requests)
+        if previous_jobs is not None:
+            jobs_dir = workdir / "jobs"
+            jobs_dir.mkdir(parents=True)
+            (jobs_dir / f"release-{self.releases[0]}-jobs.json").write_text(json.dumps(previous_jobs))
+        if cache_periodics:
+            for release in self.releases:
+                for job in fixture(release):
+                    cached = workdir / "artifacts" / job["build_id"]
+                    cached.mkdir(parents=True, exist_ok=True)
+                    (cached / "finished.json").touch()
+        pipeline = self.invoke_prepare(component, plugin_dir, stub_dir, workdir, pull_requests,
+                                       extra_env, expect_success=gsutil_probe not in ("auth", "denied"))
         downloads_path = stub_dir / "download-input.jsonl"
         downloads = ([json.loads(line) for line in downloads_path.read_text().splitlines()]
                      if downloads_path.exists() else [])
         return pipeline, workdir, stub_dir, downloads
 
     def invoke_prepare(self, component, plugin_dir, stub_dir, workdir, pull_requests=False,
-                       extra_env=None):
+                       extra_env=None, expect_success=True):
         argv = [str(SCRIPT), "--component", component,
                 "--releases", ",".join(self.releases),
                 "--workdir", str(workdir), "--stages", "prepare"]
@@ -196,9 +239,70 @@ class PreparePeriodicSelectionTests(unittest.TestCase):
                                return_value=str(plugin_dir)), \
                 mock.patch.dict("os.environ", {"STUB_DIR": str(stub_dir), **(extra_env or {})}):
             pipeline = run_doctor.DoctorPipeline(args)
-            self.assertTrue(pipeline.prepare(),
-                            (workdir / "logs" / "prepare.log").read_text())
+            exit_code = pipeline.run()
+            self.assertEqual(exit_code, 0 if expect_success else 1,
+                             (workdir / "logs" / "prepare.log").read_text())
         return pipeline
+
+    def test_artifact_auth_probe_runs_once_before_release_and_pr_downloads(self):
+        for probe in ("ok", "missing"):
+            with self.subTest(probe=probe):
+                _, _, stub_dir, _ = self.run_prepare(
+                    "microshift", pull_requests=True, gsutil_probe=probe)
+                calls = (stub_dir / "gsutil-args.txt").read_text().splitlines()
+                self.assertIn(" stat ", calls[0])
+                self.assertGreater(len(calls), 2)
+                self.assertTrue(all(" cp " in call for call in calls[1:]), calls)
+                self.assertTrue(any("42-1" in call for call in calls[1:]), calls)
+
+    def test_artifact_auth_failure_aborts_prepare_before_copy(self):
+        previous_jobs = [{"build_id": "previous", "artifacts_dir": "/artifacts/previous"}]
+        _, workdir, stub_dir, _ = self.run_prepare(
+            "microshift", gsutil_probe="auth", previous_jobs=previous_jobs)
+        calls = (stub_dir / "gsutil-args.txt").read_text().splitlines()
+        self.assertEqual(len(calls), 1)
+        self.assertIn(" stat ", calls[0])
+        log = (workdir / "logs" / "prepare.log").read_text()
+        self.assertIn("FATAL: gsutil authentication failed", log)
+        self.assertIn("gcloud auth login interactively", log)
+        self.assertNotIn("Traceback", log)
+        [debug_log] = (workdir / "logs").glob("artifact-auth.*.log")
+        self.assertIn(str(debug_log), log)
+        self.assertIn("Reauthentication required.\nTraceback", debug_log.read_text())
+        self.assertFalse((workdir / "prepare-summary.json").exists())
+        self.assertEqual(self.jobs_file(workdir, self.releases[0], "jobs"), previous_jobs)
+        self.assertFalse(list((workdir / "jobs").glob("release-*-jobs.json.*")))
+
+    def test_cached_periodics_defer_auth_probe_until_first_uncached_batch(self):
+        for pull_requests in (False, True):
+            with self.subTest(pull_requests=pull_requests):
+                _, _, stub_dir, _ = self.run_prepare(
+                    "microshift", pull_requests=pull_requests, gsutil_probe="ok",
+                    cache_periodics=True)
+                calls = stub_dir / "gsutil-args.txt"
+                if pull_requests:
+                    self.assertIn("42-1/finished.json", calls.read_text().splitlines()[0])
+                else:
+                    self.assertFalse(calls.exists())
+
+    def test_object_access_denial_does_not_abort_partial_batch(self):
+        _, workdir, _, _ = self.run_prepare("microshift", gsutil_probe="partial")
+        log = (workdir / "logs" / "prepare.log").read_text()
+        self.assertIn("continuing with artifact downloads", log)
+        self.assertNotIn("FATAL: gsutil authentication failed", log)
+        for release in self.releases:
+            jobs = self.jobs_file(workdir, release, "jobs")
+            self.assertEqual([job["build_id"] for job in jobs], [f"{release}-5", f"{release}-7"])
+
+    def test_batch_with_no_available_artifacts_aborts_prepare(self):
+        _, workdir, stub_dir, _ = self.run_prepare("microshift", gsutil_probe="denied")
+        log = (workdir / "logs" / "prepare.log").read_text()
+        self.assertIn("Done: 0 downloaded/cached, 3 failed.", log)
+        self.assertIn("FATAL: No requested job artifacts were downloaded or cached", log)
+        self.assertNotIn("FATAL: gsutil authentication failed", log)
+        calls = (stub_dir / "gsutil-args.txt").read_text().splitlines()
+        self.assertEqual(sum(" cp " in call for call in calls), 3)
+        self.assertFalse((workdir / "prepare-summary.json").exists())
 
     def jobs_file(self, workdir, release, kind):
         return json.loads((workdir / "jobs" / f"release-{release}-{kind}.json").read_text())
