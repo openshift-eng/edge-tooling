@@ -157,10 +157,14 @@ STUB_GSUTIL = textwrap.dedent("""\
             partial|denied)
                 echo "AccessDeniedException: 403 Anonymous caller does not have storage.objects.get access." >&2
                 exit 1 ;;
+            anonymous401)
+                echo "ServiceException: 401 Anonymous caller does not have storage.objects.list access." >&2
+                exit 1 ;;
             missing) echo "No URLs matched" >&2; exit 1 ;;
         esac
     elif [[ "${GSUTIL_PROBE:-ok}" == denied || "${GSUTIL_PROBE:-ok}" == rejected ||
-             ( "${GSUTIL_PROBE:-ok}" == partial && "$*" == *"-3/"* ) ]]; then
+             ( ( "${GSUTIL_PROBE:-ok}" == partial || "${GSUTIL_PROBE:-ok}" == anonymous401 ) &&
+                "$*" == *"-3/"* ) ]]; then
         echo "AccessDeniedException: 403 Anonymous caller does not have storage.objects.get access." >&2
         exit 1
     fi
@@ -306,13 +310,15 @@ class PreparePeriodicSelectionTests(unittest.TestCase):
                     self.assertFalse(calls.exists())
 
     def test_object_access_denial_does_not_abort_partial_batch(self):
-        _, workdir, _, _ = self.run_prepare("microshift", gsutil_probe="partial")
-        log = (workdir / "logs" / "prepare.log").read_text()
-        self.assertIn("continuing with artifact downloads", log)
-        self.assertNotIn("FATAL: gsutil authentication failed", log)
-        for release in self.releases:
-            jobs = self.jobs_file(workdir, release, "jobs")
-            self.assertEqual([job["build_id"] for job in jobs], [f"{release}-5", f"{release}-7"])
+        for probe in ("partial", "anonymous401"):
+            with self.subTest(probe=probe):
+                _, workdir, _, _ = self.run_prepare("microshift", gsutil_probe=probe)
+                log = (workdir / "logs" / "prepare.log").read_text()
+                self.assertIn("continuing with artifact downloads", log)
+                self.assertNotIn("FATAL: gsutil authentication failed", log)
+                for release in self.releases:
+                    jobs = self.jobs_file(workdir, release, "jobs")
+                    self.assertEqual([job["build_id"] for job in jobs], [f"{release}-5", f"{release}-7"])
 
     def test_batch_with_no_available_artifacts_aborts_prepare(self):
         _, workdir, stub_dir, _ = self.run_prepare("microshift", gsutil_probe="denied")

@@ -79,7 +79,11 @@ check_artifact_auth() {
     if error=$(gsutil ls "${gcs_path%/}/*" 2>&1 >/dev/null); then
         return 0
     fi
-    if grep -Eiq 'reauthenticat|invalid_grant|invalid (authentication )?credentials|no credentials|^[[:space:]]*([[:alnum:]_]+:[[:space:]]*)?(HTTP[[:space:]]+)?401([[:space:]]|$)' <<< "${error}"; then
+    # GCS can also return 401 for anonymous access to a private prefix. That
+    # doesn't establish that credentials were rejected or other jobs are private.
+    if grep -Eiq 'reauthenticat|invalid_grant|invalid (authentication )?credentials|login required' <<< "${error}" ||
+        { ! grep -Eiq 'anonymous caller' <<< "${error}" &&
+            grep -Eiq 'no credentials|^[[:space:]]*([[:alnum:]_]+:[[:space:]]*)?(HTTP[[:space:]]+)?401([[:space:]]|$)' <<< "${error}"; }; then
         echo "FATAL: gsutil authentication failed before downloading Prow artifacts." >&2
         echo "Refresh the credentials used by gsutil (for example, run gcloud auth login interactively), then rerun." >&2
         if mkdir -p "${WORKDIR}/logs" &&
