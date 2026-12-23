@@ -1,0 +1,10 @@
+{
+  "name": "sno",
+  "description": "Single-node OpenShift (SNO) workflow automation \u2014 test generation with quorum-of-one constraints",
+  "version": "1.0.0",
+  "author": {
+    "name": "dhensel"
+  },
+  "homepage": "https://github.com/openshift-eng/edge-tooling",
+  "license": "Apache-2.0"
+}

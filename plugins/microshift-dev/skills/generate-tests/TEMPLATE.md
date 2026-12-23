@@ -69,7 +69,7 @@ Replace with your project details:
 
 ```text
 Define your ticket workflow:
-- Ticket URL pattern: https://issues.redhat.com/browse/$1
+- Ticket URL pattern: https://<your-jira-host>/browse/$1
 - Required ticket fields: [Description, Acceptance Criteria, etc.]
 - Linked tickets to check: [Implementation tickets, dependent tickets]
 - Where to find PR links: [Ticket fields, comments, linked items]
@@ -143,8 +143,7 @@ Customize based on YOUR project structure.
 
 ```text
 If using Robot Framework, define:
-- Common keyword locations: test/extended/util/*.robot
-- Resource file patterns: resources/**/*.robot
+- Resource file patterns: discover from your repo (e.g. test/resources/*.resource) — never hardcode historical paths
 - Naming conventions: Action_Object pattern
 - When to create new vs. reuse: Your team's guidelines
 ```
