@@ -163,6 +163,18 @@ class NoEpicForBugsTest(unittest.TestCase):
         flagged = [f["key"] for f in rules.sprint_findings(issues, "capacity") if f["check"] == "no_epic"]
         self.assertEqual(["OCPEDGE-6", "USHIFT-8"], flagged)  # the spike OCPEDGE-7 is not flagged
 
+    def test_sub_tasks_need_no_epic_and_closed_tickets_are_not_listed(self):
+        # 2026-12-24 weekly: "Set the parent epic" on sub-tasks (their parent is a story) and "Add story
+        # points" on closed tickets (USHIFT-7714, OCPEDGE-3323): nothing anyone could act on at planning.
+        sub = self.issue("USHIFT-7600", "Task", "Sub-task")
+        self.assertEqual([], [f["check"] for f in rules.sprint_findings([sub], "capacity")])
+        self.assertEqual(["unpointed"], [f["check"] for f in rules.sprint_findings([dict(sub, sp=0)], "capacity")])
+        for status in ("Closed", "Done", "Verified"):
+            done = dict(self.issue("OCPEDGE-3323", "Story"), sp=0, status=status)
+            self.assertEqual([], rules.sprint_findings([done], "capacity"), status)
+        still_open = dict(self.issue("OCPEDGE-3324", "Story"), sp=0, status="In Progress")
+        self.assertEqual(["unpointed", "no_epic"], [f["check"] for f in rules.sprint_findings([still_open], "capacity")])
+
     def test_bugs_and_spikes_are_still_checked_for_points(self):
         for item in (self.issue("OCPBUGS-1", "Bug"), self.issue("OCPEDGE-7", "Spike")):
             self.assertEqual(["unpointed"], [f["check"] for f in rules.sprint_findings([dict(item, sp=0)], "capacity")])

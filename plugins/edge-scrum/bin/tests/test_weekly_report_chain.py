@@ -209,6 +209,11 @@ def features_jql(w, release, open_only=False):
     return jql.replace("OCPSTRAT", w["projects"]["features"], 1).format(release=release)
 
 
+def field_epics_jql(w):
+    """The SKILL's field-epics query (EPICS_JQL) over the world's synthetic epic project."""
+    return EPICS_JQL.replace("project = OCPEDGE", f"project = {w['projects']['field_epics']}", 1)
+
+
 def targeting(items, sent):
     """The features of ``items`` the features query ``sent`` matches (the server side of
     that query): the Target Version it names; non-Closed only when it says ``status !=
@@ -365,8 +370,10 @@ def world(active):
         "stuck_once": set(),  # fetch names whose tool ignores "key <" on a query's first send only
         # The projects the queries name, as the SKILLs do; a test with more than 50 synthetic
         # issues names the synthetic projects its keys are in.
-        "projects": {"sprint": "OCPEDGE, USHIFT, OCPBUGS", "features": "OCPSTRAT", "bugs": "OCPBUGS",
-                     "stories": "OCPEDGE, USHIFT, OCPBUGS",
+        # Each names the project its synthetic keys are in: a page outside the query's project is
+        # another search's (weekly_report_files.query_page_gap).
+        "projects": {"sprint": "TEST", "features": "FEAT", "bugs": "BUG", "stories": "TEST", "spikes": "TEST",
+                     "field_epics": "TEST",
                      # the synthetic project of the epic fixtures (OCPEDGE / USHIFT in the SKILL)
                      "release_epics": ("TEST",)},
         # Product Pages: release → milestones ([] = listed, no dates; {"error": ...} = lookup failed).
@@ -694,7 +701,7 @@ class LegacyRun:
     def _spikes(self, features_fetch, window, refinement_closed):
         ref = window["refinement_sprint"]
         spikes = self.complete("refinement-sprint spikes", self.fetch(
-            "ref_spikes", f"project in (OCPEDGE, USHIFT) AND issuetype = Spike AND sprint = {ref['id']}",
+            "ref_spikes", f"project in ({self.w['projects']['spikes']}) AND issuetype = Spike AND sprint = {ref['id']}",
             self.w["ref_spikes"]))
         reads = {i["key"]: self.get_jira_issue(i["key"], fields="issuelinks") for i in spikes["issues"]}
         problems = ad.attach_issue_links(spikes, reads)
@@ -793,7 +800,7 @@ class LegacyRun:
     def epic_fields(self):
         """Release-health step 5 as the old SKILL ran it: the active-epics query, then key
         lookups of their parents in batches of 40."""
-        epics = self.fetch("field_epics", EPICS_JQL, field_epic_items(self.w))
+        epics = self.fetch("field_epics", field_epics_jql(self.w), field_epic_items(self.w))
         keys = sorted({i["parent"]["key"] for i in epics["issues"] if (i.get("parent") or {}).get("key")},
                       key=cr._key_number)
         batches = []
@@ -1216,7 +1223,7 @@ class WeeklyRun(LegacyRun):
         for sec in sections:
             ref = sec["window"]["refinement_sprint"]
             specs.append({"name": named("ref_spikes", sec["release"]), "items": field_view(self.w["ref_spikes"], ()),
-                          "jql": f"project in (OCPEDGE, USHIFT) AND issuetype = Spike AND sprint = {ref['id']}"})
+                          "jql": f"project in ({self.w['projects']['spikes']}) AND issuetype = Spike AND sprint = {ref['id']}"})
         fetched = self.wave("fetches", specs)
         velocity, reason = self.velocity_from(closed, hits, to_fetch, fetched, stored, digest)
         sprint_ok = has_sprint and fetched["sprint_issues"]["fetch"]["complete"]
@@ -1242,7 +1249,7 @@ class WeeklyRun(LegacyRun):
                   "items": field_view({**parent_link_items(self.w, chunk), **self.w["epic_reads"].get(name, {})},
                                       X["epics"])}
                  for name, chunk in ((f"epics_{n + 1}" if n else "epics", c) for n, c in enumerate(chunks))]
-        specs.append({"name": "field_epics", "jql": EPICS_JQL,
+        specs.append({"name": "field_epics", "jql": field_epics_jql(self.w),
                       "items": field_view(field_epic_items(self.w), X["field_epics"])})
         # The spikes that block each feature: one OR-joined query per 20 features; each spike
         # is attributed to the features it blocks by its own links (read in the next wave).
@@ -1760,6 +1767,9 @@ class PagingChainTest(unittest.TestCase):
         def change(w):
             w["sprint"], w["sprint_blocked"] = issues, []
             w["projects"]["sprint"] = "TESTA, TESTB"
+            # The closed sprints' issues in those projects too (the velocity queries name them).
+            w["velocity"] = {n: {k.replace("TEST-", "TESTA-"): v.replace("[TEST-", "[TESTA-") for k, v in items.items()}
+                             for n, items in w["velocity"].items()}
         run, report = weekly_run(day(13, 1), 13, change)
         base = f"(project in (TESTA, TESTB) AND sprint = {_sprint_id(13)})"
         self.assertTrue(query_jira(f"{base} ORDER BY key DESC", issues).startswith(MORE_MATCH))

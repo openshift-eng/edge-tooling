@@ -14,6 +14,7 @@ import html
 import json
 import re
 
+import _bug_rules as br
 import chai_report as cr
 
 NO_OWNER = "No owner"  # the name picker's entry for items nobody owns (a feature with no SME, a bug with no lead)
@@ -232,8 +233,8 @@ PARTS = (("sprint", "Sprint", "s-sprint"), ("features", "Features", "s-feature")
          ("cves", "CVEs", "s-cve"))
 
 # Why Sprint health lists so few tickets (2026-12-17 DM test): the full list is the check-in's.
-SPRINT_ROWS_NOTE = ("Sprint health lists only the tickets to act on now: in a sprint's first week, tickets with no "
-                    "story points or no epic; later, blocked or parked tickets. Every open ticket to update before "
+SPRINT_ROWS_NOTE = ("Sprint health lists only the tickets to act on now: in a sprint's first week, open tickets with "
+                    "no story points or no epic; later, blocked or parked tickets. Every open ticket to update before "
                     "planning (never started, still in progress, looks finished) is in the sprint-end check-in, "
                     "posted the weekday before Sprint Planning.")
 
@@ -724,6 +725,27 @@ def _bug_list(lst):
     return f'<div class="blk" id="bugs-{lid}" data-block><h3>{title}</h3>{who}{body}</div>'
 
 
+# Each bug list, as it reads after "No bugs this week" (the empty lists, in one sentence).
+_EMPTY_LIST_PHRASES = {
+    "untriaged": "that chai-bot couldn't triage",
+    "on_qa": f"left in ON_QA for over {br.ON_QA_DAYS} days without being verified",
+    "no_person": "that were triaged but have no owner",
+    "old": "still New after 6 months",
+    "maybe_ours": "that are new and may be ours",
+    "sno": "on SNO with nobody from the team assigned",
+    "urgent": "that are Blocker or Critical with no assignee",
+}
+
+
+def _empty_lists_sentence(lists):
+    """One plain sentence for the bug lists with nothing this week: "No bugs this week that
+    chai-bot couldn't triage, ..., or on SNO with nobody from the team assigned." A list with no
+    phrase is named by its title."""
+    phrases = [_EMPTY_LIST_PHRASES.get(lst.get("id")) or f"in “{lst.get('title') or ''}”" for lst in lists]
+    joined = phrases[0] if len(phrases) == 1 else f"{', '.join(phrases[:-1])}, or {phrases[-1]}"
+    return f"No bugs this week {joined}."
+
+
 def _bugs_section(bugs):
     """The bug lists with rows; the empty ones in one line, the ones not read with their reason."""
     lists = bugs.get("lists") or []
@@ -731,12 +753,12 @@ def _bugs_section(bugs):
     lists = [lst for lst in lists if lst.get("id") != "triaged"]
     out = (["<h2>Bugs</h2>"] + [_bug_list(lst) for lst in triaged]
            + [_bug_list(lst) for lst in lists if lst.get("items")])
-    empty = [lst.get("title") or "" for lst in lists if not lst.get("items") and not lst.get("not_read")]
+    empty = [lst for lst in lists if not lst.get("items") and not lst.get("not_read")]
     unread = [lst for lst in lists if not lst.get("items") and lst.get("not_read")]
     if not any(lst.get("items") for lst in lists) and not any(lst.get("not_read") for lst in lists + triaged):
         out.append('<p class="note" data-all>No bug needs anyone this week.</p>')
     if empty and (any(lst.get("items") for lst in lists) or unread):
-        out.append(f'<p class="note" data-all>None this week: {_esc("; ".join(empty))}.</p>')
+        out.append(f'<p class="note" data-all>{_esc(_empty_lists_sentence(empty))}</p>')
     out += [f'<p class="note" data-all>{_esc(lst.get("title") or "")}: not read: {_esc(lst["not_read"])}</p>'
             for lst in unread]
     if bugs.get("left_out"):
