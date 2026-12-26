@@ -42,7 +42,10 @@ BUG_POINTS = (1, 2, 3, 5)  # the team's bug scale; bigger is left for the assign
 # The team's bar (decision 0026): 1 easy, 2 medium, 3 medium-hard, 5 extreme work (rare).
 POINTS_MEANING = {1: "easy: under 25% of a sprint", 2: "medium: 25–40% of a sprint",
                   3: "medium-hard: 40–60% of a sprint", 5: "extreme work: 60–90% of a sprint (rare)"}
-_VERSION_RE = re.compile(r"^\d+\.\d+(?:\.(?:\d+|z))?$")
+# Affects Version: an OpenShift release only (4.x or 5.x). A Kubernetes, RHEL or component version
+# named in a bug ("1.36 origin tests") is no Jira version, and Jira refuses the whole update for it.
+_VERSION_RE = re.compile(r"^[45]\.\d{1,2}(?:\.(?:\d+|z))?$")
+NOT_OCP_VERSION = "not an OpenShift version (4.x or 5.x)"
 
 # The team's components → workstream (about/workstreams.md acronyms).
 COMPONENT_WORKSTREAM = {
@@ -308,9 +311,25 @@ def clean_reason(text):
     return text if len(text) <= REASON_CHARS else text[:REASON_CHARS - 1].rstrip() + "…"
 
 
-def check_judgement(field, entry):
+def jira_versions(key, versions):
+    """Affects Version names as the bug's project lists them: USHIFT names its versions
+    ``openshift-<X.Y>`` (and ``openshift-<X.Y>.z``) and has no patch versions, so ``4.22.3`` is
+    ``openshift-4.22`` there; OCPBUGS keeps the names as given."""
+    if not str(key).startswith("USHIFT-"):
+        return versions
+    out = []
+    for v in versions:
+        major, minor, *rest = v.split(".")
+        name = f"openshift-{major}.{minor}" + (".z" if rest == ["z"] else "")
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def check_judgement(field, entry, key=""):
     """One judgement ``{"value", "reason", "sure"}`` → ``(value, reason, None)`` when it may be
-    written, else ``(None, reason, why_not)``."""
+    written, else ``(None, reason, why_not)``. ``key``: the bug's key (its project names the
+    Affects Version values)."""
     if not isinstance(entry, dict):
         return None, "", "no judgement given"
     reason = clean_reason(entry.get("reason"))
@@ -328,7 +347,10 @@ def check_judgement(field, entry):
         items = value if isinstance(value, list) else value.split(",") if isinstance(value, str) else [value]
         ok = all(isinstance(v, str) for v in items)
         value = [v.strip() for v in items if isinstance(v, str) and v.strip()] if ok else value
-        ok = ok and bool(value) and all(_VERSION_RE.match(v) for v in value)
+        ok = ok and bool(value)
+        if ok and not all(_VERSION_RE.match(v) for v in value):
+            return None, reason, NOT_OCP_VERSION
+        value = jira_versions(key, value) if ok else value
     elif field == RELEASE_BLOCKER:
         ok = value in BLOCKER_VALUES
     elif field == STORY_POINTS:
@@ -350,7 +372,7 @@ def decide(p, judgements):
     given = judgements.get(p["key"]) if isinstance(judgements, dict) else None
     given = given if isinstance(given, dict) else {}
     for field in p["judge"]:
-        value, reason, why = check_judgement(field, given.get(field))
+        value, reason, why = check_judgement(field, given.get(field), p["key"])
         if why:
             left.append((field, f"{why}: {reason}" if reason else why))
         else:

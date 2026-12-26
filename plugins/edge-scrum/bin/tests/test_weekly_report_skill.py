@@ -88,18 +88,23 @@ HARNESS = textwrap.dedent('''
         code = code.replace("INPUTS = {}", "INPUTS = " + repr(spec["inputs"]))
         code = code.replace('"<the compact object ID, or empty if the round had no compact>"', json.dumps(spec["obj"]))
         code = code.replace("PAGES = {}", "PAGES = " + repr(spec["pages"]))
+        code = code.replace("IDS = []", "IDS = " + repr(spec["ids"]))
         exec(compile(code, "skill", "exec"), globals())
-    json.dump({"out": globals().get("out"), "labels": sorted(results.stored)}, open(sys.argv[2], "w"))
+    json.dump({"out": globals().get("out"), "labels": sorted(results.stored),
+               "loaded": sorted(globals().get("loaded") or {})}, open(sys.argv[2], "w"))
 ''')
 
 
-def run_skill(codes, loaded, inputs=None, obj="", pages=None):
+LAST_LOADED = []
+
+
+def run_skill(codes, loaded, inputs=None, obj="", pages=None, ids=None):
     """Run the skill's code blocks in a fresh ``python -I``: the last step's output, the
-    stored labels and the JSON lines printed."""
+    stored labels and the JSON lines printed (the last round's ``loaded`` keys: ``LAST_LOADED``)."""
     with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as tools:
         spec, result, harness = (os.path.join(tools, n) for n in ("spec.json", "out.json", "harness.py"))
         with open(spec, "w", encoding="utf-8") as fh:
-            json.dump({"codes": codes, "loaded": loaded, "obj": obj, "pages": pages or {},
+            json.dump({"codes": codes, "loaded": loaded, "obj": obj, "pages": pages or {}, "ids": ids or [],
                        "inputs": inputs or {"mode": "weekly", "today": "2030-01-08"}}, fh)
         with open(harness, "w", encoding="utf-8") as fh:
             fh.write(HARNESS)
@@ -109,6 +114,7 @@ def run_skill(codes, loaded, inputs=None, obj="", pages=None):
             raise AssertionError(proc.stderr)
         with open(result, encoding="utf-8") as fh:
             got = json.load(fh)
+        LAST_LOADED[:] = got["loaded"]
         return got["out"], got["labels"], [json.loads(ln) for ln in proc.stdout.splitlines() if ln.startswith("{")]
 
 
@@ -157,6 +163,22 @@ class SkillCodeTest(unittest.TestCase):
         self.assertEqual(3, len(set(labels)))
         self.assertEqual([1, 2, 3], [int(p["stored"].rsplit("-", 1)[1]) for p in printed[1:]])
         self.assertFalse(printed[2]["redo"])  # round 1 matched: its pages by result_id, the rest compacted
+
+    def test_a_page_left_out_of_pages_still_reaches_the_script(self):
+        # CodeRabbit on #374: loaded was built from PAGES only, so a page whose mapping chai-bot left
+        # out never reached the script and the one-unclaimed-page recovery could not happen live.
+        reqs = run_skill([LIST, LOAD], fetched(scripts()))[0]["requests"]
+        calls = [r for r in reqs if r["tool"] != "query_jira"]
+        compact = {f"T{n}": {"tool": r["tool"], "result": "x"} for n, r in enumerate(calls, 1)}
+        pages = {r["id"]: f"[buffer:jira_query#f{90 - n}]" for n, r in enumerate(reqs) if r["tool"] == "query_jira"}
+        self.assertTrue(pages)
+        loaded = dict(fetched(scripts()), **{"[object:compact#0]": compact}, **{p: "x" for p in pages.values()})
+        dropped_id, dropped = next(iter(pages.items()))
+        mapped = {k: v for k, v in pages.items() if k != dropped_id}
+        run_skill([LIST, LOAD, ROUND], loaded, obj="[object:compact#0]", pages=mapped,
+                  ids=["[object:compact#0]", *pages.values()])
+        self.assertIn(dropped, LAST_LOADED)
+        self.assertNotIn("[object:compact#0]", LAST_LOADED)  # the compact object is passed on its own
 
     def test_a_redo_prints_why_and_a_round_is_asked_for_again_at_most_twice(self):
         # Round 1 answered with nothing (no PAGES, no compact): asked again with the reason, twice, then not posted.

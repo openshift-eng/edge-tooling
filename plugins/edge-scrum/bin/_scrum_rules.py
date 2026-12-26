@@ -336,12 +336,15 @@ def _development_checks(f, key, owner, epics, spike_map, story_list, links, expe
 
 # Law 02: Stories and Tasks need a parent epic; a bug never has one, in any project, and CVE
 # trackers (Vulnerability, Weakness; "Task" once normalized) count as bugs. A spike may or may
-# not have one (often standalone on purpose, e.g. blocking the feature it refines).
-NO_EPIC_NEEDED = ("Bug", "Vulnerability", "Weakness", "Spike")
+# not have one (often standalone on purpose, e.g. blocking the feature it refines). A sub-task's
+# parent is its story or task, never an epic ("Task" once normalized; 2026-12-24 weekly asked
+# to set the parent epic on USHIFT-7599..7602 and OCPEDGE-3339/3340).
+NO_EPIC_NEEDED = ("Bug", "Vulnerability", "Weakness", "Spike", "Sub-task", "Subtask")
 
 
 def needs_no_epic(issue):
-    """Whether a sprint issue is exempt from the "no epic" check (a bug, a CVE tracker or a spike)."""
+    """Whether a sprint issue is exempt from the "no epic" check (a bug, a CVE tracker, a spike
+    or a sub-task)."""
     return issue.get("type") in ("Bug", "Spike") or issue.get("issue_type_name") in NO_EPIC_NEEDED
 
 
@@ -352,7 +355,8 @@ def _label_set(issue):
 
 
 def sprint_findings(issues, mode, sprint_end=False, links_complete=True):
-    """Sprint issue checks. Capacity mode: unpointed, no epic (not for bugs or spikes). Mid-sprint:
+    """Sprint issue checks. Capacity mode, on open issues: unpointed, no epic (not for bugs, spikes
+    or sub-tasks). Mid-sprint:
     explicit blocks on open issues (open "is blocked by" links when
     ``links_complete``, ``Blocked`` / ``Parked`` labels). ``sprint_end`` (the
     sprint's last week) adds "carry-over" for every open issue. Owner: the
@@ -363,6 +367,8 @@ def sprint_findings(issues, mode, sprint_end=False, links_complete=True):
             continue
         key, owner = i["key"], person(i.get("assignee_display"))
         if mode == "capacity":
+            if i.get("status") in DONE_STATUSES_SPRINT:
+                continue  # closed: nothing to act on at planning (2026-12-24: 6 of 31 "need points")
             if not i.get("sp"):
                 out.append(_finding(key, owner, LABEL_UNPOINTED, "unpointed"))
             if i.get("epic_key") == "No Epic" and not needs_no_epic(i):

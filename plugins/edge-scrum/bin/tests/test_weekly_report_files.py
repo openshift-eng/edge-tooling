@@ -20,7 +20,6 @@ sys.path.insert(0, BIN)
 import chai_jira_adapter as ad  # noqa: E402
 import weekly_report_files as wr  # noqa: E402
 from tests import test_weekly_report_chain as ch  # noqa: E402
-from tests.test_chai_epic_fields import EPICS_JQL  # noqa: E402
 from tests.test_chai_jira_adapter import ROSTER_MD  # noqa: E402
 
 
@@ -117,7 +116,7 @@ def queries(w):
         gate_jql=ch.GATE_JQL.replace("project = OCPSTRAT", f"project = {P['features']}"),
         features_jql=ch.features_jql(w, "{release}"),
         bugs_jql=f'project = {P["bugs"]} AND fixVersion in ("{{release}}", "{{release}}.0") AND "Epic Link" is EMPTY',
-        field_epics_jql=EPICS_JQL, story_projects=P["stories"], spike_projects="OCPEDGE, USHIFT",
+        field_epics_jql=ch.field_epics_jql(w), story_projects=P["stories"], spike_projects=P["spikes"],
         roster=("example/roster", "team-roster.md"), bug_queries={})  # the Bugs section: BugSectionTest
 
 
@@ -143,18 +142,34 @@ def made_out_of_order(compact, misorder):
     return {f"T{n}": e for n, e in enumerate(entries, 1)}
 
 
-def answer_round(requests, answer, legacy=False, misorder=None, slip=None):
+def named_page(jql, text):
+    """``text`` as ship-help-bot answers since pages name their query: a listing with a
+    ``JQL: <query>`` line under its header (no-match answers already name it)."""
+    if str(text).startswith("No issues found") or not isinstance(text, str):
+        return text
+    head, _, rest = text.partition("\n")
+    query = re.sub(r"\s*\n\s*", " ", jql.strip())  # no backslash inside the f-string: Python < 3.12
+    return f"{head}\nJQL: {query}\n{rest}"
+
+
+def answer_round(requests, answer, legacy=False, misorder=None, slip=None, named=None):
     """A round answered as chai-bot answers it: each query_jira page by the result_id its call
     returned, mapped to its request id (CHAI-1450), the other calls packed by compact. The
     result numbers run backwards, as when calls are made in parallel and finish out of order:
     the mapping, not the order, files each page. ``legacy`` answers as a skill copy from before
     the mapping: numbers rise in call order and every stored handle so far goes as a list.
     ``slip`` (``{"left": n}``): in n rounds with two or more pages, the last page's mapping is left
-    out, as a coordinator did in a long round (2026-12-17 DM runs)."""
+    out, as a coordinator did in a long round (2026-12-17 DM runs); with ``"unloaded": True`` its
+    page is not loaded either (two such slips in one round can't be told apart). ``named``
+    answers as ship-help-bot since pages name their query: every listing names it and a no-match
+    answer is stored too; the mapping is then left out (``"none"``) or each page is given to
+    the next request (``"shuffled"``): the pages are filed by the query they name."""
     compact, pages, loaded, found = {}, {}, {}, []
     for r in requests:
         text = answer(r)
-        if r["tool"] == "query_jira" and not str(text).startswith("No issues found"):
+        if named and r["tool"] == "query_jira" and not str(text).startswith("JQL query failed"):
+            found.append((r, named_page(r["args"]["jql"], text)))
+        elif r["tool"] == "query_jira" and not str(text).startswith("No issues found"):
             found.append((r, text))
         else:  # no result_id: compact packs it
             compact[f"T{len(compact) + 1}"] = {"tool": r["tool"], "result": text}
@@ -167,7 +182,14 @@ def answer_round(requests, answer, legacy=False, misorder=None, slip=None):
         loaded[handle] = text
     if slip and slip["left"] > 0 and len(found) > 1:
         slip["left"] -= 1
-        del pages[found[-1][0]["id"]]
+        dropped = pages.pop(found[-1][0]["id"])
+        if slip.get("unloaded"):
+            del loaded[dropped]
+    if named == "none":
+        pages = {}
+    elif named == "shuffled" and len(pages) > 1:
+        ids, handles = list(pages), list(pages.values())
+        pages = dict(zip(ids, handles[1:] + handles[:1], strict=True))
     if legacy:
         _ALL_HANDLES.extend(pages.values())
         return {"compact_obj": compact or None, "pages": list(_ALL_HANDLES), "loaded": loaded}
@@ -178,7 +200,7 @@ LAST_REPORT = []
 
 
 def run_script(today, active, change=None, max_rounds=40, legacy=False, drop_fields=None, misorder=None,
-               bugs=False, slip=None):
+               bugs=False, slip=None, named=None):
     """The script's outcome and its rounds, answered by the fake coordinator. ``bugs``: with the
     Bugs section's queries (answered with no issues) and about/workstreams.md."""
     w = ch.world(active)
@@ -208,7 +230,8 @@ def run_script(today, active, change=None, max_rounds=40, legacy=False, drop_fie
                 raise AssertionError(f"more than {max_rounds} rounds")
             rounds.append(out["requests"])
             assert not out["loads"], "the synthetic pages shorten no value"
-            out = wr.step(state, queries=qs, **answer_round(out["requests"], fake.answer, legacy, misorder, slip))
+            out = wr.step(state, queries=qs, **answer_round(out["requests"], fake.answer, legacy, misorder, slip,
+                                                            named))
         LAST_REPORT[:] = [report]  # the reference report, for the sweep's HTML check
         return expected, out, rounds
 
@@ -338,22 +361,53 @@ class MissedResultIdTest(unittest.TestCase):
 
     def test_a_weekly_run_missing_result_ids_posts_the_same_report(self):
         expected, base, plain = run_script(ch.day(14, 2), 14, bugs=True)
-        slip = {"left": 3}
-        _, got, rounds = run_script(ch.day(14, 2), 14, bugs=True, slip=slip)
-        self.assertEqual(0, slip["left"])
-        self.assertEqual("report", expected["status"])
-        self.assertEqual(base.pop("text"), got.pop("text"))
-        calls = sum(len(r) for r in rounds) - sum(len(r) for r in plain)
-        self.assertEqual(3, calls)  # only the missed searches again, no round redone
-        ids = [r["id"] for rnd in rounds for r in rnd]
-        self.assertEqual(len(set(ids)), len(ids))
+        for unloaded, again in ((True, 3), (False, 0)):
+            with self.subTest(unloaded=unloaded):
+                slip = {"left": 3, "unloaded": unloaded}
+                _, got, rounds = run_script(ch.day(14, 2), 14, bugs=True, slip=slip)
+                self.assertEqual(0, slip["left"])
+                self.assertEqual("report", expected["status"])
+                self.assertEqual(base["text"], got["text"])
+                calls = sum(len(r) for r in rounds) - sum(len(r) for r in plain)
+                # Only the missed searches again, no round redone; a page loaded but not mapped is
+                # the only one left for its search (2026-12-24 check-in): taken, nothing sent again.
+                self.assertEqual(again, calls)
+                ids = [r["id"] for rnd in rounds for r in rnd]
+                self.assertEqual(len(set(ids)), len(ids))
 
     def test_a_check_in_missing_result_ids_posts_the_same_check_in(self):
         want, _ = run_checkin(checkin_world())
-        slip = {"left": 2}
-        got, _ = run_checkin(checkin_world(), slip=slip)
-        self.assertEqual(0, slip["left"])
-        self.assertEqual(want, got)
+        for unloaded in (True, False):
+            with self.subTest(unloaded=unloaded):
+                slip = {"left": 2, "unloaded": unloaded}
+                got, _ = run_checkin(checkin_world(), slip=slip)
+                self.assertEqual(0, slip["left"])
+                self.assertEqual(want, got)
+
+
+class NamedPagesTest(unittest.TestCase):
+    """Since ship-help-bot names each page's query (a ``JQL:`` line; a no-match answer stored
+    too), a page is filed by the query it names: a mapping left out or copied next to the wrong
+    request changes nothing, and no call is sent again (2026-12-24 DM runs: CVEs under the ON_QA
+    search, the OCPBUGS page under the USHIFT one, a no-match answer mapped to an old compact
+    entry that dropped the weekly's release section)."""
+
+    def test_a_weekly_run_posts_the_same_report_whatever_the_mapping(self):
+        _, base, plain = run_script(ch.day(14, 2), 14, bugs=True)
+        self.assertEqual("report", base["status"])
+        for named in ("none", "shuffled"):
+            with self.subTest(named=named):
+                _, got, rounds = run_script(ch.day(14, 2), 14, bugs=True, named=named)
+                self.assertEqual(base["text"], got["text"])
+                self.assertEqual([len(r) for r in plain], [len(r) for r in rounds])  # nothing sent again
+
+    def test_a_check_in_posts_the_same_check_in_whatever_the_mapping(self):
+        want, want_rounds = run_checkin(checkin_world())
+        for named in ("none", "shuffled"):
+            with self.subTest(named=named):
+                got, rounds = run_checkin(checkin_world(), named=named)
+                self.assertEqual(want, got)
+                self.assertEqual(want_rounds, rounds)
 
 
 class LegacyPageListTest(unittest.TestCase):
@@ -549,7 +603,9 @@ class RoundMechanicsTest(unittest.TestCase):
         wr.load_round(self.dir, {"T1": {"tool": "query_jira", "result": {"error": "timeout"}},
                                  "T2": {"tool": "query_jira", "result": {"error": "timeout"}}}, {}, {})
         answers = wr.Answers(self.dir)
-        self.assertEqual([{"error": "round 1: no query_jira result_id was given for it"}] * 2,
+        # The tool's error is named, so the report says Jira failed rather than a result_id slipped.
+        self.assertEqual([{"error": "round 1: no query_jira result_id was given for it "
+                                    "(failed calls this round: timeout)"}] * 2,
                          [wr.as_page(answers.get(wr.request_key("query_jira", {"jql": j}, 1))) for j in "ab"])
 
     def test_a_failed_search_is_filed_under_its_request_as_a_failure(self):
@@ -570,6 +626,227 @@ class RoundMechanicsTest(unittest.TestCase):
         self.assertEqual({"error": "timeout"}, wr.as_page(answers.get(wr.request_key("query_jira", {"jql": "a"}, 1))))
         self.assertEqual("B", answers.get(wr.request_key("query_jira", {"jql": "b"}, 1)))
 
+    def test_the_one_unclaimed_page_is_the_one_unmapped_search_s_answer(self):
+        # The 2026-12-24 check-in: one result_id left out of PAGES, its page loaded. With one search
+        # and one page left over, that page is taken; with two of each, neither is guessed.
+        ids = [r["id"] for r in wr.new_round(self.dir, [("query_jira", {"jql": j}, 1) for j in "ab"])["requests"]]
+        wr.load_round(self.dir, None, {"[buffer:jira_query#f4]": "A", "[buffer:jira_query#f5]": "B"},
+                      {ids[0]: "[buffer:jira_query#f4]"})
+        answers = wr.Answers(self.dir)
+        self.assertEqual(["A", "B"], [answers.get(wr.request_key("query_jira", {"jql": j}, 1)) for j in "ab"])
+        ids = [r["id"] for r in wr.new_round(self.dir, [("query_jira", {"jql": j}, 1) for j in "cde"])["requests"]]
+        wr.load_round(self.dir, None, {"[buffer:jira_query#f7]": "C", "[buffer:jira_query#f8]": "D",
+                                       "[buffer:jira_query#f9]": "E"}, {ids[0]: "[buffer:jira_query#f7]"})
+        answers = wr.Answers(self.dir)
+        self.assertEqual(["C", {"error": "round 2: no query_jira result_id was given for it"},
+                          {"error": "round 2: no query_jira result_id was given for it"}],
+                         [wr.as_page(answers.get(wr.request_key("query_jira", {"jql": j}, 1))) for j in "cde"])
+
+    def test_the_unclaimed_page_is_never_taken_while_another_search_may_own_it(self):
+        # CodeRabbit: B's result_id unusable (cut short, not loaded, or mapped as failed) leaves B's
+        # real page unclaimed; A, with no result_id, must not get it. Both are sent again.
+        for b_given in ("[buffer:jira_query", "[buffer:jira_query#f30]", "failed: timeout"):
+            with self.subTest(b_given=b_given):
+                d = tempfile.mkdtemp()  # a fresh run: every case starts at round 1
+                self.addCleanup(__import__("shutil").rmtree, d)
+                ids = [r["id"] for r in wr.new_round(d, [("query_jira", {"jql": j}, 1) for j in "ab"])["requests"]]
+                wr.load_round(d, None, {"[buffer:jira_query#f20]": "B's page"}, {ids[1]: b_given})
+                got = wr.as_page(wr.Answers(d).get(wr.request_key("query_jira", {"jql": "a"}, 1)))
+                self.assertEqual({"error": "round 1: no query_jira result_id was given for it"}, got)
+
+    def test_a_page_nobody_claimed_is_never_taken_in_a_later_round(self):
+        # CodeRabbit on #374: round 1 left f20 unclaimed (two searches without a result_id); round 2
+        # loads it again with one search still unmapped. It is round 1's page: that search is sent again.
+        ids = [r["id"] for r in wr.new_round(self.dir, [("query_jira", {"jql": j}, 1) for j in "ab"])["requests"]]
+        wr.load_round(self.dir, None, {"[buffer:jira_query#f20]": "stale"}, {})
+        ids = [r["id"] for r in wr.new_round(self.dir, [("query_jira", {"jql": j}, 2) for j in "ab"])["requests"]]
+        wr.load_round(self.dir, None, {"[buffer:jira_query#f20]": "stale", "[buffer:jira_query#f25]": "B"},
+                      {ids[1]: "[buffer:jira_query#f25]"})
+        answers = wr.Answers(self.dir)
+        self.assertEqual({"error": "round 2: no query_jira result_id was given for it"},
+                         wr.as_page(answers.get(wr.request_key("query_jira", {"jql": "a"}, 2))))
+        self.assertEqual("B", answers.get(wr.request_key("query_jira", {"jql": "b"}, 2)))
+
+    def test_a_redo_never_offers_an_earlier_attempt_s_page_again(self):
+        # CodeRabbit on #374: A unmapped took f20 by the single-page rule, then the compact check
+        # failed and the round was redone; f20 loaded again with B unmapped must not become B's.
+        calls = [("query_jira", {"jql": "a"}, 1), ("query_jira", {"jql": "b"}, 1), ("github_file_content", {"path": "x"}, 1)]
+        ids = [r["id"] for r in wr.new_round(self.dir, calls)["requests"]]
+        with self.assertRaises(wr.StateError):  # the compact object holds the wrong tool
+            wr.load_round(self.dir, {"T1": {"tool": "resolve_identity", "result": "{}"}},
+                          {"[buffer:jira_query#f10]": "B", "[buffer:jira_query#f20]": "A"}, {ids[1]: "[buffer:jira_query#f10]"})
+        wr.load_round(self.dir, {"T1": {"tool": "github_file_content", "result": "file"}},
+                      {"[buffer:jira_query#f20]": "A", "[buffer:jira_query#f30]": "A2"}, {ids[0]: "[buffer:jira_query#f30]"})
+        answers = wr.Answers(self.dir)
+        self.assertEqual("A2", answers.get(wr.request_key("query_jira", {"jql": "a"}, 1)))
+        self.assertEqual({"error": "round 1: no query_jira result_id was given for it"},
+                         wr.as_page(answers.get(wr.request_key("query_jira", {"jql": "b"}, 1))))
+
+    def test_a_page_of_another_type_or_status_is_another_search_s(self):
+        # The 2026-12-24 weekly: the MicroShift CVE page (Vulnerability, New) filed under the ON_QA
+        # bugs search listed 50 CVEs as ON_QA. A page whose issues break the query's issuetype or
+        # status is sent again, like a slipped one.
+        on_qa = "issuetype = Bug AND status = ON_QA AND ((project = OCPBUGS AND component in (A)) OR project = USHIFT)"
+        cve = ("Showing the first 50 matching issues; more match:\n  [OCPBUGS-144618] CVE-1 microshift\n"
+               "    Type: Vulnerability | Status: New | Priority: Major | Assignee: X | Reporter: Y\n")
+        bug = "Found 1 issues (showing 1):\n  [OCPBUGS-73754] a bug\n    Type: Bug | Status: ON_QA | Priority: Major\n"
+        self.assertEqual("OCPBUGS-144618 has type Vulnerability, the query asks for Bug",
+                         wr.query_page_gap({"jql": on_qa}, cve))
+        self.assertEqual("", wr.query_page_gap({"jql": on_qa}, bug))
+        self.assertEqual("", wr.query_page_gap({"jql": f'status = New OR {on_qa}'}, cve))  # OR: no requirement
+        self.assertEqual("", wr.query_page_gap({"jql": 'statusCategory = "In Progress" AND status != Verified'}, cve))
+        # Single quotes count like double quotes, and quoted text is never an operator (CodeRabbit).
+        self.assertEqual("OCPBUGS-144618 has status New, the query asks for ON_QA",
+                         wr.query_page_gap({"jql": "issuetype = Vulnerability AND status = 'ON_QA'"}, cve))
+        self.assertEqual("", wr.query_page_gap(
+            {"jql": 'issuetype = Bug AND summary ~ "order by" OR issuetype = Vulnerability'}, cve))
+        self.assertEqual(["issuetype = Bug", "summary ~ 'a (b) or c'"],
+                         wr._and_clauses("issuetype = Bug AND summary ~ 'a (b) or c' ORDER BY key DESC"))
+        # "OR(" and ")AND" split like the spaced forms; a word that only starts with the keyword
+        # does not; an ID ("status = \"1\"") is never compared with a status name (CodeRabbit).
+        self.assertEqual([], wr._and_clauses("status = New OR(issuetype = Bug) AND status = ON_QA"))
+        self.assertEqual([], wr._and_clauses('status = "New"OR(issuetype = Bug) AND status = ON_QA'))
+        self.assertEqual([], wr._and_clauses('status = New OR"status" = ON_QA AND issuetype = Bug'))  # CodeRabbit
+        self.assertEqual(["status = New", "'issuetype' = Bug"], wr._and_clauses("status = New AND'issuetype' = Bug"))
+        self.assertEqual(["summary ~ color", "status = New"], wr._and_clauses("summary ~ color AND status = New"))
+        self.assertEqual(["summary ~ 'a or b'", "status = ON_QA"], wr._and_clauses("summary ~ 'a or b'AND status = ON_QA"))
+        self.assertEqual(["issuetype = Bug", "status = ON_QA"], wr._and_clauses("(issuetype = Bug)AND(status = ON_QA)"))
+        self.assertEqual(["labels = ORANGE", "status = ON_QA"], wr._and_clauses("labels = ORANGE AND status = ON_QA"))
+        self.assertEqual(["summary ~ x", "ANDROID = 1"], wr._and_clauses("summary ~ x AND ANDROID = 1"))
+        self.assertEqual("", wr.query_page_gap({"jql": 'issuetype = Vulnerability AND status = "1"'}, cve))
+        ids = [r["id"] for r in wr.new_round(self.dir, [("query_jira", {"jql": on_qa}, 1)])["requests"]]
+        wr.load_round(self.dir, None, {"[buffer:jira_query#f3]": cve}, {ids[0]: "[buffer:jira_query#f3]"})
+        got = wr.as_page(wr.Answers(self.dir).get(wr.request_key("query_jira", {"jql": on_qa}, 1)))
+        self.assertIn("is not its answer (OCPBUGS-144618 has type Vulnerability", got["error"])
+        # Status alone (CodeRabbit): a Bug page whose bug is New is not the ON_QA search's either.
+        new_bug = bug.replace("Status: ON_QA", "Status: New")
+        self.assertEqual("OCPBUGS-73754 has status New, the query asks for ON_QA", wr.query_page_gap({"jql": on_qa}, new_bug))
+        ids = [r["id"] for r in wr.new_round(self.dir, [("query_jira", {"jql": on_qa}, 2)])["requests"]]
+        wr.load_round(self.dir, None, {"[buffer:jira_query#f8]": new_bug}, {ids[0]: "[buffer:jira_query#f8]"})
+        got = wr.as_page(wr.Answers(self.dir).get(wr.request_key("query_jira", {"jql": on_qa}, 2)))
+        self.assertIn("is not its answer (OCPBUGS-73754 has status New", got["error"])
+
+    def test_a_page_outside_the_query_s_project_type_or_status_category_is_another_search_s(self):
+        # 2026-12-24 DM runs of this branch. Weekly: the 41 features' rank page was given a 50-issue
+        # page that said more match (the cut line was left out). Check-in: the USHIFT search got the
+        # OCPBUGS page (9 MicroShift tickets missing, 5 bugs listed twice), the no-sprint search the
+        # next sprint's unpointed page (a To Do spike). Each such page is sent again.
+        features = ('(project = OCPSTRAT AND issuetype in (Feature, Initiative) AND labels in ("ocpedge-plan") '
+                    'AND (resolution is EMPTY OR resolution not in (Duplicate))) ORDER BY Rank ASC')
+        bugs = ("Showing the first 50 matching issues; more match:\n  [OCPBUGS-1] a bug\n"
+                "    Type: Bug | Status: New | Priority: Major\n")
+        feature = "Found 1 issues (showing 1):\n  [OCPSTRAT-7] a feature\n    Type: Initiative | Status: New\n"
+        self.assertEqual("OCPBUGS-1 has project OCPBUGS, the query asks for OCPSTRAT",
+                         wr.query_page_gap({"jql": features}, bugs))
+        self.assertEqual("OCPSTRAT-7 has type Initiative, the query asks for Feature",
+                         wr.query_page_gap({"jql": features.replace("Feature, Initiative", "Feature")}, feature))
+        self.assertEqual("", wr.query_page_gap({"jql": features}, feature))
+        ushift = 'filter = 1 AND project = USHIFT AND sprint = 9 AND assignee in ("a@x") AND statusCategory = "In Progress"'
+        self.assertEqual("OCPBUGS-1 has project OCPBUGS, the query asks for USHIFT", wr.query_page_gap({"jql": ushift}, bugs))
+        self.assertEqual("", wr.query_page_gap({"jql": "project in (OCPEDGE, OCPBUGS) AND status in ('New', Verified)"}, bugs))
+        self.assertEqual("OCPBUGS-1 has status New, the query asks for ON_QA or Verified",
+                         wr.query_page_gap({"jql": "status in (ON_QA, Verified)"}, bugs))
+        no_sprint = ('project = OCPEDGE AND statusCategory = "In Progress" AND (sprint is EMPTY OR sprint not in '
+                     'openSprints()) AND issuetype != Epic')
+        spike = "Found 1 issues (showing 1):\n  [OCPEDGE-3331] a spike\n    Type: Spike | Status: To Do\n"
+        self.assertEqual("OCPEDGE-3331 has status To Do (status category To Do), the query asks for status category "
+                         "In Progress", wr.query_page_gap({"jql": no_sprint}, spike))
+        self.assertEqual("", wr.query_page_gap({"jql": "statusCategory != Done AND statusCategory not in (Done)"}, spike))
+        self.assertEqual("OCPEDGE-3331 has status To Do (status category To Do), the query asks for status category "
+                         "Done or In Progress", wr.query_page_gap({"jql": "statusCategory != 'To Do'"}, spike))
+        # Only Jira's built-in "To Do", "In Progress" and "Done" name their category: "New" may be in any.
+        self.assertEqual("", wr.query_page_gap({"jql": 'statusCategory = "In Progress"'}, bugs))
+        # Never compared: "not in", "!=", a function, an ID, a project named by its name, not its key.
+        for jql in ("issuetype not in (Bug2)", "status != New", "issuetype in standardIssueTypes()",
+                    "status in (ON_QA, 10016)", 'project = "OpenShift Bugs"', "project = Ocpstrat",
+                    "project in (OCPSTRAT, 12345)", "statusCategory = 4", "statusCategory = Waiting"):
+            self.assertEqual("", wr.query_page_gap({"jql": jql}, bugs), jql)
+        ids = [r["id"] for r in wr.new_round(self.dir, [("query_jira", {"jql": features}, 1)])["requests"]]
+        wr.load_round(self.dir, None, {"[buffer:jira_query#f3]": bugs}, {ids[0]: "[buffer:jira_query#f3]"})
+        got = wr.as_page(wr.Answers(self.dir).get(wr.request_key("query_jira", {"jql": features}, 1)))
+        self.assertIn("is not its answer (OCPBUGS-1 has project OCPBUGS", got["error"])
+
+    def test_a_page_naming_its_query_is_filed_by_it_whatever_the_mapping_says(self):
+        # ship-help-bot names each page's query ("JQL:" under the header; a no-match answer is
+        # stored too and names it). 2026-12-24: the USHIFT search got the OCPBUGS page, and a
+        # no-match answer mapped to an old compact entry dropped the weekly's release section.
+        def page(jql, key):
+            return f"Found 1 issues (showing 1):\nJQL: {jql}\n  [{key}] x\n    Type: Task | Status: To Do\n"
+        a, b, c = "project = USHIFT AND sprint = 9", "project = OCPBUGS AND sprint = 9", "project = OCPEDGE"
+
+        def got(jql, attempt=1):
+            return wr.as_page(wr.Answers(self.dir).get(wr.request_key("query_jira", {"jql": jql}, attempt)))
+        ids = [r["id"] for r in wr.new_round(self.dir, [("query_jira", {"jql": j}, 1) for j in (a, b, c, a)])["requests"]]
+        wr.load_round(self.dir, None,
+                      {"[buffer:jira_query#f4]": page(b, "OCPBUGS-1"), "[buffer:jira_query#f5]": page(a, "USHIFT-1"),
+                       "[buffer:jira_query#f6]": f"No issues found for JQL: {c}",
+                       "[buffer:jira_query#f7]": page(" ".join(a.split(" ")), "USHIFT-2")},
+                      # Swapped, a stale compact entry, and the same query sent twice (one answer, the newer page).
+                      {ids[0]: "[buffer:jira_query#f4]", ids[1]: "[buffer:jira_query#f5]",
+                       ids[2]: "[object:compact#f8(.T1.result)]"})
+        self.assertIn("[USHIFT-2]", got(a))
+        self.assertIn("[OCPBUGS-1]", got(b))
+        self.assertEqual(f"No issues found for JQL: {c}", got(c))
+        # Next round: a page naming another query is never a request's answer (even as the only page
+        # left, the single-page rule), and an earlier round's page of the same query is not this one.
+        ids = [r["id"] for r in wr.new_round(self.dir, [("query_jira", {"jql": j}, 2) for j in (a, b)])["requests"]]
+        wr.load_round(self.dir, None, {"[buffer:jira_query#f5]": page(a, "USHIFT-1"),
+                                       "[buffer:jira_query#f9]": page(c, "OCPEDGE-1")},
+                      {ids[0]: "[buffer:jira_query#f5]"})
+        self.assertEqual({"error": "round 2: [buffer:jira_query#f5] is from an earlier round"}, got(a, 2))
+        self.assertEqual({"error": "round 2: no page names its query"}, got(b, 2))
+        # Whitespace aside, the query must be the one sent: a no-match answer for another query is none.
+        self.assertTrue(ad.same_query("a  =\n b", "a = b"))
+        self.assertFalse(ad.same_query("project = A", "project = B"))
+        # A quoted value is kept exactly (CodeRabbit): two spaces inside quotes are another query.
+        self.assertFalse(ad.same_query('component = "Team  A"', 'component = "Team A"'))
+        self.assertFalse(ad.same_query("summary ~ 'a  b'", "summary ~ 'a b'"))
+        self.assertTrue(ad.same_query('component = "Team \\" A"\n AND x', 'component = "Team \\" A" AND  x'))
+        self.assertIsNone(ad.page_query("Found 1 issues (showing 1):\n  [X-1] JQL: not the header\n"))
+        # A listing passed on as {"result": "..."} text names its query like a bare one (CodeRabbit).
+        listing = "Found 1 issues (showing 1):\nJQL: project = A\n  [A-1] x\n"
+        self.assertEqual("project = A", ad.page_query(json.dumps({"result": listing})))
+        self.assertEqual("project = A", ad.page_query({"result": listing}))
+
+    def test_a_request_mapped_to_its_compact_entry_gets_that_entry_s_answer(self):
+        # The 2026-12-24 DM: both CVE searches answered without a result_id and the coordinator mapped
+        # each to its compact entry ("[object:compact#f4(.T1.result)]"). That entry is the answer: its
+        # error is named (not "is not a query_jira result_id"), and a no-match for another JQL is no
+        # empty list.
+        ids = [r["id"] for r in wr.new_round(self.dir, [("query_jira", {"jql": j}, 1) for j in "abc"])["requests"]]
+        wr.load_round(self.dir, {"T1": {"tool": "query_jira", "result": "JQL query failed: 503 Service Unavailable"},
+                                 "T2": {"tool": "query_jira", "result": {"error": "timeout"}},
+                                 "T3": {"tool": "query_jira", "result": "No issues found for JQL: z"}}, {},
+                      {ids[0]: "[object:compact#f4(.T1.result)]", ids[1]: "[object:compact#f4(.T2.result)]",
+                       ids[2]: "[object:compact#f4(.T3.result)]"})
+        answers = wr.Answers(self.dir)
+        self.assertEqual([{"error": "JQL query failed: 503 Service Unavailable"}, {"error": "timeout"},
+                          {"error": "its compact entry T3 answers another query"}],
+                         [wr.as_page(answers.get(wr.request_key("query_jira", {"jql": j}, 1))) for j in "abc"])
+
+    def test_a_file_read_the_coordinator_added_is_dropped(self):
+        # The 2026-12-24 DM: read_task_instructions gave the "%reference" files as text, chai-bot read
+        # one itself during round 1, and the round (5 results, 4 asked) was redone until not posted.
+        def gh(path, text):
+            return {"tool": "github_file_content",
+                    "result": json.dumps({"repo": "openshift-eng/edge-context", "path": path, "content": text})}
+        calls = [("list_jira_board_sprints", {"board_id": "1"}, 1),
+                 ("github_file_content", {"repo": "openshift-eng/edge-context", "path": "people/team-roster.md"}, 1),
+                 ("github_file_content", {"repo": "openshift-eng/edge-context", "path": "about/workstreams.md"}, 1)]
+        wr.new_round(self.dir, calls)
+        wr.load_round(self.dir, {"T1": {"tool": "list_jira_board_sprints", "result": "sprints"},
+                                 "T2": gh("roles/scrum-master.md", "SM"), "T3": gh("about/workstreams.md", "WS"),
+                                 "T4": gh("people/team-roster.md", "ROSTER")}, {}, {})
+        answers = wr.Answers(self.dir)
+        got = [answers.get(wr.request_key(*c)) for c in calls]
+        self.assertEqual("sprints", got[0])
+        self.assertEqual(["ROSTER", "WS"], [json.loads(g)["content"] for g in got[1:]])
+        # A path keeps its case: a read of people/team.md added first never answers people/Team.md.
+        calls = [("github_file_content", {"repo": "openshift-eng/edge-context", "path": "people/Team.md"}, 1)]
+        wr.new_round(self.dir, calls)
+        wr.load_round(self.dir, {"T1": gh("people/team.md", "lower"), "T2": gh("people/Team.md", "upper")}, {}, {})
+        self.assertEqual("upper", json.loads(wr.Answers(self.dir).get(wr.request_key(*calls[0])))["content"])
+
     def test_a_packed_error_goes_only_to_the_request_with_the_same_error(self):
         # B's error packed first; PAGES names only A's failure. B never gets A's error.
         ids = [r["id"] for r in wr.new_round(self.dir, [("query_jira", {"jql": "a"}, 1),
@@ -585,7 +862,7 @@ class RoundMechanicsTest(unittest.TestCase):
                                                         ("query_jira", {"jql": "d"}, 1)])["requests"]]
         wr.load_round(self.dir, {"T1": {"tool": "query_jira", "result": {"error": "502"}}}, {},
                       {ids[0]: "failed: worded otherwise"})
-        self.assertEqual({"error": "round 2: no query_jira result_id was given for it"},
+        self.assertEqual({"error": "round 2: no query_jira result_id was given for it (failed calls this round: 502)"},
                          wr.as_page(wr.Answers(self.dir).get(wr.request_key("query_jira", {"jql": "d"}, 1))))
 
     def test_pages_are_filed_by_request_id_whatever_their_order(self):
@@ -775,7 +1052,7 @@ class FakeCheckin:
         return result if isinstance(result, str) else json.dumps(result)
 
 
-def run_checkin(cw, max_rounds=20, misorder=None, slip=None, **inputs):
+def run_checkin(cw, max_rounds=20, misorder=None, slip=None, named=None, **inputs):
     fake = FakeCheckin(cw)
     with tempfile.TemporaryDirectory() as state:
         out = wr.step(state, inputs={"today": "2026-11-30", **inputs}, mode="checkin")
@@ -784,7 +1061,8 @@ def run_checkin(cw, max_rounds=20, misorder=None, slip=None, **inputs):
             rounds += 1
             assert rounds <= max_rounds
             assert not out["loads"], "the synthetic pages shorten no value"
-            out = wr.step(state, **answer_round(out["requests"], fake.answer, misorder=misorder, slip=slip))
+            out = wr.step(state, **answer_round(out["requests"], fake.answer, misorder=misorder, slip=slip,
+                                                named=named))
         return out, rounds
 
 
@@ -1396,7 +1674,7 @@ class ScheduleMidEditTest(unittest.TestCase):
                          wr.schedule_evidence(schedule_52()))
         self.assertIsNone(wr.schedule_evidence(json.dumps({"error": "timed out"})))
 
-    def _engine(self, answers):
+    def _engine(self, answers, with_53=False):
         d = tempfile.mkdtemp()
         self.addCleanup(lambda: __import__("shutil").rmtree(d))
         engine = wr.Engine(d, {"today": "2026-12-14"})
@@ -1405,23 +1683,66 @@ class ScheduleMidEditTest(unittest.TestCase):
         engine.answers.get = lambda key: given.get(key)
         engine._pp_every_page = lambda **f: ([{"shortname": "openshift", "id": 1}] if f.get("kind") == "product" else
                                              [{"shortname": "openshift-5.1", "id": 51},
-                                              {"shortname": "openshift-5.2", "id": 52}])
+                                              {"shortname": "openshift-5.2", "id": 52},
+                                              *([{"shortname": "openshift-5.3", "id": 53}] if with_53 else [])])
         return engine
+
+    def _retries(self, first, retries, candidates, with_53=False):
+        """The entity IDs asked for again, in order, each alone in its round (one call per round:
+        an answer that names no release cannot be another call's)."""
+        asked, given = [], dict(first)
+        while True:
+            try:
+                self._engine(given, with_53).schedules(candidates)
+                return asked
+            except wr.NeedRound as need:
+                self.assertEqual(1, len(need.requests), need.requests)
+                (_, args, attempt), = need.requests
+                asked.append(args["entity_id"])
+                given[(args["entity_id"], attempt)] = retries[(args["entity_id"], attempt)]
 
     def test_a_schedule_caught_mid_edit_is_asked_for_again(self):
         partial = [n for n in REAL_SCHEDULE_52_NAMES if "Development Branch" not in n]
         s51 = schedule_answer(REAL_SCHEDULE_51[:5])  # no "Main Branch Open for 5.2" either
         first = {(51, 1): s51, (52, 1): schedule_52(partial)}
         engine = self._engine(first)
-        with self.assertRaises(wr.NeedRound) as need:
-            engine.schedules(["5.2"])
-        # 5.2's own schedule and 5.1's (whose "Main Branch Open for 5.2" can be the missing milestone).
-        self.assertEqual([("browse_product_pages_schedule", {"entity_id": 51}, 2),
-                          ("browse_product_pages_schedule", {"entity_id": 52}, 2)], need.exception.requests)
+        # 5.2's own schedule and 5.1's (whose "Main Branch Open for 5.2" can be the missing milestone),
+        # each alone in its round.
+        self.assertEqual([51, 52], self._retries(first, {(51, 2): s51, (52, 2): schedule_52()}, ["5.2"]))
         engine = self._engine({**first, (51, 2): s51, (52, 2): schedule_52()})
         out = engine.schedules(["5.2"])
         self.assertEqual("2026-11-30", ch.sc.release_milestones("5.2", out)["dev_branch_opens"].isoformat())
         self.assertEqual({}, engine.schedule_evidence)
+
+    def test_a_schedule_without_its_branch_cut_is_asked_for_again(self):
+        # 2026-12-24 DM: 5.2's "Development Branch opens" was read, its "Main Branch Open for 5.3" (near
+        # the list's end, in Product Pages) not, and the 5.2 section was left out on one short answer.
+        short = [n for n in REAL_SCHEDULE_52_NAMES if not n.startswith("Main Branch Open")]
+        s51 = schedule_answer(REAL_SCHEDULE_51)
+        first = {(51, 1): s51, (52, 1): schedule_52(short)}
+        self.assertEqual([52], self._retries(first, {(52, 2): schedule_52()}, ["5.2"]))
+        engine = self._engine({**first, (52, 2): schedule_52()})
+        out = engine.schedules(["5.2"])
+        self.assertIsNotNone(ch.sc.release_milestones("5.2", out)["master_branch_open"])
+        self.assertEqual({}, engine.schedule_evidence)
+        # Still short on the retry: the Left out reason says what the schedule held.
+        engine = self._engine({**first, (52, 2): schedule_52(short)})
+        engine.schedules(["5.2"])
+        self.assertEqual(f'{len(short)} tasks, first "OpenShift Container Platform GA Release Schedule", '
+                         'last "Target Delivery Window for OCP 5.2", schedule_revision_id 35029, draft',
+                         engine.schedule_evidence["5.2"])
+
+    def test_a_no_schedule_answer_is_asked_for_again_alone(self):
+        # 2026-12-24 DM: with 5.3 in the round, 5.2 was read as "No schedule found for entity" (an
+        # answer that names no release, so maybe another call's), its opening taken from 5.1's "Main
+        # Branch Open for 5.2" and its branch cut missing: the 5.2 section was left out.
+        none = f"{wr.NO_SCHEDULE}. Verify entity_id refers to a release with a schedule."
+        first = {(51, 1): schedule_answer(REAL_SCHEDULE_51), (52, 1): none, (53, 1): none}
+        retries = {(52, 2): schedule_52(), (53, 2): none}
+        self.assertEqual([52, 53], self._retries(first, retries, ["5.2", "5.3"], with_53=True))
+        out = self._engine({**first, **retries}, with_53=True).schedules(["5.2", "5.3"])
+        self.assertEqual("2027-04-23", ch.sc.release_milestones("5.2", out)["master_branch_open"].isoformat())
+        self.assertEqual([], out["5.3"])  # no schedule twice, alone: none yet
 
     def test_still_unreadable_after_the_retry_keeps_the_evidence(self):
         partial = [n for n in REAL_SCHEDULE_52_NAMES if "Development Branch" not in n]
@@ -1463,10 +1784,8 @@ class ScheduleMidEditTest(unittest.TestCase):
         partial = [n for n in REAL_SCHEDULE_52_NAMES if "Development Branch" not in n]
         first = {(51, 1): schedule_answer([r for r in REAL_SCHEDULE_51 if r[0] != "Main Branch Open for 5.2"]),
                  (52, 1): schedule_52(partial)}
-        with self.assertRaises(wr.NeedRound) as need:
-            self._engine(first).schedules(candidates)
-        self.assertEqual([("browse_product_pages_schedule", {"entity_id": 51}, 2),
-                          ("browse_product_pages_schedule", {"entity_id": 52}, 2)], need.exception.requests)
+        self.assertEqual([51, 52], self._retries(first, {(51, 2): retry_51, (52, 2): schedule_52(partial)},
+                                                 candidates))
         engine = self._engine({**first, (51, 2): retry_51, (52, 2): schedule_52(partial)})
         return engine, engine.schedules(candidates)
 
@@ -1547,7 +1866,8 @@ class ScheduleMidEditTest(unittest.TestCase):
         def ans(opening, pencils="2027-01-10"):
             return schedule_answer([("5.2 Development Branch opens", opening, opening),
                                     ("Stabilization window (formerly called Pencils Down)", pencils, pencils),
-                                    ("Development for X", "2026-11-30", "2026-11-30")])
+                                    ("Development for X", "2026-11-30", "2026-11-30"),
+                                    ("Main Branch Open for 5.3", "2027-05-10", "2027-05-10")])
         good, s51 = ans("2026-11-30"), schedule_answer([("GA", "2026-10-01", "2026-10-01")])
         # A malformed opening is unreadable: asked again, and the retry's opening is used.
         engine = self._engine({(51, 1): s51, (51, 2): s51, (52, 1): ans("2026-13-45"), (52, 2): good})

@@ -156,7 +156,8 @@ def load_round(state_dir, compact_obj, loaded=None, pages=None):
         if compact_obj is not None:
             compact_obj = _compact_dict(rnd, compact_obj)
             entries = [compact_obj[k] for k in _labels(compact_obj)]
-            packed = [e for e in entries if isinstance(e, dict) and e.get("tool") == PAGE_TOOL]
+            packed = [(k, compact_obj[k]) for k in _labels(compact_obj)
+                      if isinstance(compact_obj[k], dict) and compact_obj[k].get("tool") == PAGE_TOOL]
             others = [e for e in entries if not (isinstance(e, dict) and e.get("tool") == PAGE_TOOL)]
             compact_obj = {f"T{n}": e for n, e in enumerate(others, 1)} if others or not packed else None
         _file_pages(state_dir, state, rnd, pages, loaded, answers, packed)
@@ -165,7 +166,10 @@ def load_round(state_dir, compact_obj, loaded=None, pages=None):
     except StateError:
         # Whatever failed, this attempt's pages are not this round's on a redo: it takes
         # only pages numbered above them.
-        given = pages.values() if isinstance(pages, dict) else (pages or [])
+        given = list(pages.values()) if isinstance(pages, dict) else list(pages or [])
+        # Every loaded page too: one taken for an unmapped search (the single-page rule) must not be
+        # eligible on the redo (CodeRabbit on #374).
+        given += list(loaded) if isinstance(loaded, dict) else []
         seqs = [int(_PAGE_HANDLE.match(h).group(1)) for h in page_handles(given)]
         fresh = load_state(state_dir)
         floor = max(fresh.get("last_page_seq", -1), fresh["rounds"][-1].get("page_floor", -1))
@@ -248,6 +252,171 @@ def sprint_page_gap(args, text):
     return ""
 
 
+_COMPACT_REF = re.compile(r"^\[object:compact#\w+\(\.?(T\d+)\.result\)\]$")
+_EQ_CLAUSE = re.compile(r"""^(issuetype|type|status|project|statusCategory)\s*(!?=)\s*"""
+                        r"""(?:"([^"]+)"|'([^']+)'|([A-Za-z][\w-]*))$""", re.IGNORECASE)
+_IN_CLAUSE = re.compile(r"^(issuetype|type|status|project|statusCategory)\s+(not\s+in|in)\s*\(([^()]*)\)$", re.IGNORECASE)
+_IN_VALUE = re.compile(r"""\s*(?:"([^"]+)"|'([^']+)'|([^,"'\s]+))\s*(?:,|$)""")
+_PROJECT_KEY = re.compile(r"^[A-Z][A-Z0-9_]+$")
+# Jira's three built-in statuses, each one global status in its own category on redhat.atlassian.net
+# (checked 2026-12-24); every other status name may be in any category, so it is never compared.
+_STATUS_CATEGORY = {"to do": "to do", "in progress": "in progress", "done": "done"}
+_CATEGORY_NAMES = {"to do": "to do", "new": "to do", "in progress": "in progress",
+                   "indeterminate": "in progress", "done": "done", "complete": "done"}
+_STATE_ON_PAGE = re.compile(r"^\s*Type:\s*([^|]+?)\s*\|\s*Status:\s*([^|]+?)\s*(?:\||$)")
+
+
+def _outside_quotes(jql):
+    """Each position of ``jql`` with its parenthesis depth, for the characters outside a quoted
+    value (``"…"`` or ``'…'``, a backslash escaping the next character): ``[(index, depth)]``."""
+    out, depth, quote, i = [], 0, None, 0
+    while i < len(jql):
+        ch = jql[i]
+        if quote:
+            if ch == "\\":
+                i += 1
+            elif ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        else:
+            if ch == ")":
+                depth -= 1
+            out.append((i, depth))
+            if ch == "(":
+                depth += 1
+        i += 1
+    return out
+
+
+def _and_clauses(jql):
+    """The clauses every match of ``jql`` meets: its top-level ``AND`` parts, a parenthesised part
+    opened up the same way. A part joined by a top-level ``OR`` gives none (it holds for some
+    matches only). Quoted values are never read as operators."""
+    jql = str(jql or "")
+    top = [i for i, depth in _outside_quotes(jql) if depth == 0]
+    order = next((i for i in top if re.match(r"(?<![\w.])order\s+by\b", jql[i:], re.I)
+                  and (i == 0 or not (jql[i - 1].isalnum() or jql[i - 1] in "_."))), None)
+    jql = jql[:order] if order is not None else jql
+    parts, start, skip = [], 0, -1
+    for i in top:
+        if i < skip or i >= len(jql) or not (jql[i].isspace() or (i and jql[i - 1] in ")\"'")):
+            continue
+        # "AND"/"OR" after a space, ")" or a closing quote, before a space, "(" or a quote
+        # ("x OR(y)", "(x)AND (y)", '"New"OR(y)', 'x OR"status" = y').
+        m = re.match(r"\s*(and|or)(?=[\s(\"'])", jql[i:], re.I)
+        if m and (jql[i].isspace() or m.start(1) == 0):
+            if m.group(1).lower() == "or":
+                return []
+            parts.append(jql[start:i])
+            start = skip = i + m.end()
+    parts.append(jql[start:])
+    out = []
+    for part in (p.strip() for p in parts):
+        if _wrapped(part):
+            out += _and_clauses(part[1:-1])
+        elif part:
+            out.append(part)
+    return out
+
+
+def _wrapped(part):
+    """Whether one pair of parentheses holds the whole of ``part``: ``(a) AND (b)`` is not."""
+    if not (part.startswith("(") and part.endswith(")")):
+        return False
+    closes = [i for i, depth in _outside_quotes(part) if depth == 0 and part[i] == ")"]
+    return closes == [len(part) - 1]
+
+
+def _required_values(clause):
+    """``(field, {casefolded: value})``: the values one clause allows every match, or None when it
+    allows any. Read: ``issuetype``, ``status`` and ``project`` ``= X`` or ``in (X, Y)``, and
+    ``statusCategory`` ``=``, ``!=``, ``in`` or ``not in`` (field ``"category"``, its values
+    category names). A number is an ID, never a name shown on the page; a project not named by its
+    key (``OCPBUGS``), or a category Jira does not name so, is not compared."""
+    m = _EQ_CLAUSE.match(clause)
+    if m:
+        field, negated, values = m.group(1).lower(), m.group(2) == "!=", [m.group(3) or m.group(4) or m.group(5)]
+    else:
+        m = _IN_CLAUSE.match(clause)
+        if not m:
+            return None
+        field, negated, inner, values, at = m.group(1).lower(), m.group(2).lower() != "in", m.group(3), [], 0
+        while at < len(inner):
+            v = _IN_VALUE.match(inner, at)
+            if not v or v.end() == at:
+                return None
+            values.append(v.group(1) or v.group(2) or v.group(3))
+            at = v.end()
+    values = [str(v or "").strip() for v in values]
+    if not values or any(not v or v.isdigit() for v in values):
+        return None
+    if field == "statuscategory":
+        named = [_CATEGORY_NAMES.get(v.casefold()) for v in values]
+        if None in named:
+            return None
+        allowed = set(_CATEGORY_NAMES.values()) - set(named) if negated else set(named)
+        return "category", {c: c.title() for c in sorted(allowed)}
+    if negated:  # "status != X" allows every other status: nothing to compare
+        return None
+    if field == "project" and not all(_PROJECT_KEY.match(v) for v in values):
+        return None
+    return "type" if field == "issuetype" else field, {v.casefold(): v for v in values}
+
+
+def query_page_gap(args, text):
+    """Why a query_jira page cannot be the answer to its request ("" when it can): an issue on it
+    outside a project, type, status or status category the query requires of every match
+    (:func:`_required_values`; an issue key names its project, and only Jira's built-in "To Do",
+    "In Progress" and "Done" statuses name their category). Such a page is another call's (a
+    result_id given under the wrong request). On 2026-12-24 a MicroShift CVE page (Vulnerability,
+    New) was filed as the ON_QA bugs' page, a 50-issue page that said more match as the 41
+    features' rank page (the cut line was left out), and in the check-in the OCPBUGS page as the
+    USHIFT search's (9 MicroShift tickets missing, 5 bugs listed twice) and the next sprint's
+    unpointed page as the no-sprint search's."""
+    wanted = {}
+    for clause in _and_clauses(args.get("jql")):
+        got = _required_values(clause)
+        if got:
+            field, values = got
+            wanted[field] = ({k: v for k, v in wanted[field].items() if k in values} if field in wanted
+                             else values)
+    if not wanted:
+        return ""
+
+    def gap(key, shown):
+        for what, values in wanted.items():
+            value = shown.get(what)
+            if value is None:
+                continue
+            if what == "category":
+                category = _STATUS_CATEGORY.get(value.casefold())
+                if category and category not in values:
+                    return (f"{key} has status {value} (status category {category.title()}), "
+                            f"the query asks for status category {' or '.join(values.values()) or 'none'}")
+            elif value.casefold() not in values:
+                return f"{key} has {what} {value}, the query asks for {' or '.join(values.values())}"
+        return ""
+    key = None
+    for line in str(text or "").splitlines():
+        block = _BLOCK_KEY.match(line)
+        if block:
+            key = block.group(1)
+            why = gap(key, {"project": key.rsplit("-", 1)[0]})
+            if why:
+                return why
+            continue
+        state_line = _STATE_ON_PAGE.match(line)
+        if not (key and state_line):
+            continue
+        status = state_line.group(2)
+        why = gap(key, {"type": state_line.group(1), "status": status, "category": status})
+        if why:
+            return why
+        key = None
+    return ""
+
+
 def _file_pages(state_dir, state, rnd, pages, loaded, answers, packed=()):
     """File each query_jira page under its request. ``pages`` maps each query_jira request's id to
     the result_id its call returned (the coordinator writes it from its own calls, so call order
@@ -258,6 +427,7 @@ def _file_pages(state_dir, state, rnd, pages, loaded, answers, packed=()):
     by its fetch), never guessed. (A page that does not honor
     its ``key <`` bound is caught by the paging check, which sends that page again once.)"""
     reqs = [r for r in rnd["requests"] if r["tool"] == PAGE_TOOL]
+    round_reqs, no_match = list(reqs), set()  # no match: answered, with no page (no result_id)
 
     def file_text(req, text):
         reqs.remove(req)
@@ -266,20 +436,36 @@ def _file_pages(state_dir, state, rnd, pages, loaded, answers, packed=()):
             fh.write(text)
         state["answers"][req["key"]] = name
     # A search with no match has no result_id: compact packed it, and its text names the JQL.
-    failures = []
-    for entry in packed:
+    # ``packed``: (label, entry) pairs (a bare entry list is read as unlabelled).
+    packed = [p if isinstance(p, tuple) else (None, p) for p in packed]
+    failures, raw = [], pages if isinstance(pages, dict) else {}
+    # A request PAGES maps to its own compact entry ("[object:compact#f4(.T1.result)]": 2026-12-24,
+    # both CVE searches) names its answer exactly: that entry's text (no match) or error.
+    named = {}
+    for req in reqs:
+        ref = _COMPACT_REF.match(str(raw.get(req["id"]) or "").strip())
+        if ref:
+            named.setdefault(ref.group(1), []).append(req)
+    for label, entry in packed:
         result = entry.get("result")
         text = ad.unwrap(result if isinstance(result, (str, dict)) else json.dumps(result))
         m = _NO_ISSUES.match(text.strip()) if isinstance(text, str) else None
-        req = next((r for r in reqs if m and r["args"].get("jql") == m.group(1).strip()), None)
-        if req is None:  # a failed call: matched below, by PAGES or as the only one possible
-            error = result.get("error") if isinstance(result, dict) else None
-            failures.append(str(error) if error is not None else str(text if text is not None else result))
+        req = next((r for r in reqs if m and ad.same_query(r["args"].get("jql"), m.group(1))), None)
+        error = result.get("error") if isinstance(result, dict) else None
+        error = str(error) if error is not None else str(text if text is not None else result)
+        if req is None and len(named.get(label) or []) == 1 and named[label][0] in reqs:
+            # A failed call: that request's error, so the report names it. A "no match" for another
+            # JQL is another search's answer: an error too, never an empty list.
+            why = f"its compact entry {label} answers another query" if m else " ".join(error.split())[:300]
+            file_text(named[label][0], json.dumps({"error": why}))
             continue
+        if req is None:  # a failed call: matched below, by PAGES or as the only one possible
+            failures.append(error)
+            continue
+        no_match.add(req["id"])
         file_text(req, text)
     # A failed call the coordinator mapped as "failed: <error>" is that request's answer: the
     # query is then incomplete (an optional one leaves only its list out), not the round redone.
-    raw = pages if isinstance(pages, dict) else {}
     unsure = False  # a packed error that may be a mapped failure's: never given to another request
     for req in list(reqs):
         value = str(raw.get(req["id"]) or "").strip()
@@ -310,17 +496,42 @@ def _file_pages(state_dir, state, rnd, pages, loaded, answers, packed=()):
             raise StateError(f"round {rnd['round']}: {len(new)} new query_jira page(s) were loaded, "
                              f"{len(reqs)} were requested")
         mapping = {req["id"]: handle for req, handle in zip(reqs, new, strict=True)}
+    # A page that names its query (ship-help-bot's "JQL: <query>" line under the header) is filed
+    # under the request that sent that query, whatever the coordinator mapped: a mapping copied by
+    # hand can slip (2026-12-24: CVEs under the ON_QA search, the OCPBUGS page under the USHIFT
+    # one), the query on the page cannot. A page naming another query is never a request's; a
+    # request with no page naming it falls to the checks below. Only pages newer than every
+    # earlier round's count (an earlier attempt's page of the same query is not this answer), and
+    # of two pages naming one query (the call made twice) the newer is taken. Pages that name no
+    # query (ship-help-bot before it named them) are filed by the mapping, as before.
+    named = {}
+    for h in page_handles(loaded if isinstance(loaded, dict) else ()):
+        if int(_PAGE_HANDLE.match(h).group(1)) > floor:
+            got = json.loads(_loaded_answer(loaded, h))
+            query = ad.page_query(got["value"]) if isinstance(got.get("value"), str) else None
+            if query:
+                named[h] = query
+    if named:
+        for req in reqs:
+            mine = [h for h, query in named.items() if ad.same_query(query, req["args"].get("jql"))]
+            if mine:
+                mapping[req["id"]] = max(mine, key=lambda h: int(_PAGE_HANDLE.match(h).group(1)))
+            elif mapping.get(req["id"]) in named:
+                del mapping[req["id"]]  # that page names another query
     # A request with no usable result_id (none given, not one, given twice, or from an earlier round)
     # is filed as a failed call: the fetch sends that one call again in the next round, and an
     # optional query still failing leaves only its list out. The round is never redone for it: a
     # redo repeats every call, and a long round is where a mapping slips (2026-12-17 DM runs).
     given = [h for h in mapping.values() if _PAGE_HANDLE.match(h)]
-    chosen, seqs, unusable = [], {}, []
+    chosen, seqs, unusable, no_handle = [], {}, [], []
     for req in list(reqs):
         handle = mapping.get(req["id"], "")
         m = _PAGE_HANDLE.match(handle)
-        why = (None if m and given.count(handle) == 1 and int(m.group(1)) > floor
-               else "no query_jira result_id was given for it" if not handle
+        if not handle:
+            no_handle.append(req)
+            continue
+        # A page naming its query is shared by requests that sent the same query (one answer).
+        why = (None if m and (given.count(handle) == 1 or handle in named) and int(m.group(1)) > floor
                else f"{handle!r} is not a query_jira result_id" if not m
                else f"{handle} was given for more than one request" if given.count(handle) > 1
                else f"{handle} is from an earlier round")
@@ -330,10 +541,31 @@ def _file_pages(state_dir, state, rnd, pages, loaded, answers, packed=()):
             continue
         seqs[handle] = int(m.group(1))
         chosen.append((req, handle))
+    # One request left with no result_id and one new page no request claimed: that page can only be
+    # its answer (the 2026-12-24 check-in stopped when one mapping was left out twice). Only when
+    # every other search of the round has its own loaded page (or found nothing) and no call failed:
+    # a search whose result_id was unusable, or mapped as failed, may own that page. It is checked
+    # like every page below, and a page that fails the check is sent again, as a missing one is.
+    unclaimed = [h for h in page_handles(loaded if isinstance(loaded, dict) else ())
+                 if int(_PAGE_HANDLE.match(h).group(1)) > floor and h not in given]
+    settled = {req["id"] for req, handle in chosen if isinstance(loaded, dict) and handle in loaded} | no_match
+    if (len(no_handle) == 1 and len(unclaimed) == 1 and unclaimed[0] not in named and not failures
+            and all(r["id"] in settled for r in round_reqs if r is not no_handle[0])):
+        seqs[unclaimed[0]] = int(_PAGE_HANDLE.match(unclaimed[0]).group(1))
+        chosen.append((no_handle.pop(), unclaimed[0]))
+    # The tool's own error, when calls failed this round, so a report says whether Jira failed or
+    # a result_id was left out (2026-12-24: two CVE lists said only "no result_id was given").
+    seen_errors = "; ".join(dict.fromkeys(" ".join(str(f).split())[:120] for f in failures))
+    for req in no_handle:
+        file_text(req, json.dumps({"error": f"round {rnd['round']}: "
+                                            + ("no page names its query" if named
+                                               else "no query_jira result_id was given for it")
+                                            + (f" (failed calls this round: {seen_errors})" if seen_errors else "")}))
     texts = {}
     for req, handle in chosen:
         got = json.loads(_loaded_answer(loaded, handle))
-        why = sprint_page_gap(req["args"], got["value"]) if "value" in got else ""
+        why = (sprint_page_gap(req["args"], got["value"]) or query_page_gap(req["args"], got["value"])
+               if "value" in got else "")
         if why:  # another call's page (a slipped result_id): only this call is sent again, like a missing one
             texts[req["id"]] = json.dumps({"error": f"round {rnd['round']}: the page given for request "
                                                     f"{req['id']} is not its answer ({why})"})
@@ -348,7 +580,8 @@ def _file_pages(state_dir, state, rnd, pages, loaded, answers, packed=()):
             fh.write(texts[req["id"]])
         state["answers"][req["key"]] = name
     # A retry takes only newer pages, also than a result_id given twice in this round.
-    newer = [int(_PAGE_HANDLE.match(h).group(1)) for h in unusable if _PAGE_HANDLE.match(h)]
+    # An unclaimed page too: it is never eligible in a later round (CodeRabbit on #374).
+    newer = [int(_PAGE_HANDLE.match(h).group(1)) for h in [*unusable, *unclaimed] if _PAGE_HANDLE.match(h)]
     if seqs or newer:
         state["last_page_seq"] = max([floor, *seqs.values(), *newer])
 
@@ -399,7 +632,11 @@ _ANSWER_NAMES = {
     "add_free_jira_labels": re.compile(r"^\s*(?:(?:Added \S+ to|Error adding labels to|Error fetching) ("
                                        + ad.KEY_PATTERN + r")\b|(" + ad.KEY_PATTERN + r") already has )"),
 }
-KEYED_TOOLS = (*_ANSWER_NAMES, "resolve_identity", "github_pr_checks")
+# github_file_content answers name their repo and path: a file read the coordinator added (in a DM,
+# read_task_instructions gives the "%reference" files as text and chai-bot reads them itself; on
+# 2026-12-24 one landed in round 1, which was redone until the report was not posted) is dropped.
+KEYED_TOOLS = (*_ANSWER_NAMES, "resolve_identity", "github_pr_checks", "github_file_content")
+PARALLEL_TOOLS = tuple(t for t in KEYED_TOOLS if t != "github_file_content")
 
 
 def request_name(req):
@@ -410,15 +647,21 @@ def request_name(req):
         return str(args.get("identifier") or "").strip().casefold() or None
     if req["tool"] == "github_pr_checks":
         return f"{args.get('repo')}#{args.get('pr_number')}".casefold()
+    if req["tool"] == "github_file_content":
+        # The repo name is case-insensitive on GitHub; a path is not (Team.md is not team.md).
+        return f"{str(args.get('repo')).casefold()}:{str(args.get('path') or '').strip('/')}" if args.get("path") else None
     return str(args.get("issue_key") or "").strip() or None
 
 
 def answer_name(tool, result):
     """What a keyed answer is about, or None (a failed call, or text that names nothing)."""
-    if tool in ("resolve_identity", "github_pr_checks"):
+    if tool in ("resolve_identity", "github_pr_checks", "github_file_content"):
         value = parse_json_answer(result if isinstance(result, str) else json.dumps(result))
         if not isinstance(value, dict):
             return None
+        if tool == "github_file_content":  # a failed read ({"status": "error"}) names nothing
+            return (f"{str(value['repo']).casefold()}:{str(value['path']).strip('/')}"
+                    if value.get("repo") and value.get("path") and value.get("status") != "error" else None)
         if tool == "github_pr_checks":
             return (f"{value['repo']}#{value['pr_number']}".casefold()
                     if value.get("repo") and value.get("pr_number") is not None else None)
@@ -504,12 +747,14 @@ def round_out(number, requests, redo=None):
            # Calls that may be made at once: each answer names its request (issue key, identifier,
            # pull request), a query_jira page is passed by its result_id, and any other tool is
            # called once in the round (its one answer cannot be another call's).
+           # (A file read names its file too, but stays one at a time: matching it by name only drops
+           # a read the coordinator added.)
            "parallel": bool(requests) and all(
-               r["tool"] in KEYED_TOOLS or r["tool"] in (PAGE_TOOL, LOAD)
+               r["tool"] in PARALLEL_TOOLS or r["tool"] in (PAGE_TOOL, LOAD)
                or sum(x["tool"] == r["tool"] for x in requests) == 1 for r in requests)
            # Two keyed calls naming the same issue (two fields of one issue) could not be told apart.
-           and len({(r["tool"], request_name(r)) for r in requests if r["tool"] in KEYED_TOOLS})
-           == sum(r["tool"] in KEYED_TOOLS for r in requests),
+           and len({(r["tool"], request_name(r)) for r in requests if r["tool"] in PARALLEL_TOOLS})
+           == sum(r["tool"] in PARALLEL_TOOLS for r in requests),
            "compact_match": COMPACT_MATCH}
     if redo:
         out["redo"] = redo
@@ -1316,9 +1561,16 @@ class Engine:
                 again.add(r)
                 if previous.get(r) in asked:
                     again.add(previous[r])
+            elif r in asked and (out[r] == [] or self._branch_cut_missing(r, out)):
+                # "No schedule found for entity" names no release, so it may be another call's answer
+                # (2026-12-24 DM: once 5.3 joined the round, 5.2 was read as having no schedule, its
+                # opening taken from 5.1's and its branch cut missing); a schedule without its own
+                # "Main Branch Open for X.Y" may be short. Each is asked again once, alone.
+                again.add(r)
         again = [r for r in asked if r in again]
         if again:
-            second = self.ask([(calls[asked.index(r)][0], calls[asked.index(r)][1], 2) for r in again])
+            # One call per round: an answer that names no release cannot be another call's.
+            second = [self.ask([(calls[asked.index(r)][0], calls[asked.index(r)][1], 2)])[0] for r in again]
             held_back = []
 
             def take(r, text, result):
@@ -1344,7 +1596,8 @@ class Engine:
         for r in candidates:
             # Evidence only for a schedule still not usable: unreadable milestones, or an answer
             # refused (a cursor, a partial page) that still held tasks.
-            if r in first and (self._milestones_unreadable(r, out) or isinstance(out[r], dict)):
+            if r in first and (self._milestones_unreadable(r, out) or self._branch_cut_missing(r, out)
+                               or isinstance(out[r], dict)):
                 evidence = schedule_evidence(first[r])
                 if evidence:
                     self.schedule_evidence[r] = evidence
@@ -1378,6 +1631,15 @@ class Engine:
         for X.Y" (a release with no tasks of its own yet gets its opening from there)."""
         return (isinstance(schedules.get(release), list)
                 and sc.release_milestones(release, cls._usable(schedules))["dev_branch_opens"] is not None)
+
+    @staticmethod
+    def _branch_cut_missing(release, schedules):
+        """A schedule with tasks but no "Main (or Master) Branch Open for X.Y" of its own: the
+        branch-cut sprint cannot be placed, so the release section is left out."""
+        own = schedules.get(release)
+        if not isinstance(own, list) or not own:
+            return False
+        return sc.release_milestones(release, Engine._usable(schedules))["master_branch_open"] is None
 
     @staticmethod
     def _milestones_unreadable(release, schedules):

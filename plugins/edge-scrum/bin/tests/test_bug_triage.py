@@ -663,6 +663,16 @@ class InputChecksTest(unittest.TestCase):
         self.assertEqual(["5.1", "5.2"], br.check_judgement("versions", dict(entry, value="5.1, 5.2"))[0])
         self.assertEqual(["5.1"], br.check_judgement("versions", dict(entry, value=["5.1"]))[0])
 
+    def test_affects_version_is_an_openshift_release_named_as_the_project_names_it(self):
+        # First bug_triage_test run (2026-12-24): USHIFT-7411's "1.36 origin tests" (Kubernetes) was
+        # proposed as Affects Version; Jira refuses the whole update for a version it does not list.
+        entry = {"value": "1.36", "reason": "The 1.36 origin tests are named.", "sure": True}
+        self.assertEqual((None, "The 1.36 origin tests are named.", br.NOT_OCP_VERSION),
+                         br.check_judgement("versions", entry, "USHIFT-7411"))
+        self.assertEqual(["openshift-4.22", "openshift-5.0.z"],
+                         br.check_judgement("versions", dict(entry, value="4.22, 4.22.3, 5.0.z"), "USHIFT-1")[0])
+        self.assertEqual(["4.22.3"], br.check_judgement("versions", dict(entry, value="4.22.3"), "OCPBUGS-1")[0])
+
     def test_a_refused_value_and_an_upper_case_link_stay_out_of_the_comment(self):
         entry = {"value": "See https://x.example/a", "reason": "Read HTTPS://X.EXAMPLE/B first.", "sure": True}
         value, reason, why = br.check_judgement(br.SEVERITY, entry)

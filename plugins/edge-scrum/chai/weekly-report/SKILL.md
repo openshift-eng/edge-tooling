@@ -194,8 +194,8 @@ While `out["status"] == "fetch"` (and for a triage `write` round, section 3b):
    its call by what it names: the issue, person or pull request, or a page's `result_id`). Do not add, skip or
    repeat a call, and make no other call to these tools during the round. A call that fails
    is fine: its error is the result. Each `query_jira` call that found issues answers with a
-   `result_id` holding its whole page: note it next to that request's `id` (for example
-   `r2.1`). Then call `compact(notes="weekly report round <n>",
+   `result_id` holding its whole page (one that found none answers with one too, when
+   ship-help-bot stores it): note it next to that request's `id` (for example `r2.1`). Then call `compact(notes="weekly report round <n>",
    match=out["compact_match"], min_size=1)`: it stores the other results (and a `query_jira`
    answer without a `result_id`) as one object in call order; note its object ID, if it gives
    one. A round with no requests has no calls and no `compact`.
@@ -204,14 +204,19 @@ While `out["status"] == "fetch"` (and for a triage `write` round, section 3b):
    printed. In the code below, `PAGES` maps each `query_jira` request's `id` to the
    `result_id` that call returned, copied from your own calls (leave out a request whose call
    returned no `result_id`, except a call that returned an error: map it to
-   `"failed: <its error>"`). A load is a field value `query_jira` shortened: the
-   sandbox reads it whole from the stored result.
+   `"failed: <its error>"`). `IDS` lists every result ID this `sandbox_exec` loads, exactly as
+   in its `load_result_ids`. A page that names the query it answers (`JQL: …` under its
+   header, or `No issues found for JQL: …`) is filed by that query, even if it is left out of
+   `PAGES` or noted next to the wrong request. A page that names no query is filed by `PAGES`,
+   so keep `PAGES` complete and exact. A load is a field value
+   `query_jira` shortened: the sandbox reads it whole from the stored result.
 
 ```python
 OBJ = "<the compact object ID, or empty if the round had no compact>"
 PAGES = {}  # {"<request id>": "<the result_id its query_jira call returned>", ...}
+IDS = []  # every result ID in this sandbox_exec's load_result_ids
 loaded = {}
-for handle in out["loads"] + list(PAGES.values()):
+for handle in dict.fromkeys(out["loads"] + list(PAGES.values()) + [i for i in IDS if i != OBJ]):
     try:
         loaded[handle] = results.get(handle)
     except Exception as exc:  # a value that cannot be loaded stays shortened
@@ -280,9 +285,11 @@ save(out)
   why. Story Points are an initial estimate that the assignee adjusts, so a bug's text rarely
   shows the fix: estimate from the problem it describes (a test-only fix or a flaky test 1; a
   product bug with clear steps 2; an unknown cause in a complex area 3) and say `"sure": true`.
-  Use `"sure": false` for Story Points only when the text says almost nothing about the problem. Write `"versions"` as a list of the versions the text names. A
-  reason is one short sentence from the bug's text, with no names, mentions or links. Never
-  judge a field that was not asked for. The script checks every value: one outside the allowed
+  Use `"sure": false` for Story Points only when the text says almost nothing about the problem.
+  Write `"versions"` as a list of the OpenShift versions (4.x or 5.x) the text names, never a
+  Kubernetes, RHEL or component version (a "1.36" test is Kubernetes); with none named, say
+  `"sure": false`. A reason is one short sentence from the bug's text, with no names, mentions
+  or links. Never judge a field that was not asked for. The script checks every value: one outside the allowed
   values, without a reason, or not sure, is never written.
 
 - `"status": "write"`: a round, made exactly as section 3 says (calls as `next` says,

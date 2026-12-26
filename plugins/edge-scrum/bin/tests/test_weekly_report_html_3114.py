@@ -216,8 +216,9 @@ class BugsTest(unittest.TestCase):
         self.assertIn('<a href="https://redhat.atlassian.net/browse/OCPBUGS-1?c=1">chai-bot comment</a>', text)
         self.assertNotIn("javascript:", text)
         # Empty lists: one line, no table; a list not read: its reason.
-        self.assertIn("None this week: ON_QA not verified for over 5 days; SNO bugs with nobody from the team assigned.",
-                      text)
+        self.assertIn("No bugs this week left in ON_QA for over 5 days without being verified, or on SNO with nobody "
+                      "from the team assigned.", text)
+        self.assertNotIn("None this week", text)
         self.assertEqual(text.count("<table"), 1)
         self.assertIn("Blocker or Critical with no assignee: not read: the query failed after its retry: 500", text)
         self.assertIn("Left out: SNO list: no component", text)

@@ -104,6 +104,8 @@ _HINT_RE = re.compile(r"^\s*(\.\.\.|…)?\s*More issues match\b", re.I)
 _INVALID_FIELDS_RE = re.compile(r"^Invalid extra_fields entries:\s*(.*?)(?:\.\s+Use\b.*)?\.?$", re.I)
 _UNKNOWN_FIELDS_RE = re.compile(r"^Unknown fields:\s*(.*?)\.?$", re.I)
 _METADATA_RE = re.compile(r"^(Create metadata for\b|Issue types available\b|Requested fields:|\[[^\]]+\]$)", re.I)
+# The query a listing answers, on its own line under the header (ship-help-bot OCPEDGE-3114).
+_QUERY_LINE_RE = re.compile(r"^JQL:\s*(.*?)\s*$")
 _LINKED_LINE_RE = re.compile(
     r"^\s*[-*]\s*(?P<wording>[^:|]+?)\s*:\s*(?P<key>" + KEY_PATTERN + r")\s*"
     r"(?:\((?P<type>[^)]*)\))?\s*(?:\|\s*status\s*:\s*(?P<status>[^|]*?)\s*)?(?:\|.*)?$", re.I)
@@ -607,10 +609,60 @@ def parse_preamble(lines):
         if m:
             unknown_fields.extend(f.strip() for f in m.group(1).split(",") if f.strip())
             continue
-        if _METADATA_RE.match(text):
+        if _METADATA_RE.match(text) or _QUERY_LINE_RE.match(text):
             continue
         other.append(text)
     return rejected, unknown_fields, other
+
+
+def page_query(text):
+    """The query a ``query_jira`` answer names: a listing's ``JQL: <query>`` line under its
+    header (the query as sent, on one line), or a no-match answer's ``No issues found for JQL:
+    <query>``; None when it names none (a listing from before ship-help-bot named it, or not a
+    listing). Only the lines before the first issue are read, so an issue's text never counts."""
+    text = unwrap(text)  # a listing passed on as {"result": "..."} text names its query too
+    if not isinstance(text, str):
+        return None
+    empty = _NO_RESULTS_RE.match(text)
+    if empty:
+        return empty.group(1).strip() or None
+    preamble, _, _ = _split_blocks(text)
+    for line in preamble:
+        m = _QUERY_LINE_RE.match(line.strip())
+        if m and m.group(1):
+            return m.group(1)
+    return None
+
+
+def _query_form(jql):
+    """``jql`` with each run of whitespace outside quoted values as one space, ends trimmed; a
+    quoted value (single or double quotes, backslash escapes) kept exactly."""
+    out, quote, escaped = [], None, False
+    for ch in str(jql or "").strip():
+        if quote:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+            out.append(ch)
+        elif ch.isspace():
+            if out and out[-1] != " ":
+                out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def same_query(a, b):
+    """Whether two JQL texts are the same query as sent: whitespace between the query's words may
+    differ (ship-help-bot puts the query on one line), a quoted value may not
+    (``component = "Team  A"`` is another query than ``component = "Team A"``)."""
+    return _query_form(a) == _query_form(b)
 
 
 def unwrap(text):
@@ -683,7 +735,7 @@ def parse_page(text, error=None, page_size=PAGE_SIZE, jql=None):
                        reason="'No issues found' page without the sent JQL to compare")
         elif wrong:  # no issues because the query's own key < is wrong: not a whole answer
             out.update(status="incomplete", final=False, reason=wrong, query_error=True)
-        elif empty.group(1).strip() != str(jql).strip():
+        elif not same_query(empty.group(1), jql):
             out.update(status="incomplete", final=False,
                        reason="'No issues found' names a different JQL than the query sent")
         return out
