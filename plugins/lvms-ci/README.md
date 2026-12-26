@@ -14,6 +14,16 @@ output is validated in Python against the RCA schema; invalid output is correcte
 resuming the same session with the validation errors (up to 3 retries within
 the stage timeout) and only validated output is saved.
 
+When the report is generated in a Prow job, its header shows an **Open full
+report** link to that run's report artifact, `report-lvm-operator-ci-doctor.html`,
+in the CI artifact browser (gcsweb). Spyglass shows the report inline in a
+sandboxed frame; the link opens the same report as a page of its own in a new
+tab. To keep a local copy, right-click the link and choose **Save Link As**, or
+save the opened page; the saved file opens directly in a browser. Browsers may
+keep the Spyglass sandbox for tabs opened from it, which blocks the report's
+JSON and CSV export there; to export, use the saved copy or paste the link
+address into a new tab. Reports generated outside Prow have no link.
+
 The Claude harness requires Claude Code **2.1.277 or newer** (CI-verified with
 2.1.330). The runner checks the installed version before launching analyzers;
 session initialization events are checked too. Supported versions report

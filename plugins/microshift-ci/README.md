@@ -27,6 +27,16 @@ When a report has hidden jobs, it shows a **Show hidden jobs** checkbox,
 unchecked by default, with its own hidden job count. Checking it lists the
 hidden jobs and the reason for each, and changes no other figure in the report.
 
+When the report is generated in a Prow job, its header shows an **Open full
+report** link to that run's report artifact, `report-microshift-ci-doctor.html`,
+in the CI artifact browser (gcsweb). Spyglass shows the report inline in a
+sandboxed frame; the link opens the same report as a page of its own in a new
+tab. To keep a local copy, right-click the link and choose **Save Link As**, or
+save the opened page; the saved file opens directly in a browser. Browsers may
+keep the Spyglass sandbox for tabs opened from it, which blocks the report's
+JSON and CSV export there; to export, use the saved copy or paste the link
+address into a new tab. Reports generated outside Prow have no link.
+
 The `analyze` stage runs through an AI harness selected with `--harness`:
 `claude` (Claude Code CLI) or `opencode` (OpenCode CLI). `--model`
 names the model in the harness's own format. Both flags are required only when
