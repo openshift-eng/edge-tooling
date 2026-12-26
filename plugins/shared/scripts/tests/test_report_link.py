@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -30,7 +30,8 @@ SPEC = importlib.util.spec_from_file_location("report_link", SCRIPTS / "create-r
 REPORT = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(REPORT)
 HARNESS = Path(__file__).with_name("test_report_filter.js")
-STAMP = datetime(2026, 10, 19, tzinfo=timezone.utc)
+# generate_html reads a naive timestamp as UTC.
+STAMP = datetime(2026, 10, 19)
 
 PROW_KEYS = ("JOB_NAME", "BUILD_ID", "JOB_TYPE", "REPO_OWNER", "REPO_NAME", "PULL_NUMBER")
 BUILD = "1900000000000000001"
