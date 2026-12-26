@@ -42,6 +42,18 @@ COMPONENT_TITLES = {
     "lvm-operator": "LVMS",
 }
 
+# Where Prow publishes each CI Doctor job's report: the gcsweb view of the public
+# results bucket, the ci-operator test and the step that produced the report. These
+# mirror GCS_BUCKET and DOCTOR_JOB_NAMES in run-doctor.py and the report URLs of the
+# doctor jobs' post steps in openshift/release.
+GCSWEB_BUCKET_BASE = "https://gcs.ci.openshift.org/gcs/test-platform-results-public"
+COMPONENT_DOCTOR_TESTS = {
+    "microshift": "microshift-ci-doctor",
+    "lvm-operator": "lvms-ci-doctor",
+}
+# Prow job, organization and repository names as they appear in artifact paths.
+PROW_PATH_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
 JIRA_BASE = "https://issues.redhat.com"
 
 # Per-component settings for the "Create Bug in JIRA" button shown next to
@@ -150,6 +162,9 @@ CSS = """\
         .recent-filter input[aria-invalid="true"] { border-color: var(--error); }
         .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
         .timestamp { color: var(--muted); font-size: 0.9em; }
+        .report-link { margin: 0 0 10px 0; color: var(--muted); font-size: 0.9em; }
+        .report-link:empty { display: none; }
+        .report-link a { font-weight: 600; }
         a { color: var(--link); }
         .tab-bar { display: flex; gap: 0; margin: 20px 0 0 0; border-bottom: 2px solid var(--border); }
         .tab-btn { padding: 12px 24px; border: none; background: transparent; font-size: 1em; font-weight: 600;
@@ -1700,6 +1715,15 @@ reportTimestamp.textContent = 'Generated: ' + D.timestamp + ' UTC | edge-tooling
 var commitSpan = h('span', '', D.commit_version);
 commitSpan.title = D.commit_subject + ' (' + D.commit_date + ')';
 reportTimestamp.appendChild(commitSpan);
+// Reports built in Prow link to their own run's HTML artifact, so the copy shown inline
+// in Spyglass can be opened as a page of its own or saved.
+if (typeof D.report_url === 'string' && D.report_url.indexOf('https://') === 0) {
+    var reportLink = document.getElementById('report-link');
+    reportLink.appendChild(setAttr(makeLink(D.report_url, 'Open full report', '', '_blank'),
+        {rel: 'noopener', title: D.report_url}));
+    reportLink.appendChild(h('span', '', ' \\u2014 this run\\u2019s HTML report artifact, in a new tab. ' +
+        'To keep a local copy, right-click the link and choose Save Link As.'));
+}
 renderDiagnostics(document.getElementById('diagnostics-slot'));
 renderOverview(document.getElementById('overview-slot'));
 renderPeriodics(document.getElementById('tab-periodics'));
@@ -2627,7 +2651,47 @@ def _read_commit_info():
     return info
 
 
-def generate_html(component_title, releases_data, all_bug_candidates, pr_data, pr_status, timestamp, pr_error=None, bugs_tab_data=None, images_tab_data=None, index_data=None, jira_cfg=None, status_data=None, diagnostics_text=None, bug_decisions=None, commit_version="unknown", commit_subject="", commit_date="", hidden_data=None):
+def report_filename(component):
+    """Name of the HTML report file written to the work directory."""
+    return f"report-{component}-ci-doctor.html"
+
+
+def _is_ascii_number(value):
+    return value.isascii() and value.isdigit()
+
+
+def full_report_url(component, env=None):
+    """Return the gcsweb URL of this Prow run's HTML report artifact, or None.
+
+    Prow sets JOB_NAME, BUILD_ID and JOB_TYPE in the doctor step, plus REPO_OWNER,
+    REPO_NAME and PULL_NUMBER for presubmits such as rehearsals of the periodic
+    job. The doctor step copies the report to its artifact directory, which Prow
+    uploads to the run's directory in the results bucket.
+
+    Outside Prow, or when a value is missing or not a plain path name, there is no
+    run artifact to link to.
+    """
+    env = os.environ if env is None else env
+    test = COMPONENT_DOCTOR_TESTS.get(component)
+    job = env.get("JOB_NAME", "")
+    build = env.get("BUILD_ID", "")
+    if not test or not PROW_PATH_NAME.fullmatch(job) or not _is_ascii_number(build):
+        return None
+    if env.get("JOB_TYPE") == "presubmit":
+        owner = env.get("REPO_OWNER", "")
+        repo = env.get("REPO_NAME", "")
+        pull = env.get("PULL_NUMBER", "")
+        if not (PROW_PATH_NAME.fullmatch(owner) and PROW_PATH_NAME.fullmatch(repo)
+                and _is_ascii_number(pull)):
+            return None
+        run_path = f"pr-logs/pull/{owner}_{repo}/{pull}/{job}/{build}"
+    else:
+        run_path = f"logs/{job}/{build}"
+    return (f"{GCSWEB_BUCKET_BASE}/{run_path}/artifacts/{test}/"
+            f"openshift-edge-tooling-{test}/artifacts/{report_filename(component)}")
+
+
+def generate_html(component_title, releases_data, all_bug_candidates, pr_data, pr_status, timestamp, pr_error=None, bugs_tab_data=None, images_tab_data=None, index_data=None, jira_cfg=None, status_data=None, diagnostics_text=None, bug_decisions=None, commit_version="unknown", commit_subject="", commit_date="", hidden_data=None, report_url=None):
     # The report states its generation time in UTC, and the Last N hours filter counts back
     # from that instant (generated_at). A naive timestamp is already UTC.
     generated = (timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
@@ -2690,6 +2754,7 @@ def generate_html(component_title, releases_data, all_bug_candidates, pr_data, p
         "status_data": status_data,
         "hidden_data": hidden_data or {},
         "diagnostics_text": diagnostics_text,
+        "report_url": report_url,
         "has_chartjs": bool(_CHARTJS_SRC),
     }
     report_json_str = json.dumps(report_data, default=str, separators=(",", ":"), allow_nan=False)
@@ -2725,6 +2790,7 @@ def generate_html(component_title, releases_data, all_bug_candidates, pr_data, p
     </div>
     <h1 id="report-title"></h1>
     <p class="timestamp" id="report-timestamp"></p>
+    <p class="report-link" id="report-link"></p>
     <div id="diagnostics-slot"></div>
     <div id="overview-slot" class="overview-grid"></div>
 
@@ -3006,9 +3072,11 @@ def main():
     # Generate HTML
     timestamp = datetime.now(timezone.utc)
     commit_info = _read_commit_info()
-    html_content = generate_html(component_title, releases_data, all_bug_candidates, pr_data, pr_status, timestamp, pr_error, bugs_tab_data, images_tab_data, index_data, COMPONENT_JIRA_CREATE.get(component), status_data=status_data, diagnostics_text=diagnostics_text, bug_decisions=bug_decisions, commit_version=commit_info["sha"], commit_subject=commit_info["subject"], commit_date=commit_info["date"], hidden_data=hidden_data)
+    report_url = full_report_url(component)
+    print(f"Full report link: {report_url or 'omitted (no valid Prow job metadata)'}", file=sys.stderr)
+    html_content = generate_html(component_title, releases_data, all_bug_candidates, pr_data, pr_status, timestamp, pr_error, bugs_tab_data, images_tab_data, index_data, COMPONENT_JIRA_CREATE.get(component), status_data=status_data, diagnostics_text=diagnostics_text, bug_decisions=bug_decisions, commit_version=commit_info["sha"], commit_subject=commit_info["subject"], commit_date=commit_info["date"], hidden_data=hidden_data, report_url=report_url)
 
-    output_path = os.path.join(workdir, f"report-{component}-ci-doctor.html")
+    output_path = os.path.join(workdir, report_filename(component))
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(html_content)
 

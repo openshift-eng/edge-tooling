@@ -194,12 +194,13 @@ function skeleton(tag, id, cls, parent = body) {
     return element;
 }
 const container = skeleton('div', 'container', 'container');
-['report-title', 'report-timestamp', 'diagnostics-slot', 'overview-slot', 'loading', 'filter-count', 'report-filter', 'report-filter-error', 'export-json', 'export-csv'].forEach(id => skeleton('div', id, '', container));
+['report-title', 'report-timestamp', 'report-link', 'diagnostics-slot', 'overview-slot', 'loading', 'filter-count', 'report-filter', 'report-filter-error', 'export-json', 'export-csv'].forEach(id => skeleton('div', id, '', container));
 const reportHTML = fs.readFileSync(process.argv[5], 'utf8');
 const jobsTableTests = process.argv[6] === '--jobs-table-tests' ? require('./test_report_jobs_table.js')(data, reportHTML, process.argv[7]) : null;
 const recentTests = process.argv[6] === '--recent-tests' ? require('./test_report_recent.js')(data, reportHTML) : null;
 const hiddenJobsTests = process.argv[6] === '--hidden-jobs-tests' ? require('./test_report_hidden_jobs.js')(data, reportHTML, process.argv[7]) : null;
 const imagesTests = process.argv[6] === '--images-tests' ? require('./test_report_images.js')(data, reportHTML) : null;
+const reportLinkTests = process.argv[6] === '--report-link-tests' ? require('./test_report_link.js')(data, reportHTML, process.argv[7]) : null;
 assert(!reportHTML.includes('id="filter-regex"'));
 assert.equal(document.getElementById('filter-regex'), null);
 ['periodics', 'pull-requests', 'bugs', 'images'].forEach((tab, index) => {
@@ -280,6 +281,10 @@ if (hiddenJobsTests) {
 }
 if (imagesTests) {
     await imagesTests({document, reportTest});
+    return;
+}
+if (reportLinkTests) {
+    await reportLinkTests({document, reportTest});
     return;
 }
 assert(document.querySelector('#tab-periodics .issues-table'));
