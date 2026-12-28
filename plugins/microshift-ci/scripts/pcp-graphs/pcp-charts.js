@@ -121,15 +121,20 @@ var pcpCharts = (function() {
     function memOpts(yMax) {
         var opts = lineOpts('GB', yMax);
         opts.scales.y.stacked = true;
+        // Chart.js lists legend/tooltip items in stacking order; keep Total, Cached, Used (top to bottom).
+        var byDatasetIndexDesc = function(a, b) { return b.datasetIndex - a.datasetIndex; };
+        opts.plugins.legend.labels.sort = byDatasetIndexDesc;
+        opts.plugins.tooltip.itemSort = byDatasetIndexDesc;
         return opts;
     }
 
     function renderMem(grid, d) {
         d = Object.assign({}, d, {used_gb: samples(d.used_gb), cached_gb: samples(d.cached_gb), total_gb: samples(d.total_gb || [])});
         var c = makeCard(grid, 'Memory Usage');
+        // Chart.js stacks by ascending order: Used (1) is the base, Cached (2) sits on it; Total (0) is separate and drawn on top.
         var ds = [
-            { label: 'Used', data: d.used_gb, borderColor: '#ef4444', backgroundColor: 'rgba(239,68,68,0.4)', fill: 'origin', pointRadius: 0, borderWidth: 1.5, tension: 0.2, stack: 'mem', order: 2 },
-            { label: 'Cached', data: d.cached_gb, borderColor: '#f59e0b', backgroundColor: 'rgba(245,158,11,0.4)', fill: '-1', pointRadius: 0, borderWidth: 1.5, tension: 0.2, stack: 'mem', order: 1 }
+            { label: 'Used', data: d.used_gb, borderColor: '#ef4444', backgroundColor: 'rgba(239,68,68,0.4)', fill: 'origin', pointRadius: 0, borderWidth: 1.5, tension: 0.2, stack: 'mem', order: 1 },
+            { label: 'Cached', data: d.cached_gb, borderColor: '#f59e0b', backgroundColor: 'rgba(245,158,11,0.4)', fill: '-1', pointRadius: 0, borderWidth: 1.5, tension: 0.2, stack: 'mem', order: 2 }
         ];
         if (d.total_gb && d.total_gb.length) {
             ds.push({ label: 'Total', data: d.total_gb, borderColor: '#333', backgroundColor: 'transparent', fill: false, pointRadius: 0, borderWidth: 1.5, borderDash: [5, 3], tension: 0, order: 0 });
