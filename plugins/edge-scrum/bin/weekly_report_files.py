@@ -2087,7 +2087,7 @@ class Engine:
         views = [sec["view"] for sec in computed if sec.get("view")]
         page = html_report.render(report, sprint, computed, gaps, self.issue_index, self.today,
                                   features=views or None, bugs=bugs)
-        return {"status": "report", "text": weekly_post(report), "html": page}
+        return {"status": "report", "text": weekly_post(report, self.today), "html": page}
 
     def bug_section(self, fetched, reads, ws_call):
         """The Bugs section (``_bug_rules.weekly_bug_lists``) from this run's bug queries and reads.
@@ -2175,13 +2175,23 @@ def report_owners(sprint, computed, gaps, scrum_master=None):
 THREAD_DETAILS, THREAD_BREAK = "---THREAD_DETAILS---", "---THREAD_BREAK---"
 
 
-def weekly_post(report):
+FRIDAY_HEADS_UP = ("Fix your items before Monday: this report is sent again Monday morning and shown at the "
+                   "OpenShift Edge CI and Release Sync meeting.")
+
+
+def weekly_post(report, today=None):
     """What the weekly report posts in Slack: the top post (sprint health and each release in
     progress), and in its thread the bug lines (counts and who acts) and the CC line naming
-    everyone with items. Each section's detail is in the HTML report attached after it."""
+    everyone with items. Each section's detail is in the HTML report attached after it.
+    On a Friday the same report is a heads-up before Monday's re-send: a siren title and the
+    :data:`FRIDAY_HEADS_UP` line under it, everything else unchanged."""
     status = [line for line in report.get("status_lines") or [] if line]
-    return thread_marked(report["top_post_text"], (["\n".join(status)] if status else [])
-                         + list(report.get("cc") or []))
+    top = report["top_post_text"]
+    if today is not None and dt.date.fromisoformat(str(today)[:10]).weekday() == 4:
+        first, _, rest = top.partition("\n")
+        first = "🚨 " + first.replace("*Edge weekly health", "*Friday heads-up · Edge weekly health", 1)
+        top = "\n".join(filter(None, (first, FRIDAY_HEADS_UP, rest)))
+    return thread_marked(top, (["\n".join(status)] if status else []) + list(report.get("cc") or []))
 
 
 def thread_marked(top_post, replies):
@@ -2695,8 +2705,15 @@ class CheckinEngine(Engine):
         # The top post: one line per section with tickets, the noun first, then what to do.
         def n_of(n, one, many):
             return one if n == 1 else many
-        top = [f":spiral_calendar_pad: *{this} {ends}: please update your Jira tickets before {then} planning*", "",
-               "chai-bot changed nothing in Jira; each owner makes the changes.", ""]
+        # Posted twice: on planning day, before the meeting (a siren: it is sent again when the
+        # sprint ends), and the morning the sprint ends, before it closes (planning is past by then).
+        end = dt.date.fromisoformat(str(sprint["end"])[:10])
+        if end > dt.date.fromisoformat(str(self.today)[:10]):
+            top = [f"🚨 *{this} {ends}: update your Jira tickets before {then} planning*",
+                   f"This check-in is sent again {_WEEKDAYS[end.weekday()]} morning, before the sprint ends.", ""]
+        else:
+            top = [f":spiral_calendar_pad: *{this} {ends}: please update your Jira tickets before it closes*", ""]
+        top += ["chai-bot changed nothing in Jira; each owner makes the changes.", ""]
         n = len(looks_done)
         if n:
             top.append(":white_check_mark: " + n_of(
@@ -2788,9 +2805,11 @@ class CheckinEngine(Engine):
                   "no story points": unpointed}
         page = html_report.render_checkin(
             title=f"{this} check-in",
-            lead=[f"{this} {ends}{'' if ' on ' in ends else ' (' + str(sprint['end'])[:10] + ')'}. Before {then} planning, each owner updates their tickets in "
-                  "Jira: chai-bot changed nothing.",
-                  f"Once per sprint, on the weekday before planning, chai-bot lists the open {this} tickets that need their owner. "
+            lead=[f"{this} {ends}{'' if ' on ' in ends else ' (' + str(sprint['end'])[:10] + ')'}. "
+                  + (f"Before {then} planning, each owner" if end > dt.date.fromisoformat(str(self.today)[:10])
+                     else "Before it closes, each owner") + " updates their tickets in Jira: chai-bot changed nothing.",
+                  f"Twice per sprint, on planning day and on the day the sprint ends, chai-bot lists the open {this} "
+                  "tickets that need their owner. "
                   "A ticket can be in two sections; each person is counted once."],
             sections=[s for s in sections if s["rows"]], today=self.today, search=JIRA_SEARCH)
         return {"status": "checkin", "sprint": {"id": sprint["id"], "name": sprint["name"]},

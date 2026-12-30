@@ -309,7 +309,8 @@ save(out)
 - `"status": "report"` (weekly): `out["text"]` is the whole Slack post: the top post (the
   sprint health line and one line per release in progress), then `---THREAD_DETAILS---` and
   its thread replies: the bug lines (when there are any), then the CC line naming everyone with items (their mentions already in it). Each
-  section's detail (Sprint, Features, Bugs) is in the HTML report. Post it **exactly as returned**: no edits, no
+  section's detail (Sprint, Features, Bugs) is in the HTML report. On a Friday the top post
+  is a heads-up before Monday's re-send (a siren title and one line under it). Post it **exactly as returned**: no edits, no
   reformatting, nothing added or left out. In a scheduled run, register it as the one
   response element and call `send_response(mode="report", result_ids=[])`; in a DM, reply
   with it. Read it from the step's stored result with `result_head`. The printed line's `html`
@@ -326,7 +327,7 @@ save(out)
   suggestions for the next sprint as a column next to each ticket). It also has `sprint`,
   `next_sprint`, `counts` and `empty` (true when no ticket needs its owner). It offers no
   buttons and changes nothing in Jira. Follow the `sprint_end_checkin` task's instructions for
-  the day check (the weekday before planning), the record and posting; post the text exactly
+  the day check (planning day, and the day the sprint ends), the record and posting; post the text exactly
   as returned and attach the page as they say.
 - `"status": "report"` (triage): `out["text"]` is the triage post: the top post, then
   `---THREAD_DETAILS---` and one reply per bug and per list (the test task: what it would set

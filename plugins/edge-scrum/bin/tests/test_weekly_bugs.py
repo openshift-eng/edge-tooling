@@ -434,3 +434,17 @@ class ReviewFixesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FridayHeadsUpTest(unittest.TestCase):
+    REPORT = {"top_post_text": "🟡 *Edge weekly health · Sprint 299, day 5 of 15*\nsprint line\n3 people have items",
+              "cc": ["CC: x"]}
+
+    def test_friday_adds_the_siren_title_and_the_monday_line(self):
+        top = wr.weekly_post(self.REPORT, "2027-01-08").split("\n" + wr.THREAD_DETAILS)[0]
+        self.assertEqual(["🚨 🟡 *Friday heads-up · Edge weekly health · Sprint 299, day 5 of 15*", wr.FRIDAY_HEADS_UP,
+                          "sprint line", "3 people have items"], top.splitlines())
+
+    def test_monday_is_unchanged(self):
+        self.assertEqual(wr.weekly_post(self.REPORT), wr.weekly_post(self.REPORT, "2027-01-11"))
+
