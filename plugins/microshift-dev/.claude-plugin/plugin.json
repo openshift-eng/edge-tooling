@@ -1,7 +1,7 @@
 {
   "name": "microshift-dev",
-  "description": "Microshift dev tools collection",
-  "version": "1.0.0",
+  "description": "MicroShift development tools \u2014 test generation pipeline (target-agnostic, profile-driven) and more",
+  "version": "1.1.0",
   "author": {
     "name": "eslutsky"
   },
