@@ -71,6 +71,18 @@ class WeeklyBugListsTest(unittest.TestCase):
         cut = comment_text("OCPBUGS-1", "2026-12-14", body.split("Left empty")[0], whole=False)
         self.assertIsNone(br.newest_record(cut))  # quoted closing line, then cut off: not read
 
+    def test_chai_bots_footer_after_the_last_line_is_still_read(self):
+        # The real comment on OCPBUGS-99984 (2026-12-28): Chai Bot's footer follows the last line.
+        footer = ("\n\n----\n\n_AI-generated. Review for accuracy._\n\n"
+                  "Requested from Slack via Chai Bot (openshift_edge_internal)")
+        text = comment_text("OCPBUGS-1", "2026-12-14", f"{TRIAGED_BODY}\n{br.COMMENT_TAIL}{footer}", whole=False)
+        rec = br.newest_record(text)
+        self.assertEqual(("501", "2026-12-14", ["versions"]), (rec["id"], rec["date"], [f for f, _ in rec["left"]]))
+        got = br.weekly_bug_lists(fetched(bugs_week=[bug("OCPBUGS-1")]), {"OCPBUGS-1": text},
+                                  ROSTER_NAMES, LEADS, TODAY, BROWSE)
+        self.assertEqual(["OCPBUGS-1"], [i["key"] for i in lists_of(got)["triaged"]["items"]])
+        self.assertFalse([ln for ln in got["left_out"] if "could not be read" in ln])
+
     def test_two_node_with_arbiter_suggests_only_arbiter(self):
         got = lists_of(self.run_lists(bugs_maybe_ours=[bug("OCPBUGS-6", components="Etcd",
                                                            summary="Two Node with Arbiter fails to recover")]))
@@ -422,3 +434,17 @@ class ReviewFixesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FridayHeadsUpTest(unittest.TestCase):
+    REPORT = {"top_post_text": "🟡 *Edge weekly health · Sprint 299, day 5 of 15*\nsprint line\n3 people have items",
+              "cc": ["CC: x"]}
+
+    def test_friday_adds_the_siren_title_and_the_monday_line(self):
+        top = wr.weekly_post(self.REPORT, "2027-01-08").split("\n" + wr.THREAD_DETAILS)[0]
+        self.assertEqual(["🚨 🟡 *Friday heads-up · Edge weekly health · Sprint 299, day 5 of 15*", wr.FRIDAY_HEADS_UP,
+                          "sprint line", "3 people have items"], top.splitlines())
+
+    def test_monday_is_unchanged(self):
+        self.assertEqual(wr.weekly_post(self.REPORT), wr.weekly_post(self.REPORT, "2027-01-11"))
+

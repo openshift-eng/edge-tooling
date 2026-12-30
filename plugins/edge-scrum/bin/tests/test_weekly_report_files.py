@@ -211,7 +211,7 @@ def run_script(today, active, change=None, max_rounds=40, legacy=False, drop_fie
         ref = Recording(w, today, ch.Sandbox(ref_dir))
         report = ref(active)
         expected = ({"status": "incomplete", "text": ref.status} if report is None
-                    else {"status": "report", "text": wr.weekly_post(report)})
+                    else {"status": "report", "text": wr.weekly_post(report, today)})
         w2 = ch.world(active)
         if change:
             change(w2)
@@ -1079,6 +1079,17 @@ class CheckinTest(unittest.TestCase):
         self.out, self.rounds = run_checkin(checkin_world())
         self.sections = checkin_sections(self.out)
 
+    def test_planning_day_is_a_heads_up_and_the_last_day_is_plain(self):
+        # Planning day (Friday 2026-11-27): a siren, sent again the Monday the sprint ends.
+        friday, _ = run_checkin(checkin_world(), today="2026-11-27")
+        self.assertEqual(["🚨 *Sprint 297 ends on Monday, Nov 30: update your Jira tickets before Sprint 298 planning*",
+                          "This check-in is sent again Monday morning, before the sprint ends.", "",
+                          "chai-bot changed nothing in Jira; each owner makes the changes."],
+                         friday["text"].splitlines()[:4])
+        self.assertIn("Before Sprint 298 planning, each owner", friday["html"])
+        self.assertTrue(self.out["text"].startswith(":spiral_calendar_pad: *Sprint 297 ends today: "))
+        self.assertIn("Before it closes, each owner", self.out["html"])
+
     def test_status_and_sprint(self):
         self.assertEqual("checkin", self.out["status"], self.out.get("text"))
         self.assertEqual({"id": "86357", "name": "OpenShift Edge Sprint 297"}, self.out["sprint"])
@@ -1098,7 +1109,7 @@ class CheckinTest(unittest.TestCase):
     def test_the_top_post_names_the_tickets_and_what_to_do(self):
         top, cc = self.out["text"].split("\n" + wr.THREAD_DETAILS + "\n")
         self.assertEqual(
-            ":spiral_calendar_pad: *Sprint 297 ends today: please update your Jira tickets before Sprint 298 planning*\n\n"
+            ":spiral_calendar_pad: *Sprint 297 ends today: please update your Jira tickets before it closes*\n\n"
             "chai-bot changed nothing in Jira; each owner makes the changes.\n\n"
             ":white_check_mark: *1 ticket looks finished* (pull requests merged, sub-tasks done): close it if it's done\n"
             ":double_vertical_bar: *1 ticket was never started*: it moves to Sprint 298; if it won't be done there, "
@@ -1191,11 +1202,11 @@ class CheckinTest(unittest.TestCase):
                 "assignee": {"display_name": "Morgan Manager"}}
         out = engine.render({"id": "1", "name": "Sprint 298", "end": dt.date(2026, 12, 21)}, "Sprint 299", [mine],
                             [], {}, [], [], [], [], [], [], [], {}, ("", ""))
-        self.assertTrue(out["text"].startswith(":spiral_calendar_pad: *Sprint 298 ends on Monday, Dec 21: please "
-                                               "update your Jira tickets before Sprint 299 planning*"))
+        self.assertTrue(out["text"].startswith("🚨 *Sprint 298 ends on Monday, Dec 21: update your Jira tickets "
+                                               "before Sprint 299 planning*"))
         self.assertIn("Sprint 298 ends on Monday, Dec 21. Before Sprint 299 planning", out["html"])
         self.assertNotIn("2026-12-21)", out["html"])
-        self.assertIn("on the weekday before planning", out["html"])
+        self.assertIn("on planning day and on the day the sprint ends", out["html"])
 
     def test_sprint_names_are_shortened_only_when_they_end_with_a_sprint_number(self):
         self.assertEqual("Sprint 298", wr.sprint_short("OpenShift Edge Sprint 298"))

@@ -600,8 +600,11 @@ def newest_record(text):
         if not body.lstrip().startswith(COMMENT_HEAD):
             continue
         lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
-        if not lines or lines[-1] != COMMENT_TAIL:  # cut off before its last line: what it left is not known
+        if COMMENT_TAIL not in lines:  # cut off before its last line: what it left is not known
             return None
+        # Chai Bot adds its own footer after the last line ("----", "AI-generated. Review for
+        # accuracy.", "Requested from Slack via Chai Bot (...)"): not part of the record.
+        lines = lines[:len(lines) - lines[::-1].index(COMMENT_TAIL)]
         left = []
         if LEFT_HEADING in lines:  # the heading on its own line, never a reason quoting it
             for ln in lines[lines.index(LEFT_HEADING) + 1:]:
