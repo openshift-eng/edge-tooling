@@ -16,7 +16,15 @@ import os
 import re
 import glob as glob_mod
 from datetime import datetime, timezone
+from pathlib import Path
 from filter_images import tag_matches_release
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from flake_hunter.doctor_report import load_presubmit_flakes  # noqa: E402
+
+_FLAKES_ASSETS = Path(__file__).resolve().parent / "flake_hunter"
+_FLAKES_JS = (_FLAKES_ASSETS / "doctor_report.js").read_text(encoding="utf-8")
+_FLAKES_CSS = (_FLAKES_ASSETS / "doctor_report.css").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -1693,6 +1701,8 @@ document.addEventListener('click', function(e) {
     }
 });
 
+// PRESUBMIT_FLAKES_RENDERER
+
 // === Render everything ===
 document.getElementById('report-title').textContent = D.component_title + ' CI Doctor Report';
 var reportTimestamp = document.getElementById('report-timestamp');
@@ -1706,6 +1716,7 @@ renderPeriodics(document.getElementById('tab-periodics'));
 renderPRs(document.getElementById('tab-pull-requests'));
 renderBugs(document.getElementById('tab-bugs'));
 renderImages(document.getElementById('tab-images'));
+var flakesTab = renderPresubmitFlakes(document.getElementById('tab-presubmit-flakes'), D.presubmit_flakes);
 
 // Show container, hide loading
 document.getElementById('loading').style.display = 'none';
@@ -1835,6 +1846,11 @@ function regexTexts() {
     Object.keys(D.status_data || {}).forEach(function(version) {
         (D.status_data[version] || []).forEach(function(job) { texts.add(job.job || ''); });
     });
+    ((D.presubmit_flakes || {}).findings || []).forEach(function(finding) {
+        finding.evidence.forEach(function(item) {
+            flakesSearchFields(finding, item).forEach(function(text) { texts.add(text); });
+        });
+    });
     return Array.from(texts);
 }
 function filterError(message) {
@@ -1926,6 +1942,11 @@ function renderAppliedFilter() {
     });
     var active = document.querySelector('.tab-content.active');
     countEl.textContent = '';
+    if (flakesTab) flakesTab.refresh(appliedFilter);
+    input.setAttribute('placeholder', active && active.id === 'tab-presubmit-flakes'
+        ? 'Filter… (regex: test, scenario, PR, job, failure message)'
+        : 'Filter… (regex: title, root cause, causal chain, job name)');
+    if (active && active.id === 'tab-presubmit-flakes') return;
     if (!active || ['tab-periodics', 'tab-pull-requests'].indexOf(active.id) === -1) return;
     function counter(selector, label) {
         var rows = Array.from(active.querySelectorAll(selector)).filter(function(row) { return row.reportEligible; });
@@ -1982,7 +2003,18 @@ function renderAppliedFilter() {
         }
         return rows;
     }
+    function exportingFlakes() {
+        var active = document.querySelector('.tab-content.active');
+        return flakesTab && active && active.id === 'tab-presubmit-flakes';
+    }
     document.getElementById('export-json').addEventListener('click', function() {
+        if (exportingFlakes()) {
+            var flakes = D.presubmit_flakes || {};
+            download(JSON.stringify({component: flakes.component, window: flakes.window,
+                scan_status: flakes.scan_status, evidence_status: flakes.evidence_status,
+                findings: flakesTab.exportFindings()}, null, 2), 'presubmit-flakes.json', 'application/json');
+            return;
+        }
         var q = appliedFilter.query;
         var data = q ? {filter: q, filter_mode: 'regex', issues: collectIssues(), exported: new Date().toISOString()} : D;
         var json = JSON.stringify(data, null, 2);
@@ -1990,6 +2022,36 @@ function renderAppliedFilter() {
         download(json, name, 'application/json');
     });
     document.getElementById('export-csv').addEventListener('click', function() {
+        if (exportingFlakes()) {
+            var columns = ['category', 'group', 'name', 'scenario', 'test_case', 'reason', 'failure_type',
+                'pr', 'branch', 'architecture', 'job', 'detail', 'pr_url', 'prow_url', 'artifact_url'];
+            var csv = [columns.join(',')];
+            flakesTab.exportFindings().forEach(function(finding) {
+                finding.evidence.forEach(function(item) {
+                    var type = flakeFailureType([item]);
+                    var row = Object.assign({}, item, {
+                        failure_type: flakeFailureLabels[type] || '',
+                        scenario: Array.from(new Set(item.observations.map(function(obs) {
+                            return obs.scenario;
+                        }).filter(Boolean))).join(' | ') || finding.scenario,
+                        detail: item.observations.map(function(obs) {
+                            var label = type === 'mixed' ? flakeFailureLabels[obs.failure_type] + ': ' : '';
+                            return label + obs.detail;
+                        }).filter(Boolean).join(' | '),
+                        artifact_url: Array.from(new Set(item.observations.map(function(obs) {
+                            return obs.artifact_url;
+                        }).filter(Boolean))).join(' | ')
+                    });
+                    csv.push(columns.map(function(col) {
+                        var value = String(row[col] ?? finding[col] ?? '');
+                        if (/^[\\s]*[=+@-]|^[\\t\\r\\n]/.test(value)) value = "'" + value;
+                        return '"' + value.replace(/"/g, '""') + '"';
+                    }).join(','));
+                });
+            });
+            download(csv.join('\\n'), 'presubmit-flakes.csv', 'text/csv');
+            return;
+        }
         var rows = collectIssues();
         if (!rows.length) { alert('No issues to export.'); return; }
         var cols = ['source','release','issue_number','title','severity','failure_type','root_cause','confidence','affected_job_count','first_seen','last_seen','bug_match_count'];
@@ -2008,6 +2070,7 @@ function renderAppliedFilter() {
     document.querySelector('.container').style.display = 'none';
 }
 })();"""
+JS = JS.replace("// PRESUBMIT_FLAKES_RENDERER", _FLAKES_JS)
 
 
 # ---------------------------------------------------------------------------
@@ -2627,7 +2690,7 @@ def _read_commit_info():
     return info
 
 
-def generate_html(component_title, releases_data, all_bug_candidates, pr_data, pr_status, timestamp, pr_error=None, bugs_tab_data=None, images_tab_data=None, index_data=None, jira_cfg=None, status_data=None, diagnostics_text=None, bug_decisions=None, commit_version="unknown", commit_subject="", commit_date="", hidden_data=None):
+def generate_html(component_title, releases_data, all_bug_candidates, pr_data, pr_status, timestamp, pr_error=None, bugs_tab_data=None, images_tab_data=None, index_data=None, jira_cfg=None, status_data=None, diagnostics_text=None, bug_decisions=None, commit_version="unknown", commit_subject="", commit_date="", hidden_data=None, presubmit_flakes=None):
     # The report states its generation time in UTC, and the Last N hours filter counts back
     # from that instant (generated_at). A naive timestamp is already UTC.
     generated = (timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
@@ -2689,6 +2752,7 @@ def generate_html(component_title, releases_data, all_bug_candidates, pr_data, p
         "jira_cfg": jira_cfg,
         "status_data": status_data,
         "hidden_data": hidden_data or {},
+        "presubmit_flakes": presubmit_flakes,
         "diagnostics_text": diagnostics_text,
         "has_chartjs": bool(_CHARTJS_SRC),
     }
@@ -2705,6 +2769,7 @@ def generate_html(component_title, releases_data, all_bug_candidates, pr_data, p
     <title>{component_title} CI Doctor Report - {date_str}</title>
     <style>
 {CSS}
+{_FLAKES_CSS}
     </style>
     <script>{THEME_JS}</script>
     <script>window.REPORT_DATA = {safe_report_json};</script>
@@ -2731,6 +2796,7 @@ def generate_html(component_title, releases_data, all_bug_candidates, pr_data, p
     <div class="tab-bar">
         <button class="tab-btn active" data-tab="periodics">Periodics</button>
         <button class="tab-btn" data-tab="pull-requests">Pull Requests</button>
+        <button class="tab-btn" data-tab="presubmit-flakes">Presubmit Flakes</button>
         <button class="tab-btn" data-tab="bugs">Bugs</button>
         <button class="tab-btn" data-tab="images">Image Health</button>
     </div>
@@ -2746,6 +2812,7 @@ def generate_html(component_title, releases_data, all_bug_candidates, pr_data, p
 
     <div id="tab-periodics" class="tab-content active"></div>
     <div id="tab-pull-requests" class="tab-content"></div>
+    <div id="tab-presubmit-flakes" class="tab-content"></div>
     <div id="tab-bugs" class="tab-content"></div>
     <div id="tab-images" class="tab-content"></div>
 
@@ -3006,7 +3073,7 @@ def main():
     # Generate HTML
     timestamp = datetime.now(timezone.utc)
     commit_info = _read_commit_info()
-    html_content = generate_html(component_title, releases_data, all_bug_candidates, pr_data, pr_status, timestamp, pr_error, bugs_tab_data, images_tab_data, index_data, COMPONENT_JIRA_CREATE.get(component), status_data=status_data, diagnostics_text=diagnostics_text, bug_decisions=bug_decisions, commit_version=commit_info["sha"], commit_subject=commit_info["subject"], commit_date=commit_info["date"], hidden_data=hidden_data)
+    html_content = generate_html(component_title, releases_data, all_bug_candidates, pr_data, pr_status, timestamp, pr_error, bugs_tab_data, images_tab_data, index_data, COMPONENT_JIRA_CREATE.get(component), status_data=status_data, diagnostics_text=diagnostics_text, bug_decisions=bug_decisions, commit_version=commit_info["sha"], commit_subject=commit_info["subject"], commit_date=commit_info["date"], hidden_data=hidden_data, presubmit_flakes=load_presubmit_flakes(workdir, component))
 
     output_path = os.path.join(workdir, f"report-{component}-ci-doctor.html")
     with open(output_path, "w", encoding="utf-8") as f:

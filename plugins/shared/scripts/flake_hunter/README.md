@@ -111,3 +111,32 @@ full coverage.
 Architecture refers to the intended test target, not the Prow runner.
 Known AWS test variants without an ARM suffix use the `amd64` default;
 unknown targets, such as build-only jobs, appear as **Not recorded**.
+
+## CI Doctor integration
+
+The **Presubmit Flakes** tab is available in both Doctor HTML reports. Its
+**Presubmit Summary** uses compact, always-visible tiles; findings sections
+and evidence rows are collapsed by default. The tab shows evidence-backed
+flake candidates only; complete failure history remains in JSON. It does not
+affect the health verdict.
+Test Failures groups MicroShift by scenario family and LVMS by functional
+area. Open a group to see its tests, then open a test for the original
+scenario, failure message, and links to the pass or job override evidence.
+CI Failures groups phase wrappers and linked
+downstream errors under the more specific failure when the artifacts support
+that relationship. Expand a run to see the related errors.
+Use the report-wide search to filter findings, or the section's checkbox to
+show only findings recurring across multiple PRs.
+
+To preview the tab or regenerate a report offline, put the saved `flakes.json`
+and `deep-dive.json` in the Doctor workdir's `flakes/` directory and regenerate
+the HTML using the normal Doctor finalization or `create-report.py`. A scan
+report alone still provides window and coverage information.
+
+To collect fresh results automatically, add `--presubmit-flakes` to the
+`run-doctor.py` command. Collection runs alongside the existing stages only
+when finalization is requested, and is limited to 300 seconds by default.
+Use `--presubmit-flakes-timeout SECONDS` to change that limit. A timeout or
+collection failure does not fail Doctor and retains any completed scan.
+Doctor saves only the JSON reports in `flakes/` and progress in
+`logs/presubmit-flakes.log`; the raw artifact snapshot is temporary.

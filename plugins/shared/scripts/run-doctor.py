@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from doctor_harness import (
     _parse_claude_log, _parse_opencode_log, create_harness, merge_cost_stats,
 )
+from flake_hunter.doctor_collection import DoctorCollection
 
 log = logging.getLogger("doctor")
 
@@ -403,6 +404,10 @@ def parse_args():
                         help="Override auto-detected component")
     parser.add_argument("--pull-requests", action="store_true",
                         help="Include pull request analysis")
+    parser.add_argument("--presubmit-flakes", action="store_true",
+                        help="Collect Presubmit Flakes evidence alongside Doctor (opt-in)")
+    parser.add_argument("--presubmit-flakes-timeout", type=int, default=300,
+                        help="Maximum seconds for optional Presubmit Flakes collection (default: 300)")
     parser.add_argument("--repo",
                         help="GitHub org/repo for source checkout (e.g. openshift/microshift)")
     predecessor_group = parser.add_mutually_exclusive_group()
@@ -411,6 +416,8 @@ def parse_args():
     predecessor_group.add_argument("--no-predecessor-reuse", action="store_true",
                                    help="Force fresh RCA analysis without predecessor reuse")
     args = parser.parse_args()
+    if args.presubmit_flakes_timeout <= 0:
+        parser.error("--presubmit-flakes-timeout must be positive")
     if not args.stages or "analyze" in [s.strip() for s in args.stages.split(",")]:
         missing = [flag for flag in ("harness", "model")
                    if not getattr(args, flag)]
@@ -1164,6 +1171,26 @@ class DoctorPipeline:
     # ------------------------------------------------------------------
 
     def run(self):
+        collection = None
+        if getattr(getattr(self, "args", None), "presubmit_flakes", False) and "finalize" in self.stages:
+            try:
+                collection = DoctorCollection(
+                    self.component, self.workdir, self.args.presubmit_flakes_timeout,
+                    Path(__file__).resolve().with_name("flake-hunter.py"),
+                    self.logs_dir / "presubmit-flakes.log", _register_child, _unregister_child)
+                self.message("Collecting Presubmit Flakes; see logs/presubmit-flakes.log.")
+            except OSError as exc:
+                self.message(f"WARNING: Presubmit Flakes could not start: {exc}")
+        try:
+            return self._run_stages(collection)
+        finally:
+            if collection is not None:
+                try:
+                    collection.close()
+                except OSError as exc:
+                    log.warning("Could not clean up Presubmit Flakes: %s", exc)
+
+    def _run_stages(self, collection):
         stage_funcs = {
             "prepare": self.prepare,
             "graphs": self.graphs,
@@ -1182,6 +1209,11 @@ class DoctorPipeline:
             # Compute costs before finalize so diagnostics.txt is complete
             # when create-report.py reads it for the HTML report.
             if stage == "finalize":
+                if collection is not None:
+                    try:
+                        self.message(collection.finish())
+                    except OSError as exc:
+                        self.message(f"WARNING: Presubmit Flakes could not save its reports: {exc}")
                 self.compute_costs()
 
             ok = func()
