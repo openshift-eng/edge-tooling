@@ -129,11 +129,12 @@ def _presentation(deep, scan, component, repo):
                 raise ValueError("finding references an unknown run")
             pr, job, _commit, build = key
             prefix = f"pr-logs/pull/{repo.replace('/', '_')}/{pr}/{job}/{build}"
+            branch = _text(item.get("branch")) or _text(runs[key].get("branch"))
             row = rows.setdefault(key, {
                 "pr": pr, "pr_url": f"https://github.com/{repo}/pull/{pr}",
                 "job": job.removeprefix(f"pull-ci-{repo.replace('/', '-')}-"),
-                "branch": _text(item.get("branch")),
-                "architecture": _text(item.get("architecture")) or job_architecture(component, job) or "unknown",
+                "branch": branch,
+                "architecture": _text(item.get("architecture")) or job_architecture(component, job, branch) or "unknown",
                 "prow_url": f"{PROW_VIEW}/{prefix}",
                 "observations": [],
             })

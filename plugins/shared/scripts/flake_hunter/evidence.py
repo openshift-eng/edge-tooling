@@ -26,7 +26,7 @@ GINKGO_SUMMARY_ENTRY = re.compile(r"^\s*\[FAIL\]\s+(.+)$")
 GINKGO_NODE = re.compile(
     r"\[(BeforeSuite|AfterSuite|BeforeAll|BeforeEach|JustBeforeEach|JustAfterEach|AfterEach|AfterAll|It)\]"
 )
-GINKGO_DECORATORS = re.compile(r"(?:\s+\[(?:Serial|Ordered|FlakeAttempts:\d+)\])+\s*$")
+GINKGO_DECORATOR = re.compile(r"\[(?:Serial|Ordered|FlakeAttempts:\d+)\]")
 GINKGO_SOURCE = re.compile(r"^\s*(?P<source>\S+:\d+)\s*$")
 GINKGO_FAILED_IN = re.compile(r"\[FAILED\] in \[\w+\] - (\S+:\d+) @")
 GINKGO_BULLET = re.compile(r"^\s*\u2022\s*\[FAILED\]")
@@ -41,7 +41,8 @@ GINKGO_SUITE_HOOKS = {"BeforeSuite", "AfterSuite", "BeforeAll", "AfterAll"}
 GO_TEST_RESULT = re.compile(r"^--- (PASS|FAIL|SKIP): (\S+) \(([^)\n]+)\)")
 GO_PACKAGE_RESULT = re.compile(r"^(?:ok *|FAIL)\t(\S+)\t", re.MULTILINE)
 IMAGE_BUILD = re.compile(r"Build image (?P<image>.+?) from the repository")
-BUILD_REASON = re.compile(r"\bfailed\b[^\n]*?\bwith reason ([\w.-]+):")
+BUILD_FAILED = re.compile(r"\bfailed\b")
+BUILD_REASON = re.compile(r"\bwith reason ([\w.-]+):")
 ROBOT_INTERRUPTED = re.compile(
     r"^(?:(?:Parent suite )?(?:setup|teardown) failed:\s*)?"
     r"(?:Execution terminated by signal|Test execution stopped due to a fatal error)\b",
@@ -261,8 +262,15 @@ def ginkgo_text_failures(data, *, on_gap=None):
     return failures
 
 
+def _ginkgo_description(text):
+    words = text.split()
+    while words and GINKGO_DECORATOR.fullmatch(words[-1]):
+        words.pop()
+    return " ".join(words)
+
+
 def _ginkgo_spec(text):
-    description = " ".join(GINKGO_DECORATORS.sub("", text).split())
+    description = _ginkgo_description(text)
     node = GINKGO_NODE.search(description)
     if node:
         return description[:node.start()].strip(), node[1], description[node.end():].strip() or description
@@ -280,7 +288,7 @@ def ginkgo_passes(data):
         if len(lines) < 3:
             continue
         if GINKGO_SOURCE.fullmatch(lines[1]) and not lines[0].startswith(("[", "•", "S ")):
-            name = " ".join(GINKGO_DECORATORS.sub("", lines[0]).split())
+            name = _ginkgo_description(lines[0])
             outcomes[name].add(bool(GINKGO_PASSED_SPEC.fullmatch(lines[-1])))
     yield from (name for name, states in outcomes.items() if states == {True})
 
@@ -369,6 +377,14 @@ def job_failures(data):
                "detail": _text(message or body)}
 
 
+def _build_reason(text):
+    normalized = " ".join(text.split())
+    failed = BUILD_FAILED.search(normalized)
+    if failed and (reason := BUILD_REASON.search(normalized, failed.end())):
+        return reason[1]
+    return ""
+
+
 def operator_failures(data):
     for case, suites, message, body in _junit_failures(data):
         name = case.get("name")
@@ -376,10 +392,10 @@ def operator_failures(data):
         image = IMAGE_BUILD.fullmatch(name)
         detail = _text(message or body)
         if image:
-            reason = BUILD_REASON.search(" ".join(body.split())) or BUILD_REASON.search(" ".join(message.split()))
+            reason = _build_reason(body) or _build_reason(message) or "image_build"
             yield {"category": "build", "name": image["image"], "case_name": name, "case_suite": suite,
                    "detail": detail,
-                   "reason": reason[1] if reason else "image_build"}
+                   "reason": reason}
             continue
         category = "ci_step"
         prefix = name.lower()

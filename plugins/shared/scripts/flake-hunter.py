@@ -33,8 +33,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from flake_hunter import analyze as analyze_module  # noqa: E402
-from flake_hunter import collector, deep_dive, report  # noqa: E402
+from flake_hunter import analyze as analyze_module
+from flake_hunter import collector, deep_dive, report
 
 
 def parse_cutoff(value):
@@ -43,12 +43,15 @@ def parse_cutoff(value):
     if text == "now":
         return datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ")
-    text = text.replace("Z", "").replace("+00:00", "")
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
     try:
+        if "Z" in text:
+            raise ValueError("UTC designator must be terminal")
         parsed = datetime.datetime.fromisoformat(text)
     except ValueError:
         raise argparse.ArgumentTypeError(
-            f"cutoff must be ISO 8601 (YYYY-MM-DD[THH:MM:SS[Z]]): {value!r}")
+            f"cutoff must be an ISO 8601 date or timestamp: {value!r}") from None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=datetime.timezone.utc)
     return parsed.astimezone(datetime.timezone.utc).strftime(

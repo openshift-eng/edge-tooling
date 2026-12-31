@@ -250,7 +250,7 @@ def _findings(root, component, repo, run):
         gap["artifact"] == "artifacts/" or artifact_is_test(component, gap["artifact"]) for gap in gaps)
     return {
         **{field: run.get(field) for field in ("pr", "job", "commit", "base_commit", "build_id")},
-        "run_url": run_url, "branch": branch, "architecture": job_architecture(component, run["job"]),
+        "run_url": run_url, "branch": branch, "architecture": job_architecture(component, run["job"], branch),
         "test_evidence": "partial" if incomplete_tests else "available" if test_files else "unavailable",
         "status": ("partial" if gaps or incomplete_tests else "complete") if results else "unavailable",
         "findings": sorted(results, key=report.canonical_json),
@@ -280,12 +280,14 @@ def _comparison(root, repo, run):
     return {**run, "passes": passes, "gaps": gaps}
 
 
-def job_architecture(component, job):
+def job_architecture(component, job, base_ref):
     """Identify the intended test architecture, not the CI runner's CPU."""
-    prefix = f"pull-ci-{REPOSITORIES[component].replace('/', '-')}-"
+    if not base_ref:
+        return None
+    prefix = f"pull-ci-{REPOSITORIES[component].replace('/', '-')}-{base_ref.replace('/', '-')}-"
     if not job.startswith(prefix):
         return None
-    # Look only at the test target: a branch name can also contain "arm".
+    # Branch names can contain both "e2e-" and architecture tokens.
     target = re.search(r"(?:^|-)e2e-[\w.-]+$", job[len(prefix):])
     if not target:
         return None

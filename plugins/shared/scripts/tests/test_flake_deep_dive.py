@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Offline tests for the opt-in Flake Hunter artifact investigation."""
 
 import copy
@@ -13,12 +12,12 @@ from pathlib import Path
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from flake_hunter import REPOSITORIES, SCHEMA_VERSION, ci_incidents, deep_dive, evidence, report
+from flake_hunter.collector import CollectionError
+
 SCRIPTS = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(SCRIPTS))
-
-from flake_hunter import REPOSITORIES, SCHEMA_VERSION, ci_incidents, deep_dive, evidence, report  # noqa: E402
-from flake_hunter.collector import CollectionError  # noqa: E402
-
 JOB = "pull-ci-example"
 ROBOT = ("artifacts/sample/openshift-microshift-e2e-metal-tests/artifacts/"
          "scenario-info/sample@network/junit.xml")
@@ -139,6 +138,29 @@ class EvidenceTests(unittest.TestCase):
         [failure] = evidence.operator_failures(data)
         self.assertEqual(failure["reason"], "DockerBuildFailed")
         self.assertEqual(failure["detail"], "Build failed")
+
+    def test_build_reason_uses_first_reason_after_failure_and_preserves_fallback(self):
+        name = "Build image operator from the repository"
+        body = "build failed " * 8192
+        cases = (
+            (f'<testcase name="{name}"><failure message="build failed with reason Fallback: details">'
+             f'{body}</failure></testcase>', "Fallback"),
+            (failed(name, "with reason Premature: context. " + body
+                    + "with reason First: details, failed with reason Second: details"), "First"),
+            (failed(name, "attempt finished with reason NotAFailure: details"), "image_build"),
+        )
+        for case, expected in cases:
+            [failure] = evidence.operator_failures(junit(case))
+            self.assertEqual(failure["reason"], expected)
+
+    def test_ginkgo_description_normalizes_whitespace_and_preserves_non_decorators(self):
+        space = " " * 32768
+        self.assertEqual(evidence._ginkgo_spec(f"Volume{space}[It]\tcan expand{space}[Serial]  [Ordered]"),
+                         ("Volume", "It", "can expand"))
+        self.assertEqual(evidence._ginkgo_spec(f"Volume{space}[It]  can expand [Disruptive]"),
+                         ("Volume", "It", "can expand [Disruptive]"))
+        self.assertEqual(evidence._ginkgo_spec(f"Volume{space}[It]  can expand"),
+                         ("Volume", "It", "can expand"))
 
     def test_remote_junit_does_not_accept_doctype(self):
         with self.assertRaisesRegex(ValueError, "must not declare a DTD"):
@@ -552,20 +574,25 @@ class DeepDiveTests(unittest.TestCase):
         self.assertEqual(replay["status"], "partial")
 
     def test_job_architecture_uses_workflow_defaults_not_runner_architecture(self):
-        for component, job, expected in (
-            ("microshift", "pull-ci-openshift-microshift-main-e2e-aws-tests-bootc-periodic-el10", "amd64"),
-            ("microshift", "pull-ci-openshift-microshift-main-e2e-aws-tests-bootc-periodic-arm-el10", "arm64"),
-            ("microshift", "pull-ci-openshift-microshift-feature-arm-e2e-aws-tests", "amd64"),
-            ("microshift", "pull-ci-openshift-microshift-main-test-unit", None),
-            ("lvm-operator", "pull-ci-openshift-lvm-operator-main-e2e-aws-single-node-integration-tests", "amd64"),
-            ("lvm-operator", "pull-ci-openshift-lvm-operator-release-management-zstream-4.22-"
-                             "e2e-aws-disc-mno-qe-integration-tests", "amd64"),
-            ("lvm-operator", "pull-ci-openshift-lvm-operator-main-e2e-aws-sno-arm-qe-integration-tests", "arm64"),
-            ("lvm-operator", "pull-ci-openshift-lvm-operator-main-e2e-aws-hypershift", None),
-            ("lvm-operator", "pull-ci-openshift-lvm-operator-main-images", None),
+        for component, branch, target, expected in (
+            ("microshift", "main", "e2e-aws-tests-bootc-periodic-el10", "amd64"),
+            ("microshift", "main", "e2e-aws-tests-bootc-periodic-arm-el10", "arm64"),
+            ("microshift", "feature-e2e-arm", "e2e-aws-tests", "amd64"),
+            ("microshift", "feature-e2e-foo", "e2e-aws-tests", "amd64"),
+            ("microshift", "feature-e2e-arm", "test-unit", None),
+            ("microshift", "feature/e2e-arm", "e2e-aws-tests", "amd64"),
+            ("lvm-operator", "main", "e2e-aws-single-node-integration-tests", "amd64"),
+            ("lvm-operator", "release-management", "zstream-4.22-e2e-aws-disc-mno-qe-integration-tests", "amd64"),
+            ("lvm-operator", "main", "e2e-aws-sno-arm-qe-integration-tests", "arm64"),
+            ("lvm-operator", "main", "e2e-aws-hypershift", None),
+            ("lvm-operator", "main", "images", None),
         ):
+            job = f"pull-ci-openshift-{component}-{branch.replace('/', '-')}-{target}"
             with self.subTest(job=job):
-                self.assertEqual(deep_dive.job_architecture(component, job), expected)
+                self.assertEqual(deep_dive.job_architecture(component, job, branch), expected)
+        job = "pull-ci-openshift-microshift-main-e2e-aws-tests-arm"
+        self.assertIsNone(deep_dive.job_architecture("microshift", job, None))
+        self.assertIsNone(deep_dive.job_architecture("microshift", job, "main-secondary"))
 
     def test_setup_step_does_not_hide_a_more_specific_infrastructure_reason(self):
         client = FakeProw()
@@ -722,7 +749,7 @@ class DeepDiveTests(unittest.TestCase):
             result_path = root.parent / "deep-dive-replay.json"
             self.assertEqual(result_path.read_text(), report.canonical_json(deep_dive.analyze(root)))
             result = subprocess.run(command + ["--output", str(root / deep_dive.SNAPSHOT_FILE)],
-                                    capture_output=True, text=True)
+                                    capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 2)
             self.assertIn("must not overwrite", result.stderr)
 
@@ -754,7 +781,7 @@ class DeepDiveTests(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, str(SCRIPTS / "flake-hunter.py"),
                  "--component", "microshift", "--workdir", tmp],
-                capture_output=True, text=True)
+                 capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 2)
             self.assertIn("already exists", result.stderr)
             self.assertFalse((root / "deep-dive").exists())
@@ -768,7 +795,7 @@ class DeepDiveTests(unittest.TestCase):
             (root / deep_dive.SNAPSHOT_FILE).write_text("[]")
             result = subprocess.run(
                 [sys.executable, str(SCRIPTS / "flake-hunter.py"), "--replay-deep-dive", str(root)],
-                capture_output=True, text=True)
+                 capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 2)
             self.assertIn("unsupported deep-dive artifact snapshot", result.stderr)
             self.assertNotIn("Traceback", result.stderr)

@@ -13,13 +13,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-SCRIPTS = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(SCRIPTS))
-from flake_hunter import BUCKET, REPOSITORIES, SCHEMA_VERSION  # noqa: E402
-from flake_hunter.deep_dive import VERSION  # noqa: E402
-from flake_hunter.doctor_collection import DoctorCollection  # noqa: E402
-from flake_hunter.doctor_report import _test_group, load_presubmit_flakes  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from flake_hunter import BUCKET, REPOSITORIES, SCHEMA_VERSION
+from flake_hunter.deep_dive import VERSION
+from flake_hunter.doctor_collection import DoctorCollection
+from flake_hunter.doctor_report import _test_group, load_presubmit_flakes
+
+SCRIPTS = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("create_report_flakes", SCRIPTS / "create-report.py")
 REPORT = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(REPORT)
@@ -70,11 +71,11 @@ def reports(root, component="microshift"):
         {"category": "teardown", "name": "example teardown", "evidence": runs[3:]},
         {"category": "ci_step", "name": "example check", "evidence": runs[3:]},
         {"category": "interrupted", "name": "Networking test", **specific, "evidence": runs[3:]},
-        {"category": "ci_step", "name": "Run multi-stage test test phase", "evidence": runs[:1]},
     ]
     deep = {
         "schema_version": VERSION, "component": component, "repo": repo, "window": window,
-        "status": "partial", "scan_status": "complete", "runs": runs, "findings": findings,
+        "status": "partial", "scan_status": "complete", "run_selection": "all_failed_runs",
+        "runs": runs, "findings": findings,
         "candidate_findings": findings, "comparison_status": "complete",
         "statistics": {"affected_prs": 2, "failed_builds": 4, "complete_builds": 3, "partial_builds": 1,
                        "unavailable_builds": 0},
@@ -87,6 +88,56 @@ def reports(root, component="microshift"):
 
 
 class AdapterTests(unittest.TestCase):
+    def test_invalid_metric_counts_are_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory, _ = reports(root)
+            path = directory / "flakes.json"
+            scan = json.loads(path.read_text())
+            scan["statistics"].update(merged_prs=-1, failed_attempts=True, presubmit_attempts=0)
+            path.write_text(json.dumps(scan))
+            metrics = load_presubmit_flakes(root, "microshift")["metrics"]
+        self.assertIsNone(metrics["merged_prs"])
+        self.assertIsNone(metrics["failed_attempts"])
+        self.assertEqual(metrics["presubmit_attempts"], 0)
+
+    def test_invalid_run_identities_are_not_rendered(self):
+        for field, value in (("pr", 0), ("pr", True), ("job", "../unit"),
+                             ("commit", "not-a-sha"), ("build_id", "not-a-build-id")):
+            with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                directory, deep = reports(root)
+                deep["runs"][0][field] = value
+                (directory / "deep-dive.json").write_text(json.dumps(deep))
+                data = load_presubmit_flakes(root, "microshift")
+                self.assertIn("invalid or does not match", data["notice"])
+                self.assertEqual(data["findings"], [])
+
+    def test_invalid_collection_generation_is_not_rendered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory, _ = reports(root)
+            (directory / "collection.json").write_text(json.dumps({"generation": "../outside"}))
+            data = load_presubmit_flakes(root, "microshift")
+        self.assertIn("invalid or does not match", data["notice"])
+        self.assertEqual(data["findings"], [])
+
+    def test_only_legacy_reports_filter_redundant_wrappers_in_adapter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory, deep = reports(root)
+            name = "Run multi-stage test test phase"
+            deep["candidate_findings"].append({"category": "ci_step", "name": name, "evidence": deep["runs"][:1]})
+            path = directory / "deep-dive.json"
+            path.write_text(json.dumps(deep))
+            current = load_presubmit_flakes(root, "microshift")
+            self.assertIn(name, {item["name"] for item in current["findings"]})
+            del deep["run_selection"]
+            path.write_text(json.dumps(deep))
+            legacy = load_presubmit_flakes(root, "microshift")
+        self.assertNotIn(name, {item["name"] for item in legacy["findings"]})
+        self.assertTrue(legacy["findings"])
+
     def test_legacy_saved_reports_and_replayed_repeated_subset(self):
         component = "microshift"
         repo = REPOSITORIES[component]
@@ -203,13 +254,14 @@ class AdapterTests(unittest.TestCase):
             root = Path(tmp)
             directory, deep = reports(root)
             scan = json.loads((directory / "flakes.json").read_text(encoding="utf-8"))
-            job = "pull-ci-openshift-microshift-main-e2e-aws-tests-bootc-periodic-el10"
+            branch = "feature-e2e-arm"
+            job = f"pull-ci-openshift-microshift-{branch}-e2e-aws-tests-bootc-periodic-el10"
             for run in scan["failed_runs"]:
                 if run["pr"] == 100:
                     run["job"] = job
             for item in deep["runs"] + [item for f in deep["findings"] for item in f["evidence"]]:
                 if item["pr"] == 100:
-                    item.update(job=job, architecture=None)
+                    item.update(job=job, branch=branch, architecture=None)
             (directory / "flakes.json").write_text(json.dumps(scan), encoding="utf-8")
             (directory / "deep-dive.json").write_text(json.dumps(deep), encoding="utf-8")
             data = load_presubmit_flakes(root, "microshift")
@@ -282,7 +334,7 @@ class AdapterTests(unittest.TestCase):
                 result = subprocess.run(
                     ["node", str(Path(__file__).with_name("test_report_filter.js")), str(js),
                      "", "", str(html), "--flakes-tests"],
-                    capture_output=True, text=True, timeout=20,
+                    capture_output=True, text=True, timeout=20, check=False,
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

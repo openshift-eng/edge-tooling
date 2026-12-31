@@ -1,10 +1,11 @@
-#!/usr/bin/env python3
 """Offline tests for the merged-PR Prow history scanner and CLI."""
 
+import argparse
 import io
 import json
 import os
 import random
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -13,12 +14,12 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from flake_hunter import PROW_VIEW, collector, overrides, report
+from flake_hunter.analyze import analyze
+
 SCRIPTS = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(SCRIPTS))
-
-from flake_hunter import PROW_VIEW, collector, overrides, report  # noqa: E402
-from flake_hunter.analyze import analyze  # noqa: E402
-
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "flake_hunter" / "history.json"
 REPO = "openshift/lvm-operator"
 CUTOFF = "2026-12-31T00:00:00Z"
@@ -38,6 +39,17 @@ def pr(number=1, merged_at=START):
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_cutoff_preserves_offsets_and_rejects_an_interior_z(self):
+        parse_cutoff = runpy.run_path(str(SCRIPTS / "flake-hunter.py"))["parse_cutoff"]
+        for value in ("2026-12-24", "2026-12-24T00:00:00", "2026-12-24T00:00:00Z",
+                      "2026-12-24T00:00:00+00:00", "2026-12-24T02:30:00+02:30",
+                      "2026-12-23T19:00:00-05:00"):
+            with self.subTest(value=value):
+                self.assertEqual(parse_cutoff(value), START)
+        for value in ("2026-12-2Z4", "2026-12-24T00:00:00Z+00:00"):
+            with self.subTest(value=value), self.assertRaisesRegex(argparse.ArgumentTypeError, "ISO 8601"):
+                parse_cutoff(value)
+
     def test_utc_merge_window_and_pagination(self):
         first = [pr(number, CUTOFF) for number in range(100, 200)]
         second = [pr(1, None), pr(2, "2026-12-23T23:59:59Z"), pr(3), pr(4, CUTOFF)]
@@ -375,7 +387,7 @@ class ReportTests(unittest.TestCase):
                 with self.subTest(output=output):
                     result = subprocess.run(
                         [sys.executable, str(SCRIPTS / "flake-hunter.py"), "--replay", tmp,
-                         "--output", str(output)], capture_output=True, text=True)
+                         "--output", str(output)], capture_output=True, text=True, check=False)
                     self.assertEqual(result.returncode, 2)
                     self.assertIn("overwrite the history snapshot", result.stderr)
                     self.assertEqual(snapshot.read_bytes(), original)
