@@ -141,6 +141,7 @@ report alone still provides window and coverage information.
 To collect fresh results automatically, add `--presubmit-flakes` to the
 `run-doctor.py` command. Collection runs alongside the existing stages only
 when finalization is requested, and is limited to 300 seconds by default.
+Use `--presubmit-flakes-days DAYS` to change the seven-day merge window.
 Use `--presubmit-flakes-timeout SECONDS` to change that limit. A timeout or
 collection failure does not fail Doctor and retains any completed scan.
 Doctor saves only the JSON reports in `flakes/` and progress in

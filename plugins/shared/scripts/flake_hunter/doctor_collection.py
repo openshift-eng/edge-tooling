@@ -10,9 +10,11 @@ import tempfile
 from pathlib import Path
 from threading import Timer
 
+from . import DEFAULT_DAYS
+
 
 class DoctorCollection:
-    def __init__(self, component, workdir, timeout, scanner, log, register, unregister):
+    def __init__(self, component, workdir, timeout, scanner, log, register, unregister, *, days=DEFAULT_DAYS):
         self.root = workdir / "flakes"
         self.root.mkdir(exist_ok=True)
         self.output = Path(tempfile.mkdtemp(prefix="run-", dir=self.root))
@@ -25,7 +27,8 @@ class DoctorCollection:
             self._publish(incomplete=True)
             with log.open("w", encoding="utf-8") as stream:
                 self.proc = subprocess.Popen(
-                    [sys.executable, str(scanner), "--component", component, "--workdir", self.temp.name],
+                    [sys.executable, str(scanner), "--component", component, "--workdir", self.temp.name,
+                     "--days", str(days)],
                     stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
                 )
             register(self.proc)

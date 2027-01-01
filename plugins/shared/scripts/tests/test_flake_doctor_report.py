@@ -360,7 +360,8 @@ class CollectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pipeline = RUNNER.DoctorPipeline.__new__(RUNNER.DoctorPipeline)
-            pipeline.args = SimpleNamespace(presubmit_flakes=False, presubmit_flakes_timeout=300)
+            pipeline.args = SimpleNamespace(presubmit_flakes=False, presubmit_flakes_timeout=300,
+                                            presubmit_flakes_days=28)
             pipeline.component = "microshift"
             pipeline.workdir = pipeline.logs_dir = root
             pipeline.diagnostics_file = root / "diagnostics.txt"
@@ -374,14 +375,26 @@ class CollectionTests(unittest.TestCase):
                 self.assertEqual(pipeline.run(), 0)
                 collection.assert_not_called()
                 pipeline.args.presubmit_flakes = True
-                collection.side_effect = lambda *args: events.append("start") or collection.return_value
+                collection.side_effect = lambda *args, **kwargs: events.append("start") or collection.return_value
                 collection.return_value.finish.side_effect = lambda: events.append("finish") or "Timed out."
                 events.clear()
                 self.assertEqual(pipeline.run(), 0)
                 self.assertEqual(events, ["start", "prepare", "finish", "finalize"])
+                self.assertEqual(collection.call_args.kwargs["days"], 28)
                 collection.return_value.close.assert_called_once()
                 collection.return_value.finish.side_effect = OSError("save failed")
                 self.assertEqual(pipeline.run(), 0)
+
+    def test_presubmit_flakes_days_cli(self):
+        command = ["run-doctor.py", "--releases", "main", "--workdir", "/tmp/opencode", "--stages", "finalize"]
+        with mock.patch.object(sys, "argv", command):
+            self.assertEqual(RUNNER.parse_args().presubmit_flakes_days, 7)
+        with mock.patch.object(sys, "argv", command + ["--presubmit-flakes-days", "28"]):
+            self.assertEqual(RUNNER.parse_args().presubmit_flakes_days, 28)
+        with mock.patch.object(sys, "argv", command + ["--presubmit-flakes-days", "0"]), \
+                self.assertRaises(SystemExit) as raised:
+            RUNNER.parse_args()
+        self.assertEqual(raised.exception.code, 2)
 
     def test_timeout_retains_scan_and_does_not_publish_raw_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -392,18 +405,18 @@ class CollectionTests(unittest.TestCase):
                 import time
                 from pathlib import Path
                 workdir = Path(sys.argv[sys.argv.index("--workdir") + 1])
-                (workdir / "flakes.json").write_text("{}")
+                (workdir / "flakes.json").write_text(sys.argv[sys.argv.index("--days") + 1])
                 (workdir / "raw.log").write_text("private temporary artifact")
                 time.sleep(60)
             """), encoding="utf-8")
             registered = set()
             collection = DoctorCollection("microshift", root, 1.0, scanner, root / "log",
-                                          registered.add, registered.remove)
+                                          registered.add, registered.remove, days=28)
             try:
                 self.assertIn("timed out", collection.finish())
                 saved = json.loads((root / "flakes" / "collection.json").read_text())
                 self.assertTrue(saved["incomplete"])
-                self.assertTrue((root / "flakes" / saved["generation"] / "flakes.json").is_file())
+                self.assertEqual((root / "flakes" / saved["generation"] / "flakes.json").read_text(), "28")
                 self.assertFalse(list((root / "flakes").rglob("raw.log")))
             finally:
                 collection.close()
@@ -423,7 +436,8 @@ class CollectionTests(unittest.TestCase):
                     (workdir / "raw.log").write_text("temporary artifact")
                 """), encoding="utf-8")
                 pipeline = RUNNER.DoctorPipeline.__new__(RUNNER.DoctorPipeline)
-                pipeline.args = SimpleNamespace(presubmit_flakes=True, presubmit_flakes_timeout=5)
+                pipeline.args = SimpleNamespace(presubmit_flakes=True, presubmit_flakes_timeout=5,
+                                                presubmit_flakes_days=7)
                 pipeline.component = "microshift"
                 pipeline.workdir = pipeline.logs_dir = root
                 pipeline.diagnostics_file = root / "diagnostics.txt"
@@ -465,7 +479,8 @@ class CollectionTests(unittest.TestCase):
                 (saved / "deep-dive.json").write_text('{"unfinished":', encoding="utf-8")
                 (saved / "raw.log").write_text("temporary artifact", encoding="utf-8")
                 pipeline = RUNNER.DoctorPipeline.__new__(RUNNER.DoctorPipeline)
-                pipeline.args = SimpleNamespace(presubmit_flakes=True, presubmit_flakes_timeout=5)
+                pipeline.args = SimpleNamespace(presubmit_flakes=True, presubmit_flakes_timeout=5,
+                                                presubmit_flakes_days=7)
                 pipeline.component = "microshift"
                 pipeline.workdir = pipeline.logs_dir = root
                 pipeline.diagnostics_file = root / "diagnostics.txt"

@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from doctor_harness import (
     _parse_claude_log, _parse_opencode_log, create_harness, merge_cost_stats,
 )
+from flake_hunter import DEFAULT_DAYS
 from flake_hunter.doctor_collection import DoctorCollection
 
 log = logging.getLogger("doctor")
@@ -406,6 +407,8 @@ def parse_args():
                         help="Include pull request analysis")
     parser.add_argument("--presubmit-flakes", action="store_true",
                         help="Collect Presubmit Flakes evidence alongside Doctor (opt-in)")
+    parser.add_argument("--presubmit-flakes-days", type=int, default=DEFAULT_DAYS,
+                        help=f"Presubmit Flakes merge window in days (default: {DEFAULT_DAYS})")
     parser.add_argument("--presubmit-flakes-timeout", type=int, default=300,
                         help="Maximum seconds for optional Presubmit Flakes collection (default: 300)")
     parser.add_argument("--repo",
@@ -416,6 +419,8 @@ def parse_args():
     predecessor_group.add_argument("--no-predecessor-reuse", action="store_true",
                                    help="Force fresh RCA analysis without predecessor reuse")
     args = parser.parse_args()
+    if args.presubmit_flakes_days <= 0:
+        parser.error("--presubmit-flakes-days must be positive")
     if args.presubmit_flakes_timeout <= 0:
         parser.error("--presubmit-flakes-timeout must be positive")
     if not args.stages or "analyze" in [s.strip() for s in args.stages.split(",")]:
@@ -1177,7 +1182,8 @@ class DoctorPipeline:
                 collection = DoctorCollection(
                     self.component, self.workdir, self.args.presubmit_flakes_timeout,
                     Path(__file__).resolve().with_name("flake-hunter.py"),
-                    self.logs_dir / "presubmit-flakes.log", _register_child, _unregister_child)
+                    self.logs_dir / "presubmit-flakes.log", _register_child, _unregister_child,
+                    days=self.args.presubmit_flakes_days)
                 self.message("Collecting Presubmit Flakes; see logs/presubmit-flakes.log.")
             except OSError as exc:
                 self.message(f"WARNING: Presubmit Flakes could not start: {exc}")
