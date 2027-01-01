@@ -242,7 +242,9 @@ def load_presubmit_flakes(workdir, component):
                 result["comparison_status"] = "unavailable"
                 result.setdefault("notice", "This older scan lacks the comparison evidence needed to qualify flakes. "
                                             "Run a fresh scan.")
-            result["no_failures"] = scan["status"] == "complete" and (
+            attempts = result["metrics"]["presubmit_attempts"]
+            result["no_attempts"] = scan["status"] == "complete" and attempts == 0
+            result["no_failures"] = scan["status"] == "complete" and bool(attempts) and (
                 result["metrics"]["failed_attempts"] == 0 if legacy else not scan["failed_runs"])
             if (root / "deep-dive.json").exists():
                 deep = _read(root / "deep-dive.json")

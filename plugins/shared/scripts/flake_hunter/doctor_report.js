@@ -141,12 +141,13 @@ function renderPresubmitFlakes(parent, data) {
     var status = scan === 'not_collected' ? 'Flake Hunter not run'
         : scan === 'unavailable' ? 'Data unavailable'
         : scan === 'partial' ? 'Partial scan'
+        : data.no_attempts ? 'No presubmit attempts found'
         : data.no_failures ? 'No presubmit failures found'
         : coverage === 'unavailable' ? 'Job history available; failure details unavailable'
         : data.comparison_status === 'unavailable' ? 'Pass evidence unavailable; run a fresh scan'
         : !data.findings.length ? 'No flake candidates verified' : '';
     var badge = data.no_failures ? 'badge-ok'
-        : scan === 'not_collected' || scan === 'unavailable' ? 'badge-nodata' : 'badge-issues';
+        : data.no_attempts || scan === 'not_collected' || scan === 'unavailable' ? 'badge-nodata' : 'badge-issues';
     function timestamp(value) { return value.replace('T', ' ').replace(/Z$/, ''); }
     function summaryTile(metric, label, notes) {
         var count = data.metrics[metric];
@@ -232,6 +233,7 @@ function renderPresubmitFlakes(parent, data) {
     function emptyText(group) {
         if (scan === 'not_collected') return 'Flake Hunter was not run for this report.';
         if (scan === 'unavailable') return 'Presubmit data unavailable.';
+        if (data.no_attempts) return 'No presubmit attempts found.';
         if (data.no_failures) return 'No presubmit failures found.';
         if (coverage === 'unavailable') return 'Failure details unavailable.';
         if (group.total) return 'No matching findings.';

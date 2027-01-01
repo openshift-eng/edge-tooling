@@ -113,14 +113,18 @@ def _junit_failures(data):
             yield element, suites, (failed.get("message") or "").strip(), "".join(failed.itertext()).strip()
 
 
-def junit_passes(data):
-    """Require an actual, non-skipped testcase, not merely a successful job."""
+def junit_outcomes(data):
     states = defaultdict(set)
     for element, suites in _junit_cases(data):
         passed = (not any(child.tag in {"failure", "error", "skipped"} for child in element)
                   and element.get("status", "passed").lower() in {"passed", "pass", "run"})
         states[(element.get("name"), element.get("classname") or ".".join(suites))].add(passed)
-    yield from (key for key, outcomes in states.items() if outcomes == {True})
+    return states
+
+
+def junit_passes(data):
+    """Require an actual, non-skipped testcase, not merely a successful job."""
+    yield from (key for key, outcomes in junit_outcomes(data).items() if outcomes == {True})
 
 
 def robot_failures(path, data):

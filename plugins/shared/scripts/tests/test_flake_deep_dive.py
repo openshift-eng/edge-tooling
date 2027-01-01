@@ -313,6 +313,42 @@ class DeepDiveTests(unittest.TestCase):
                 deep_dive.collect(scan, root, client=client, progress=lambda _: None)
                 result = deep_dive.analyze(root)
                 self.assertEqual(bool(result["candidate_findings"]), expected)
+                self.assertEqual(result["comparison_status"], "complete" if expected else "partial")
+                if not expected:
+                    self.assertIn("base_commit", result["runs"][0]["comparison_gaps"][0]["error"])
+
+    def test_missing_base_on_successful_rerun_is_reported_without_downloading_artifacts(self):
+        client = FakeProw()
+        client.add(1, "101", ROBOT, junit(failed("Test case")))
+        pass_path = client.add(1, "102", ROBOT, junit('<testcase name="Test case"/>'))
+        scan = source()
+        scan["comparison_runs"] = [{**scan["failed_runs"][0], "build_id": "102",
+                                    "base_commit": None, "result": "SUCCESS"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cache"
+            deep_dive.collect(scan, root, client=client, progress=lambda _: None)
+            result = deep_dive.analyze(root)
+        self.assertNotIn(pass_path, client.requested)
+        self.assertFalse(result["candidate_findings"])
+        self.assertEqual(result["comparison_status"], "partial")
+        self.assertIn("base_commit", result["comparisons"][0]["gaps"][0]["error"])
+
+    def test_timestamped_conformance_files_must_agree_on_a_pass(self):
+        client = FakeProw()
+        duplicate = CONFORMANCE.replace("175741", "175742")
+        client.add(1, "101", CONFORMANCE, junit(failed("Conflicting"), failed("Consistent")))
+        positive = '<testcase name="Consistent"/>'
+        client.add(1, "102", CONFORMANCE, junit('<testcase name="Conflicting"/>', positive))
+        client.add(1, "102", duplicate, junit('<testcase name="Conflicting"><skipped/></testcase>', positive))
+        scan = source()
+        scan["comparison_runs"] = [{**scan["failed_runs"][0], "build_id": "102", "result": "SUCCESS"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cache"
+            deep_dive.collect(scan, root, client=client, progress=lambda _: None)
+            result = deep_dive.analyze(root)
+        [candidate] = result["candidate_findings"]
+        self.assertEqual(candidate["name"], "Consistent")
+        self.assertEqual(len(candidate["evidence"][0]["passing_evidence"]), 1)
 
     def test_invalidated_tests_do_not_supply_pass_or_failure_evidence(self):
         client = FakeProw()

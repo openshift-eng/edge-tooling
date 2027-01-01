@@ -155,6 +155,7 @@ def collect(source, root, *, jobs=8, client=None, progress=print):
         comparisons = []
         heads = source.get("pr_heads", {})
         wanted = defaultdict(set)
+        comparison_heads = set()
         if source.get("comparison_runs"):
             for saved in results:
                 failed = _findings(root, component, repo, saved)
@@ -164,18 +165,22 @@ def collect(source, root, *, jobs=8, client=None, progress=print):
                         continue
                     key = classification.artifact_key(path)
                     wanted[classification.revision(saved)].add(key)
+                    comparison_heads.add((saved["pr"], saved["job"], saved["commit"]))
                     head = heads.get(str(saved["pr"]))
                     if saved["commit"] and head and head != saved["commit"]:
                         wanted[(saved["pr"], saved["job"], head)].add(key)
         pending = []
         for run in _runs(source, "comparison_runs"):
+            head_key = run["pr"], run["job"], run["commit"]
             keys = wanted.get(classification.revision(run), set()) | wanted.get(
-                (run["pr"], run["job"], run["commit"]), set())
+                head_key, set())
             if keys:
                 pending.append(pool.submit(_collect_run, client, root, component, repo, run, keys))
+            elif not run["base_commit"] and head_key in comparison_heads:
+                comparisons.append({**run, "artifacts": [], "gaps": []})
         if pending:
             progress(f"Checking explicit pass evidence in {len(pending)} successful comparison runs")
-        comparisons = [task.result() for task in as_completed(pending)]
+        comparisons.extend(task.result() for task in as_completed(pending))
     manifest = {
         "snapshot_version": VERSION, "component": component, "repo": repo,
         "window": source["window"], "scan_status": source["status"],
@@ -266,7 +271,12 @@ def _findings(root, component, repo, run):
 def _comparison(root, repo, run):
     prefix = _run_prefix(repo, run)
     gaps = list(run["gaps"])
+    missing = [field for field in ("commit", "base_commit") if not run.get(field)]
+    if missing:
+        gaps.append({"artifact": "prowjob.json", "error": f"Missing revision metadata: {', '.join(missing)}"})
     passes = []
+    conformance = defaultdict(set)
+    conformance_links = {}
     invalidated = False
     for path in sorted(set(run["artifacts"])):
         if not classification.supports_passes(path) and path != "podinfo.json":
@@ -281,13 +291,24 @@ def _comparison(root, repo, run):
                 continue
             if path == evidence.OPERATOR_JUNIT:
                 invalidated |= any(item.get("invalidates_tests") for item in evidence.operator_failures(data))
-            keys = list(classification.passes(path, data))
+            if evidence.CONFORMANCE_JUNIT.fullmatch(path):
+                outcomes = classification.conformance_outcomes(path, data)
+                keys = []
+            else:
+                outcomes = {}
+                keys = list(classification.passes(path, data))
         except ARTIFACT_ERRORS as exc:
             gaps.append(_artifact_error(path, exc))
             continue
         link = {"build_id": run["build_id"],
                 "artifact_url": f"https://storage.googleapis.com/{BUCKET}/{quote(f'{prefix}/{path}', safe='/')}"}
         passes.extend((key, link) for key in keys)
+        for key, states in outcomes.items():
+            conformance[key].update(states)
+            if True in states:
+                conformance_links.setdefault(key, link)
+    # Timestamped files for the same conformance target share testcase keys.
+    passes.extend((key, conformance_links[key]) for key, states in conformance.items() if states == {True})
     return {**run, "passes": passes, "gaps": gaps, "test_execution_invalidated": invalidated}
 
 
@@ -396,7 +417,7 @@ def analyze(root):
     failed_comparisons = [
         _comparison(root, repo, {**run, "artifacts": [path for path in run["artifacts"]
                                                      if classification.supports_passes(path)], "gaps": []})
-        for run in sorted(manifest["runs"], key=_run_key) if run.get("commit")
+         for run in sorted(manifest["runs"], key=_run_key)
     ]
     failures_by_key = {_run_key(run): run for run in runs}
     for comparison in failed_comparisons:

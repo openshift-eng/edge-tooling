@@ -31,6 +31,11 @@ def _case_key(path, name, suite=""):
     return artifact_key(path), name, suite, is_test_artifact(path)
 
 
+def conformance_outcomes(path, data):
+    return {_case_key(path, name, suite): outcomes
+            for (name, suite), outcomes in evidence.junit_outcomes(data).items()}
+
+
 def comparison_artifact(finding):
     path = finding["artifact"]
     if (path == evidence.OPERATOR_LOG and finding.get("reason") == "building_graph"

@@ -88,6 +88,22 @@ def reports(root, component="microshift"):
 
 
 class AdapterTests(unittest.TestCase):
+    def test_zero_attempts_are_distinct_from_observed_runs_without_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory, _ = reports(root)
+            (directory / "deep-dive.json").unlink()
+            path = directory / "flakes.json"
+            scan = json.loads(path.read_text())
+            scan["failed_runs"] = []
+            for attempts in (0, 3):
+                with self.subTest(attempts=attempts):
+                    scan["statistics"].update(presubmit_attempts=attempts, failed_attempts=0, failed_runs=0)
+                    path.write_text(json.dumps(scan))
+                    data = load_presubmit_flakes(root, "microshift")
+                    self.assertEqual(data["no_attempts"], attempts == 0)
+                    self.assertEqual(data["no_failures"], attempts > 0)
+
     def test_invalid_metric_counts_are_unavailable(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
