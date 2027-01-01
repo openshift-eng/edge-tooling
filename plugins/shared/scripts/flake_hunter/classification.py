@@ -79,8 +79,14 @@ def classify(runs, comparisons, heads):
     final_failures = set()
     failed_cases = defaultdict(set)
     invalidated = {(*revision(run), run["build_id"]) for run in runs if run.get("test_execution_invalidated")}
+
+    def invalidated_test(run, finding):
+        return finding["category"] in {"test", "interrupted"} and (*revision(run), run["build_id"]) in invalidated
+
     for run in runs:
         for finding in run["findings"]:
+            if invalidated_test(run, finding):
+                continue
             key = outcome_key(finding)
             failed_cases[(*revision(run), run["build_id"])].add(key)
             failures[(*revision(run), finding["category"], finding.get("test_phase"),
@@ -105,7 +111,7 @@ def classify(runs, comparisons, heads):
         for finding in run["findings"]:
             key = outcome_key(finding)
             category = finding["category"]
-            if category == "test" and (*revision(run), run["build_id"]) in invalidated:
+            if invalidated_test(run, finding):
                 finding["classification"] = "undetermined"
                 continue
             passing = []

@@ -343,6 +343,29 @@ class DeepDiveTests(unittest.TestCase):
         self.assertTrue(next(r for r in result["comparisons"] if r["build_id"] == "106")[
             "test_execution_invalidated"])
 
+    def test_invalidated_failures_do_not_count_as_repeats_or_block_likely_wip(self):
+        client = FakeProw()
+        client.add(1, "101", ROBOT, junit(failed("Failed once"), failed("Fixed on final revision")))
+        client.add(1, "102", ROBOT, junit(failed("Failed once")))
+        client.add(1, "103", ROBOT, junit(failed("Fixed on final revision")))
+        for build in ("102", "103"):
+            client.add(1, build, "podinfo.json", b'{"pod":{"status":{"reason":"Evicted"}}}')
+        client.add(1, "104", ROBOT, junit('<testcase name="Fixed on final revision"/>'))
+        scan = source(builds=((1, "101"), (1, "102"), (1, "103")))
+        scan["failed_runs"][2]["commit"] = "b" * 40
+        scan["pr_heads"] = {"1": "b" * 40}
+        scan["comparison_runs"] = [{**scan["failed_runs"][2], "build_id": "104", "result": "SUCCESS"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cache"
+            deep_dive.collect(scan, root, client=client, progress=lambda _: None)
+            result = deep_dive.analyze(root)
+        original = next(run for run in result["runs"] if run["build_id"] == "101")
+        self.assertEqual({f["name"]: f["classification"] for f in original["findings"]}, {
+            "Failed once": "undetermined",
+            "Fixed on final revision": "likely_wip",
+        })
+        self.assertFalse(result["candidate_findings"])
+
     def test_unsupported_junit_encoding_does_not_hide_other_comparison_evidence(self):
         client = FakeProw()
         unknown_encoding = b'<?xml version="1.0" encoding="not-a-real-charset"?><testsuite/>'
