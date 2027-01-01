@@ -1,0 +1,26 @@
+#tab-presubmit-flakes .flake-card .section-toggle { margin: 0; }
+#tab-presubmit-flakes .flake-summary-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); gap: 8px; margin: 8px 0 0; max-width: 780px; }
+#tab-presubmit-flakes .flake-summary-grid .overview-card { padding: 6px 10px; }
+#tab-presubmit-flakes .flake-summary-grid .number { font-size: 1.35em; line-height: 1.2; }
+#tab-presubmit-flakes .flake-summary-warn { color: var(--warning-text); }
+#tab-presubmit-flakes .flake-badge-cell { width: 1%; white-space: nowrap; }
+#tab-presubmit-flakes .flake-badge { font-size: 0.68rem; line-height: 1.15; padding: 1px 5px; text-transform: none; }
+#tab-presubmit-flakes .flake-table-scroll { overflow-x: auto; }
+#tab-presubmit-flakes .flake-table.flake-static-table th { cursor: default; }
+#tab-presubmit-flakes .flake-table.flake-static-table th::after { content: none; }
+#tab-presubmit-flakes .flake-sort, #tab-presubmit-flakes .flake-title { font: inherit; color: inherit; text-align: left; background: none; border: 0; padding: 0; cursor: pointer; }
+#tab-presubmit-flakes .flake-title { color: var(--link); font-weight: 600; }
+#tab-presubmit-flakes .flake-title:hover { text-decoration: underline; }
+#tab-presubmit-flakes .flake-title::before { content: "▶ "; color: var(--muted); font-size: 0.8em; }
+#tab-presubmit-flakes .flake-title[aria-expanded="true"]::before { content: "▼ "; }
+#tab-presubmit-flakes .flake-detail-row[hidden] { display: none; }
+#tab-presubmit-flakes .flake-detail-row > td { padding: 0 0.5rem 0.8rem 1.5rem; background: var(--subtle); }
+#tab-presubmit-flakes .flake-detail-row table { margin: 0.5rem 0 0; }
+#tab-presubmit-flakes .flake-muted { color: var(--muted); }
+#tab-presubmit-flakes .flake-message pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0.3rem 0; }
+#tab-presubmit-flakes .flake-message > summary { font-size: inherit; font-weight: 400; padding: 0; }
+#tab-presubmit-flakes .flake-message:not([open]) > summary::before { content: "▶ "; }
+#tab-presubmit-flakes .flake-message[open] > summary::before { content: "▼ "; }
+#tab-presubmit-flakes .flake-type-failed { color: var(--error); background: var(--subtle); }
+#tab-presubmit-flakes .flake-type-interrupted { color: var(--warning-text); background: var(--warning-bg); }
+#tab-presubmit-flakes .flake-type-mixed { color: var(--link); background: var(--info-bg); }

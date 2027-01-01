@@ -1,0 +1,25 @@
+{
+  "snapshot_version": 1,
+  "component": "microshift",
+  "repo": "openshift/microshift",
+  "window": {
+    "start": "2026-12-24T00:00:00Z",
+    "end": "2026-12-31T00:00:00Z",
+    "days": 7
+  },
+  "prs": [
+    {"number": 101, "merged_at": "2026-12-29T10:00:00Z"},
+    {"number": 102, "merged_at": "2026-12-30T10:00:00Z"}
+  ],
+  "attempts": [
+    {"pr": 101, "job": "release-bootc", "build_id": "100", "result": "FAILURE", "commit": "1111111111111111111111111111111111111111"},
+    {"pr": 101, "job": "release-bootc", "build_id": "101", "result": "ABORTED"},
+    {"pr": 101, "job": "release-bootc", "build_id": "102", "result": "FAILURE", "commit": "1111111111111111111111111111111111111111"},
+    {"pr": 101, "job": "release-bootc", "build_id": "103", "result": "SUCCESS"},
+    {"pr": 101, "job": "release-bootc", "build_id": "104", "result": "FAILURE", "commit": "2222222222222222222222222222222222222222"},
+    {"pr": 102, "job": "release-bootc", "build_id": "105", "result": "FAILURE", "commit": "1111111111111111111111111111111111111111"},
+    {"pr": 102, "job": "unit", "build_id": "106", "result": "FAILURE", "commit": "1111111111111111111111111111111111111111"},
+    {"pr": 102, "job": "unit", "build_id": "107", "result": "UNFINISHED"}
+  ],
+  "errors": []
+}

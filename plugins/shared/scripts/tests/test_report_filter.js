@@ -200,9 +200,12 @@ const jobsTableTests = process.argv[6] === '--jobs-table-tests' ? require('./tes
 const recentTests = process.argv[6] === '--recent-tests' ? require('./test_report_recent.js')(data, reportHTML) : null;
 const hiddenJobsTests = process.argv[6] === '--hidden-jobs-tests' ? require('./test_report_hidden_jobs.js')(data, reportHTML, process.argv[7]) : null;
 const imagesTests = process.argv[6] === '--images-tests' ? require('./test_report_images.js')(data, reportHTML) : null;
+const flakesTests = process.argv[6] === '--flakes-tests' ? require('./test_report_flakes.js')(data, reportHTML) : null;
 assert(!reportHTML.includes('id="filter-regex"'));
 assert.equal(document.getElementById('filter-regex'), null);
-['periodics', 'pull-requests', 'bugs', 'images'].forEach((tab, index) => {
+const tabs = ['periodics', 'pull-requests', 'bugs', 'images'];
+if (flakesTests) tabs.push('presubmit-flakes');
+tabs.forEach((tab, index) => {
     const button = skeleton('button', 'button-' + tab, 'tab-btn' + (index ? '' : ' active'), container);
     button.setAttribute('data-tab', tab);
     skeleton('div', 'tab-' + tab, 'tab-content' + (index ? '' : ' active'), container);
@@ -280,6 +283,10 @@ if (hiddenJobsTests) {
 }
 if (imagesTests) {
     await imagesTests({document, reportTest});
+    return;
+}
+if (flakesTests) {
+    await flakesTests({document, downloads, reportTest});
     return;
 }
 assert(document.querySelector('#tab-periodics .issues-table'));
