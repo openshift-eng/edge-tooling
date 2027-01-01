@@ -124,6 +124,10 @@ def _collect_run(client, root, component, repo, run, wanted=None):
     for name in BASE_FILES:
         if wanted is None or name in wanted:
             save(name, listed=wanted is not None)
+        elif wanted - set(BASE_FILES) and name in {evidence.OPERATOR_JUNIT, "podinfo.json"}:
+            # Test comparison runs can publish partial reports even when
+            # their infrastructure prevented test execution.
+            save(name)
     if wanted is not None and wanted - set(BASE_FILES) - {classification.artifact_key(name) for name in required}:
         gaps.append({"artifact": "artifacts/", "error": "comparison test artifact not published"})
     return {**run, "artifacts": sorted(files), "gaps": gaps}
@@ -252,6 +256,7 @@ def _findings(root, component, repo, run):
         **{field: run.get(field) for field in ("pr", "job", "commit", "base_commit", "build_id")},
         "run_url": run_url, "branch": branch, "architecture": job_architecture(component, run["job"], branch),
         "test_evidence": "partial" if incomplete_tests else "available" if test_files else "unavailable",
+        "test_execution_invalidated": any(item.get("invalidates_tests") for item in results),
         "status": ("partial" if gaps or incomplete_tests else "complete") if results else "unavailable",
         "findings": sorted(results, key=report.canonical_json),
         "gaps": sorted(gaps, key=lambda gap: (gap["artifact"], gap["error"])),
@@ -262,14 +267,20 @@ def _comparison(root, repo, run):
     prefix = _run_prefix(repo, run)
     gaps = list(run["gaps"])
     passes = []
+    invalidated = False
     for path in sorted(set(run["artifacts"])):
-        if not classification.supports_passes(path):
+        if not classification.supports_passes(path) and path != "podinfo.json":
             raise ValueError(f"unsupported comparison artifact: {path}")
         try:
             with _artifact_path(root, repo, run, path).open("rb") as stream:
                 data = stream.read(ARTIFACT_LIMIT + 1)
             if len(data) > ARTIFACT_LIMIT:
                 raise ValueError(f"artifact exceeds {ARTIFACT_LIMIT} bytes")
+            if path == "podinfo.json":
+                invalidated |= any(item.get("invalidates_tests") for item in evidence.pod_failures(data))
+                continue
+            if path == evidence.OPERATOR_JUNIT:
+                invalidated |= any(item.get("invalidates_tests") for item in evidence.operator_failures(data))
             keys = list(classification.passes(path, data))
         except ARTIFACT_ERRORS as exc:
             gaps.append(_artifact_error(path, exc))
@@ -277,7 +288,7 @@ def _comparison(root, repo, run):
         link = {"build_id": run["build_id"],
                 "artifact_url": f"https://storage.googleapis.com/{BUCKET}/{quote(f'{prefix}/{path}', safe='/')}"}
         passes.extend((key, link) for key in keys)
-    return {**run, "passes": passes, "gaps": gaps}
+    return {**run, "passes": passes, "gaps": gaps, "test_execution_invalidated": invalidated}
 
 
 def job_architecture(component, job, base_ref):

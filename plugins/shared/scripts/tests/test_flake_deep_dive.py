@@ -36,7 +36,7 @@ def source(component="microshift", builds=((1, "101"),)):
         "schema_version": SCHEMA_VERSION, "component": component,
         "repo": REPOSITORIES[component], "status": "complete",
         "window": {"start": "2026-12-24T00:00:00Z", "end": "2026-12-31T00:00:00Z", "days": 7},
-        "failed_runs": [{"pr": pr, "job": JOB, "commit": "a" * 40,
+        "failed_runs": [{"pr": pr, "job": JOB, "commit": "a" * 40, "base_commit": "c" * 40,
                          "build_id": build, "url": "https://example.test/not-trusted"}
                         for pr, build in builds],
     }
@@ -300,6 +300,49 @@ class EvidenceTests(unittest.TestCase):
 
 
 class DeepDiveTests(unittest.TestCase):
+    def test_pass_then_fail_qualifies_only_with_known_matching_base(self):
+        for base, expected in (("c" * 40, True), (None, False)):
+            with self.subTest(base=base), tempfile.TemporaryDirectory() as tmp:
+                client = FakeProw()
+                client.add(1, "100", ROBOT, junit('<testcase name="Test case"/>'))
+                client.add(1, "101", ROBOT, junit(failed("Test case")))
+                scan = source()
+                scan["failed_runs"][0]["base_commit"] = base
+                scan["comparison_runs"] = [{**scan["failed_runs"][0], "build_id": "100", "result": "SUCCESS"}]
+                root = Path(tmp) / "cache"
+                deep_dive.collect(scan, root, client=client, progress=lambda _: None)
+                result = deep_dive.analyze(root)
+                self.assertEqual(bool(result["candidate_findings"]), expected)
+
+    def test_invalidated_tests_do_not_supply_pass_or_failure_evidence(self):
+        client = FakeProw()
+        client.add(1, "101", ROBOT, junit(failed("Only passes in interrupted jobs")))
+        client.add(1, "102", ROBOT, junit(
+            '<testcase name="Only passes in interrupted jobs"/>', failed("Only fails in interrupted jobs")))
+        client.add(1, "102", evidence.OPERATOR_JUNIT, junit(
+            failed("Run multi-stage test test phase", "pod pending for more than 1h0m0s")))
+        client.add(1, "103", ROBOT, junit('<testcase name="Only fails in interrupted jobs"/>'))
+        client.add(1, "104", ROBOT, junit(failed("Usable result despite cleanup error")))
+        client.add(1, "104", evidence.OPERATOR_JUNIT, junit(
+            failed("Run multi-stage test post phase", "pod pending for more than 1h0m0s")))
+        client.add(1, "105", ROBOT, junit('<testcase name="Usable result despite cleanup error"/>'))
+        client.add(1, "106", ROBOT, junit('<testcase name="Only passes in interrupted jobs"/>'))
+        client.add(1, "106", "podinfo.json", b'{"pod":{"status":{"reason":"Evicted"}}}')
+        scan = source(builds=((1, "101"), (1, "102"), (1, "104")))
+        scan["comparison_runs"] = [{**scan["failed_runs"][0], "build_id": build, "result": "SUCCESS"}
+                                   for build in ("103", "105", "106")]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cache"
+            deep_dive.collect(scan, root, client=client, progress=lambda _: None)
+            result = deep_dive.analyze(root)
+        test_candidates = {f["name"] for f in result["candidate_findings"] if f["category"] == "test"}
+        self.assertEqual(test_candidates, {"Usable result despite cleanup error"})
+        runs = {run["build_id"]: run for run in result["runs"]}
+        self.assertTrue(runs["102"]["test_execution_invalidated"])
+        self.assertFalse(runs["104"]["test_execution_invalidated"])
+        self.assertTrue(next(r for r in result["comparisons"] if r["build_id"] == "106")[
+            "test_execution_invalidated"])
+
     def test_unsupported_junit_encoding_does_not_hide_other_comparison_evidence(self):
         client = FakeProw()
         unknown_encoding = b'<?xml version="1.0" encoding="not-a-real-charset"?><testsuite/>'
@@ -466,7 +509,7 @@ class DeepDiveTests(unittest.TestCase):
                 failed(name, {"teardown": "Teardown failed: cleanup", "both": "assertion Also teardown failed: cleanup"}
                        .get(name, "assertion")) for name in historical)))
         setup = "Run multi-stage test pre phase"
-        pending = "Run multi-stage step e2e-test"
+        pending = "Run multi-stage step aws-deprovision-verification"
         client.add(1, "101", evidence.OPERATOR_JUNIT,
                    junit(failed(setup), failed(pending, "pod pending for more than 1h0m0s")))
         client.add(1, "201", evidence.OPERATOR_JUNIT,

@@ -20,8 +20,15 @@ def supports_passes(path):
             or evidence.LVMS_LOG.fullmatch(path) or evidence.GINKGO_TEXT.fullmatch(path))
 
 
+def is_test_artifact(path):
+    return bool(evidence.GO_TEST_LOG.fullmatch(path) or evidence.CONFORMANCE_JUNIT.fullmatch(path)
+                or evidence.LVMS_LOG.fullmatch(path) or evidence.GINKGO_TEXT.fullmatch(path)
+                or (evidence.ROBOT_JUNIT.fullmatch(path)
+                    and not PurePosixPath(path).parent.name.startswith("phase_")))
+
+
 def _case_key(path, name, suite=""):
-    return artifact_key(path), name, suite
+    return artifact_key(path), name, suite, is_test_artifact(path)
 
 
 def comparison_artifact(finding):
@@ -71,6 +78,7 @@ def classify(runs, comparisons, heads):
     failures = defaultdict(set)
     final_failures = set()
     failed_cases = defaultdict(set)
+    invalidated = {(*revision(run), run["build_id"]) for run in runs if run.get("test_execution_invalidated")}
     for run in runs:
         for finding in run["findings"]:
             key = outcome_key(finding)
@@ -82,10 +90,14 @@ def classify(runs, comparisons, heads):
 
     for run in comparisons:
         run_revision = revision(run)
+        run_id = (*run_revision, run["build_id"])
         for key, link in run["passes"]:
-            if key in failed_cases[(*run_revision, run["build_id"])]:
+            _, _, _, is_test = key
+            if key in failed_cases[run_id] or (is_test and (
+                    run_id in invalidated or run.get("test_execution_invalidated"))):
                 continue
-            same_revision[(*run_revision, key)].append(link)
+            if run["commit"] and run.get("base_commit"):
+                same_revision[(*run_revision, key)].append(link)
             if run["commit"] == heads.get(str(run["pr"])):
                 final_revision[(run["pr"], run["job"], key)].append(link)
 
@@ -93,9 +105,12 @@ def classify(runs, comparisons, heads):
         for finding in run["findings"]:
             key = outcome_key(finding)
             category = finding["category"]
+            if category == "test" and (*revision(run), run["build_id"]) in invalidated:
+                finding["classification"] = "undetermined"
+                continue
             passing = []
             # A clean run does not establish that an interrupted test executed.
-            if run["commit"] and category != "interrupted":
+            if run["commit"] and run.get("base_commit") and category != "interrupted":
                 passing = [link for link in same_revision.get((*revision(run), key), [])
                            if link["build_id"] != run["build_id"]]
             head = heads.get(str(run["pr"]))

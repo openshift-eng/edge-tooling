@@ -62,6 +62,10 @@ SETUP_STEPS = {
     "storage-create-lvm-cluster", "storage-create-aws-extra-disks", "ipi-install-install",
     "lvms-upgrade", "hypershift-hostedcluster-create-hostedcluster",
 }
+TEST_EXECUTION_STEPS = {
+    "openshift-microshift-e2e-metal-tests", "openshift-microshift-e2e-origin-conformance",
+    "e2e-test", "e2e-test-aws", "lvms-sno-integration-test", "lvms-mno-integration-test",
+}
 POD_REASONS = {
     "Evicted": "Pod evicted",
     "NodeLost": "Pod node lost",
@@ -414,6 +418,11 @@ def operator_failures(data):
         result = {"category": category, "name": name, "case_suite": suite, "detail": detail}
         if reason:
             result["reason"] = reason
+        if reason == "pod_pending" and (
+                step in SETUP_STEPS or step in TEST_EXECUTION_STEPS or step.startswith("baremetal-lab-pre-")
+                or prefix.startswith("run test ")
+                or prefix in {"run multi-stage test pre phase", "run multi-stage test test phase"}):
+            result["invalidates_tests"] = True
         yield result
 
 
@@ -432,14 +441,14 @@ def pod_failures(data):
     reason = status.get("reason")
     if reason in POD_REASONS:
         yield {"category": "infrastructure", "name": POD_REASONS[reason],
-               "reason": reason, "detail": _text(status.get("message"))}
+               "reason": reason, "detail": _text(status.get("message")), "invalidates_tests": True}
     for container in status.get("containerStatuses") or []:
         if container.get("name") != "test":
             continue
         termination = (container.get("state") or {}).get("terminated") or {}
         if termination.get("reason") == "OOMKilled" and reason != "OOMKilled":
             yield {"category": "infrastructure", "name": POD_REASONS["OOMKilled"],
-                   "reason": "OOMKilled", "detail": _text(termination.get("message"))}
+                   "reason": "OOMKilled", "detail": _text(termination.get("message")), "invalidates_tests": True}
 
 
 def operator_log_failures(data):
@@ -458,7 +467,8 @@ def operator_log_failures(data):
     for reason in sorted(reasons):
         if reason in INFRA_REASONS:
             yield {"category": "infrastructure", "name": INFRA_REASONS[reason],
-                   "reason": reason, "detail": ""}
+                   "reason": reason, "detail": "",
+                   **({"invalidates_tests": True} if reason == "initializing_namespace" else {})}
         elif reason in SETUP_REASONS:
             yield {"category": "setup", "name": SETUP_REASONS[reason],
                    "reason": reason, "detail": ""}

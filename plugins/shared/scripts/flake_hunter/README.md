@@ -65,13 +65,18 @@ The deep dive checks targeted artifacts from successful runs of the same
 job on the failing or final PR revision. It also checks explicit passes in
 the artifacts from failed jobs. A **flake candidate** needs a failed and
 passed result from separate runs for the same testcase (or CI step), PR, job, and
-revision, including the same base commit when recorded. Test suite, scenario,
+revision, with both the PR head and base commit known and matching. Test suite, scenario,
 and artifact target must match. A green job alone, a skipped test, or a missing
 artifact is not a pass. Positive evidence comes from JUnit, LVMS JSON result
 logs, and named passes in Ginkgo and Go test console output. A successful CI graph
 step in operator JUnit also establishes that the graph initialized, even when
 there is no job-level JUnit. Failures without matching evidence stay in the
 JSON history.
+
+Run-level infrastructure failures that prevent or interrupt test execution,
+such as a runner pod eviction, exclude test results from both sides of a
+comparison. A failure known to be isolated to CI cleanup does not invalidate
+the completed tests.
 
 An applied Prow override after a failed run is another **flake candidate**
 signal, not a pass. The scanner matches the OpenShift CI bot's status history

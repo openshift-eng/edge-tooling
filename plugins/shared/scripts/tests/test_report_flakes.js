@@ -25,6 +25,8 @@ module.exports = function(data, html) {
         assert.deepEqual(tab.querySelectorAll('h2').map(heading => heading.textContent), ['Presubmit Summary']);
         const summary = tab.querySelector('.flake-summary-grid');
         assert.equal(summary.closest('details'), null, 'summary has no collapse control');
+        assert.match(tab.querySelector('.flake-scan-scope').textContent,
+            /PRs merged during the selected period.*all revisions/);
         const cards = summary.querySelectorAll('.overview-card');
         assert.deepEqual(cards.map(card => card.querySelector('.label').textContent),
             ['Merged PRs', 'Presubmit runs', 'Failed runs inspected']);

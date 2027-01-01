@@ -184,6 +184,9 @@ function renderPresubmitFlakes(parent, data) {
         data.comparison_status === 'partial'
             ? h('p', 'summary-note', 'Some comparison artifacts were unavailable or unreadable.') : null,
         data.notice ? h('p', 'summary-note', data.notice) : null,
+        h('p', 'summary-note flake-scan-scope',
+            'Covers PRs merged during the selected period, across all authors and target branches. '
+            + 'Includes presubmit runs from all revisions of those PRs.'),
         overview
     ]));
 
