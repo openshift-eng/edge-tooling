@@ -55,26 +55,40 @@ class DoctorCollection:
             self.timed_out = True
             self._kill()
 
-    def finish(self):
-        """Publish the scan even if the deep dive fails or runs out of time."""
-        status = self.proc.wait()
+    def _save_reports(self, *, incomplete):
         for name in ("flakes.json", "deep-dive.json"):
             source = Path(self.temp.name) / name
             if source.is_file():
+                if incomplete:
+                    # A stopped scanner may have left a report half-written.
+                    try:
+                        with source.open(encoding="utf-8") as stream:
+                            json.load(stream)
+                    except (ValueError, RecursionError):
+                        continue
                 shutil.copyfile(source, self.output / name)
-        self._publish(incomplete=status != 0)
+        self._publish(incomplete=incomplete)
+
+    def finish(self):
+        """Publish the scan even if the deep dive fails or runs out of time."""
+        status = self.proc.wait()
+        self._save_reports(incomplete=status != 0)
         if self.timed_out:
             return "Presubmit Flakes timed out; available reports were retained."
         if status:
             return f"Presubmit Flakes exited with code {status}; available reports were retained."
         return "Presubmit Flakes reports saved."
 
-    def close(self):
-        if self.timer is not None:
-            self.timer.cancel()
-            self.timer.join()
-        if self.proc is not None:
-            self._kill()
-            self.proc.wait()
-            self.unregister(self.proc)
-        self.temp.cleanup()
+    def close(self, *, preserve=False):
+        try:
+            if self.timer is not None:
+                self.timer.cancel()
+                self.timer.join()
+            if self.proc is not None:
+                self._kill()
+                status = self.proc.wait()
+                self.unregister(self.proc)
+                if preserve:
+                    self._save_reports(incomplete=status != 0)
+        finally:
+            self.temp.cleanup()

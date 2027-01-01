@@ -1188,11 +1188,11 @@ class DoctorPipeline:
             nonlocal collection_finished
             if collection is None or collection_finished:
                 return
-            collection_finished = True
             try:
                 self.message(collection.finish())
             except OSError as exc:
                 self.message(f"WARNING: Presubmit Flakes could not save its reports: {exc}")
+            collection_finished = True
 
         try:
             status = self._run_stages(finish_collection)
@@ -1203,7 +1203,9 @@ class DoctorPipeline:
         finally:
             if collection is not None:
                 try:
-                    collection.close()
+                    # On exceptions and signals, stop promptly but keep any
+                    # complete results already written by the scanner.
+                    collection.close(preserve=not collection_finished)
                 except OSError as exc:
                     log.warning("Could not clean up Presubmit Flakes: %s", exc)
 

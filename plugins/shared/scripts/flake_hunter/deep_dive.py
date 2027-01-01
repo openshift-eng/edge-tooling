@@ -231,7 +231,7 @@ def _findings(root, component, repo, run):
                     found = evidence.robot_failures(name, data)
             elif evidence.GINKGO_TEXT.fullmatch(name):
                 found = evidence.ginkgo_text_failures(
-                    data, on_gap=lambda error: gaps.append({"artifact": name, "error": error}))
+                    data, on_gap=lambda error, artifact=name: gaps.append({"artifact": artifact, "error": error}))
             else:
                 found = evidence.lvms_failures(data)
             entries = list(found)

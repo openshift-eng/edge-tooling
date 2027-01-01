@@ -418,7 +418,7 @@ class CollectionTests(unittest.TestCase):
                 collection = DoctorCollection("microshift", root, 5, scanner, root / "log",
                                               lambda proc: None, lambda proc: None)
 
-                def fail_after_scan():
+                def fail_after_scan(collection=collection):
                     self.assertEqual(collection.proc.wait(timeout=5), 0)
                     return False
 
@@ -434,3 +434,43 @@ class CollectionTests(unittest.TestCase):
                                  {"kind": "investigation"})
                 self.assertFalse((reports_dir / "raw.log").exists())
                 self.assertFalse(Path(collection.temp.name).exists())
+
+    def test_interruption_keeps_written_scan_without_waiting_for_deep_dive(self):
+        for interrupted_at, error in (("prepare", RuntimeError("unexpected stage failure")),
+                                      ("prepare", SystemExit(143)), ("finish", SystemExit(143))):
+            with self.subTest(interrupted_at=interrupted_at, error=error), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                scanner = root / "scanner.py"
+                scanner.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+                collection = DoctorCollection("microshift", root, 5, scanner, root / "log",
+                                              lambda proc: None, lambda proc: None)
+                saved = Path(collection.temp.name)
+                (saved / "flakes.json").write_text('{"kind": "scan"}', encoding="utf-8")
+                (saved / "deep-dive.json").write_text('{"unfinished":', encoding="utf-8")
+                (saved / "raw.log").write_text("temporary artifact", encoding="utf-8")
+                pipeline = RUNNER.DoctorPipeline.__new__(RUNNER.DoctorPipeline)
+                pipeline.args = SimpleNamespace(presubmit_flakes=True, presubmit_flakes_timeout=5)
+                pipeline.component = "microshift"
+                pipeline.workdir = pipeline.logs_dir = root
+                pipeline.diagnostics_file = root / "diagnostics.txt"
+                pipeline.stages = ["prepare", "finalize"]
+                pipeline.message = mock.Mock()
+                pipeline.prepare = mock.Mock(return_value=True)
+                if interrupted_at == "finish":
+                    collection.finish = mock.Mock(side_effect=error)
+                else:
+                    pipeline.prepare.side_effect = error
+                pipeline.finalize = mock.Mock()
+                with mock.patch.object(RUNNER, "DoctorCollection", return_value=collection), \
+                        self.assertRaises(type(error)) as raised:
+                    pipeline.run()
+                self.assertIs(raised.exception, error)
+                pipeline.finalize.assert_not_called()
+                self.assertLess(collection.proc.returncode, 0)
+                self.assertFalse(collection.timed_out)
+                marker = json.loads((root / "flakes" / "collection.json").read_text())
+                self.assertTrue(marker["incomplete"])
+                reports_dir = root / "flakes" / marker["generation"]
+                self.assertEqual(sorted(p.name for p in reports_dir.iterdir()), ["flakes.json"])
+                self.assertEqual(json.loads((reports_dir / "flakes.json").read_text()), {"kind": "scan"})
+                self.assertFalse(saved.exists())
