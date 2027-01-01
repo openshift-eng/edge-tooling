@@ -392,3 +392,45 @@ class CollectionTests(unittest.TestCase):
             finally:
                 collection.close()
             self.assertFalse(registered)
+
+    def test_early_doctor_failure_keeps_completed_flake_reports(self):
+        for stage in ("prepare", "bugs"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                scanner = root / "scanner.py"
+                scanner.write_text(textwrap.dedent("""\
+                    import sys
+                    from pathlib import Path
+                    workdir = Path(sys.argv[sys.argv.index("--workdir") + 1])
+                    (workdir / "flakes.json").write_text('{"kind": "scan"}')
+                    (workdir / "deep-dive.json").write_text('{"kind": "investigation"}')
+                    (workdir / "raw.log").write_text("temporary artifact")
+                """), encoding="utf-8")
+                pipeline = RUNNER.DoctorPipeline.__new__(RUNNER.DoctorPipeline)
+                pipeline.args = SimpleNamespace(presubmit_flakes=True, presubmit_flakes_timeout=5)
+                pipeline.component = "microshift"
+                pipeline.workdir = pipeline.logs_dir = root
+                pipeline.diagnostics_file = root / "diagnostics.txt"
+                pipeline.stages = ["prepare", "bugs", "finalize"]
+                pipeline.message = mock.Mock()
+                pipeline.prepare = pipeline.bugs = mock.Mock(return_value=True)
+                pipeline.finalize = mock.Mock()
+                collection = DoctorCollection("microshift", root, 5, scanner, root / "log",
+                                              lambda proc: None, lambda proc: None)
+
+                def fail_after_scan():
+                    self.assertEqual(collection.proc.wait(timeout=5), 0)
+                    return False
+
+                setattr(pipeline, stage, fail_after_scan)
+                with mock.patch.object(RUNNER, "DoctorCollection", return_value=collection):
+                    self.assertEqual(pipeline.run(), 1)
+                pipeline.finalize.assert_not_called()
+                marker = json.loads((root / "flakes" / "collection.json").read_text())
+                self.assertFalse(marker["incomplete"])
+                reports_dir = root / "flakes" / marker["generation"]
+                self.assertEqual(json.loads((reports_dir / "flakes.json").read_text()), {"kind": "scan"})
+                self.assertEqual(json.loads((reports_dir / "deep-dive.json").read_text()),
+                                 {"kind": "investigation"})
+                self.assertFalse((reports_dir / "raw.log").exists())
+                self.assertFalse(Path(collection.temp.name).exists())

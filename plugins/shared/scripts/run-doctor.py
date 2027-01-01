@@ -1181,8 +1181,25 @@ class DoctorPipeline:
                 self.message("Collecting Presubmit Flakes; see logs/presubmit-flakes.log.")
             except OSError as exc:
                 self.message(f"WARNING: Presubmit Flakes could not start: {exc}")
+
+        collection_finished = False
+
+        def finish_collection():
+            nonlocal collection_finished
+            if collection is None or collection_finished:
+                return
+            collection_finished = True
+            try:
+                self.message(collection.finish())
+            except OSError as exc:
+                self.message(f"WARNING: Presubmit Flakes could not save its reports: {exc}")
+
         try:
-            return self._run_stages(collection)
+            status = self._run_stages(finish_collection)
+            # An early stage failure can skip finalization. The collection's
+            # original timeout still bounds the wait for any remaining results.
+            finish_collection()
+            return status
         finally:
             if collection is not None:
                 try:
@@ -1190,7 +1207,7 @@ class DoctorPipeline:
                 except OSError as exc:
                     log.warning("Could not clean up Presubmit Flakes: %s", exc)
 
-    def _run_stages(self, collection):
+    def _run_stages(self, finish_collection):
         stage_funcs = {
             "prepare": self.prepare,
             "graphs": self.graphs,
@@ -1209,11 +1226,7 @@ class DoctorPipeline:
             # Compute costs before finalize so diagnostics.txt is complete
             # when create-report.py reads it for the HTML report.
             if stage == "finalize":
-                if collection is not None:
-                    try:
-                        self.message(collection.finish())
-                    except OSError as exc:
-                        self.message(f"WARNING: Presubmit Flakes could not save its reports: {exc}")
+                finish_collection()
                 self.compute_costs()
 
             ok = func()
